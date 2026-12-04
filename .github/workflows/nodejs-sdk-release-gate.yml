@@ -148,4 +148,9 @@ jobs:
           CITIZEN_LOCAL_PROTOCOL_DIR: citizen-protocol
           CITIZEN_LOCAL_CONFIG_PATH: config/localnet/validator-alpha.toml
           CITIZEN_NODE_HEALTH_TIMEOUT_MS: "180000"
+          # ubuntu-latest ships GCC 13+, which no longer transitively includes
+          # <cstdint>; librocksdb-sys 0.11.0+8.1.1 (rocksdb 8.1.1) needs it.
+          # cc-rs forwards CXXFLAGS to the C++ compiler, so -include cstdint
+          # injects the missing header into every C++ translation unit.
+          CXXFLAGS: "-include cstdint"
         run: node sdk/typescript/scripts/live_node_smoke.mjs
