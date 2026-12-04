@@ -27,8 +27,8 @@ pub struct SstFileWriter<'a> {
     phantom: PhantomData<&'a Options>,
 }
 
-unsafe impl<'a> Send for SstFileWriter<'a> {}
-unsafe impl<'a> Sync for SstFileWriter<'a> {}
+unsafe impl Send for SstFileWriter<'_> {}
+unsafe impl Sync for SstFileWriter<'_> {}
 
 struct EnvOptions {
     inner: *mut ffi::rocksdb_envoptions_t,
@@ -109,12 +109,36 @@ impl<'a> SstFileWriter<'a> {
     {
         let key = key.as_ref();
         let value = value.as_ref();
-
         unsafe {
             ffi_try!(ffi::rocksdb_sstfilewriter_put(
                 self.inner,
                 key.as_ptr() as *const c_char,
                 key.len() as size_t,
+                value.as_ptr() as *const c_char,
+                value.len() as size_t,
+            ));
+            Ok(())
+        }
+    }
+
+    /// Adds a Put key with value to currently opened file
+    /// REQUIRES: key is after any previously added key according to comparator.
+    pub fn put_with_ts<K, V, S>(&mut self, key: K, ts: S, value: V) -> Result<(), Error>
+    where
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+        S: AsRef<[u8]>,
+    {
+        let key = key.as_ref();
+        let value = value.as_ref();
+        let ts = ts.as_ref();
+        unsafe {
+            ffi_try!(ffi::rocksdb_sstfilewriter_put_with_ts(
+                self.inner,
+                key.as_ptr() as *const c_char,
+                key.len() as size_t,
+                ts.as_ptr() as *const c_char,
+                ts.len() as size_t,
                 value.as_ptr() as *const c_char,
                 value.len() as size_t,
             ));
@@ -158,9 +182,30 @@ impl<'a> SstFileWriter<'a> {
             Ok(())
         }
     }
+
+    /// Adds a deletion key to currently opened file
+    /// REQUIRES: key is after any previously added key according to comparator.
+    pub fn delete_with_ts<K: AsRef<[u8]>, S: AsRef<[u8]>>(
+        &mut self,
+        key: K,
+        ts: S,
+    ) -> Result<(), Error> {
+        let key = key.as_ref();
+        let ts = ts.as_ref();
+        unsafe {
+            ffi_try!(ffi::rocksdb_sstfilewriter_delete_with_ts(
+                self.inner,
+                key.as_ptr() as *const c_char,
+                key.len() as size_t,
+                ts.as_ptr() as *const c_char,
+                ts.len() as size_t,
+            ));
+            Ok(())
+        }
+    }
 }
 
-impl<'a> Drop for SstFileWriter<'a> {
+impl Drop for SstFileWriter<'_> {
     fn drop(&mut self) {
         unsafe {
             ffi::rocksdb_sstfilewriter_destroy(self.inner);

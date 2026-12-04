@@ -13,14 +13,14 @@
 // limitations under the License.
 //
 
-use crate::Error;
+use crate::{ffi, Error};
 use libc::{self, c_char, c_void, size_t};
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
 
 pub(crate) unsafe fn from_cstr(ptr: *const c_char) -> String {
-    let cstr = CStr::from_ptr(ptr as *const _);
+    let cstr = unsafe { CStr::from_ptr(ptr as *const _) };
     String::from_utf8_lossy(cstr.to_bytes()).into_owned()
 }
 
@@ -29,7 +29,7 @@ pub(crate) unsafe fn raw_data(ptr: *const c_char, size: usize) -> Option<Vec<u8>
         None
     } else {
         let mut dst = vec![0; size];
-        ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), size);
+        unsafe { ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), size) };
 
         Some(dst)
     }
@@ -38,12 +38,17 @@ pub(crate) unsafe fn raw_data(ptr: *const c_char, size: usize) -> Option<Vec<u8>
 pub fn error_message(ptr: *const c_char) -> String {
     unsafe {
         let s = from_cstr(ptr);
-        libc::free(ptr as *mut c_void);
+        ffi::rocksdb_free(ptr as *mut c_void);
         s
     }
 }
 
-pub fn opt_bytes_to_ptr<T: AsRef<[u8]>>(opt: Option<T>) -> *const c_char {
+/// Returns a raw pointer to borrowed bytes, or null if None.
+///
+/// # Safety
+/// - The input must outlive the returned pointer.
+/// - Common types: `&str`, `&[u8]`, `&String`, `&Vec<u8>`
+pub fn opt_bytes_to_ptr<T: AsRef<[u8]> + ?Sized>(opt: Option<&T>) -> *const c_char {
     match opt {
         Some(v) => v.as_ref().as_ptr() as *const c_char,
         None => ptr::null(),
@@ -207,9 +212,10 @@ impl CSlice {
     ///
     /// # Safety
     /// The caller must ensure that the pointer and length are valid.
-    /// Moreover, `CSlice` takes the ownership of the memory and will free it using `libc::free`.
-    /// The caller must ensure that the memory is allocated by `libc::malloc`
-    /// and will not be freed by any other means.
+    /// Moreover, `CSlice` takes the ownership of the memory and will free it
+    /// using `rocksdb_free`. The caller must ensure that the memory is
+    /// allocated by `malloc` in RocksDB and will not be freed by any other
+    /// means.
     pub(crate) unsafe fn from_raw_parts(data: *const c_char, len: size_t) -> Self {
         Self { data, len }
     }
@@ -224,7 +230,7 @@ impl AsRef<[u8]> for CSlice {
 impl Drop for CSlice {
     fn drop(&mut self) {
         unsafe {
-            libc::free(self.data as *mut c_void);
+            ffi::rocksdb_free(self.data as *mut c_void);
         }
     }
 }

@@ -15,18 +15,21 @@
 mod util;
 
 use std::convert::TryInto;
-use std::{mem, sync::Arc, thread, time::Duration};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{sync::Arc, thread, time::Duration};
 
 use pretty_assertions::assert_eq;
 
+use rocksdb::statistics::{Histogram, StatsLevel, Ticker};
 use rocksdb::{
     perf::get_memory_usage_stats, BlockBasedOptions, BottommostLevelCompaction, Cache,
-    ColumnFamilyDescriptor, CompactOptions, CuckooTableOptions, DBAccess, DBCompactionStyle,
-    DBWithThreadMode, Env, Error, ErrorKind, FifoCompactOptions, IteratorMode, MultiThreaded,
-    Options, PerfContext, PerfMetric, ReadOptions, SingleThreaded, SliceTransform, Snapshot,
-    UniversalCompactOptions, UniversalCompactionStopStyle, WriteBatch, DB,
+    ColumnFamilyDescriptor, ColumnFamilyTtl, CompactOptions, CuckooTableOptions, DBAccess,
+    DBCompactionStyle, DBWithThreadMode, Env, Error, ErrorKind, FifoCompactOptions, IteratorMode,
+    MultiThreaded, Options, PerfContext, PerfMetric, ReadOptions, SingleThreaded, SliceTransform,
+    Snapshot, UniversalCompactOptions, UniversalCompactionStopStyle, WaitForCompactOptions,
+    WriteBatch, DB, DEFAULT_COLUMN_FAMILY_NAME,
 };
-use util::{assert_iter, pair, DBPath};
+use util::{assert_iter, pair, DBPath, U64Comparator, U64Timestamp};
 
 #[test]
 fn external() {
@@ -261,14 +264,14 @@ fn snapshot_test() {
 }
 
 #[derive(Clone)]
-struct SnapshotWrapper {
-    snapshot: Arc<Snapshot<'static>>,
+struct SnapshotWrapper<'db> {
+    snapshot: Arc<Snapshot<'db>>,
 }
 
-impl SnapshotWrapper {
-    fn new(db: &DB) -> Self {
+impl<'db> SnapshotWrapper<'db> {
+    fn new(db: &'db DB) -> Self {
         Self {
-            snapshot: Arc::new(unsafe { mem::transmute(db.snapshot()) }),
+            snapshot: Arc::new(db.snapshot()),
         }
     }
 
@@ -288,13 +291,14 @@ fn sync_snapshot_test() {
     assert!(db.put(b"k1", b"v1").is_ok());
     assert!(db.put(b"k2", b"v2").is_ok());
 
-    let wrapper = SnapshotWrapper::new(&db);
-    let wrapper_1 = wrapper.clone();
-    let handler_1 = thread::spawn(move || wrapper_1.check("k1", b"v1"));
-    let handler_2 = thread::spawn(move || wrapper.check("k2", b"v2"));
-
-    assert!(handler_1.join().unwrap());
-    assert!(handler_2.join().unwrap());
+    let wrapper_1 = SnapshotWrapper::new(&db);
+    let wrapper_2 = wrapper_1.clone();
+    thread::scope(|s| {
+        let handler_1 = s.spawn(move || wrapper_1.check("k1", b"v1"));
+        let handler_2 = s.spawn(move || wrapper_2.check("k2", b"v2"));
+        assert!(handler_1.join().unwrap());
+        assert!(handler_2.join().unwrap());
+    });
 }
 
 #[test]
@@ -376,6 +380,64 @@ fn set_option_cf_test() {
 }
 
 #[test]
+fn get_statistics_test() {
+    let path = DBPath::new("_rust_rocksdb_get_statisticstest");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        opts.enable_statistics();
+        opts.set_statistics_level(StatsLevel::All);
+        let db = DB::open_cf(&opts, &path, vec!["cf1"]).unwrap();
+        let cf = db.cf_handle("cf1").unwrap();
+
+        let initial_bytes_written = opts.get_ticker_count(Ticker::BytesWritten);
+        db.put_cf(&cf, b"key1", b"value").unwrap();
+        db.put_cf(&cf, b"key2", b"value").unwrap();
+        db.put_cf(&cf, b"key3", b"value").unwrap();
+        db.flush_cf(&cf).unwrap();
+
+        assert!(opts.get_ticker_count(Ticker::BytesWritten) > 0);
+        // We should see some counters increased
+        assert!(opts.get_ticker_count(Ticker::BytesWritten) > initial_bytes_written);
+
+        let histogram_data = opts.get_histogram_data(Histogram::DbWrite);
+        assert!(histogram_data.count() > 0);
+        assert!(histogram_data.max().is_normal());
+    }
+}
+
+#[test]
+fn set_column_family_metadata_test() {
+    let path = DBPath::new("_set_column_family_metadata_test");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let db = DB::open_cf(&opts, &path, vec![DEFAULT_COLUMN_FAMILY_NAME, "cf2"]).unwrap();
+
+        let cf1 = db.cf_handle(DEFAULT_COLUMN_FAMILY_NAME).unwrap();
+        db.put_cf(&cf1, b"key1", b"value").unwrap();
+
+        let cf2 = db.cf_handle("cf2").unwrap();
+        db.put_cf(&cf2, b"key1", b"value").unwrap();
+        db.put_cf(&cf2, b"key2", b"value").unwrap();
+        db.put_cf(&cf2, b"key3", b"value").unwrap();
+
+        db.flush_cf(&cf1).unwrap();
+        db.flush_cf(&cf2).unwrap();
+
+        let default_cf_metadata = db.get_column_family_metadata();
+        assert_eq!(default_cf_metadata.size > 150, true);
+        assert_eq!(default_cf_metadata.file_count, 1);
+
+        let cf2_metadata = db.get_column_family_metadata_cf(&cf2);
+        assert_eq!(cf2_metadata.size > default_cf_metadata.size, true);
+        assert_eq!(cf2_metadata.file_count, 1);
+    }
+}
+
+#[test]
 fn test_sequence_number() {
     let path = DBPath::new("_rust_rocksdb_test_sequence_number");
     {
@@ -392,10 +454,10 @@ struct OperationCounts {
 }
 
 impl rocksdb::WriteBatchIterator for OperationCounts {
-    fn put(&mut self, _key: Box<[u8]>, _value: Box<[u8]>) {
+    fn put(&mut self, _key: &[u8], _value: &[u8]) {
         self.puts += 1;
     }
-    fn delete(&mut self, _key: Box<[u8]>) {
+    fn delete(&mut self, _key: &[u8]) {
         self.deletes += 1;
     }
 }
@@ -474,29 +536,63 @@ fn test_get_updates_since_multiple_batches() {
 
 #[test]
 fn test_get_updates_since_one_batch() {
+    let batches = [WriteBatch::default(), WriteBatch::with_capacity_bytes(13)];
+    for mut batch in batches {
+        let path = DBPath::new("_rust_rocksdb_test_get_updates_since_one_batch");
+        let db = DB::open_default(&path).unwrap();
+        db.put(b"key2", b"value2").unwrap();
+        // some puts and deletes in a single batch,
+        // verify 1 put and 1 delete were done
+        let seq1 = db.latest_sequence_number();
+        assert_eq!(seq1, 1);
+        batch.put(b"key1", b"value1");
+        batch.delete(b"key2");
+        db.write(batch).unwrap();
+        assert_eq!(db.latest_sequence_number(), 3);
+        let mut iter = db.get_updates_since(seq1).unwrap();
+        let mut counts = OperationCounts {
+            puts: 0,
+            deletes: 0,
+        };
+        let (seq, batch) = iter.next().unwrap().unwrap();
+        assert_eq!(seq, 2);
+        batch.iterate(&mut counts);
+        assert!(iter.next().is_none());
+        assert_eq!(counts.puts, 1);
+        assert_eq!(counts.deletes, 1);
+    }
+}
+
+#[test]
+fn test_get_updates_since_batches() {
     let path = DBPath::new("_rust_rocksdb_test_get_updates_since_one_batch");
     let db = DB::open_default(&path).unwrap();
     db.put(b"key2", b"value2").unwrap();
-    // some puts and deletes in a single batch,
-    // verify 1 put and 1 delete were done
-    let seq1 = db.latest_sequence_number();
-    assert_eq!(seq1, 1);
+
+    assert_eq!(db.latest_sequence_number(), 1);
     let mut batch = WriteBatch::default();
     batch.put(b"key1", b"value1");
     batch.delete(b"key2");
     db.write(batch).unwrap();
-    assert_eq!(db.latest_sequence_number(), 3);
-    let mut iter = db.get_updates_since(seq1).unwrap();
+    let seq2 = db.latest_sequence_number();
+    assert_eq!(seq2, 3);
+    let mut batch = WriteBatch::default();
+    batch.put(b"key3", b"value1");
+    batch.put(b"key4", b"value1");
+    db.write(batch).unwrap();
+    assert_eq!(db.latest_sequence_number(), 5);
+    let mut iter = db.get_updates_since(seq2).unwrap();
     let mut counts = OperationCounts {
         puts: 0,
         deletes: 0,
     };
+    // Verify we get the 2nd batch with 2 puts back and not the first
     let (seq, batch) = iter.next().unwrap().unwrap();
-    assert_eq!(seq, 2);
+    assert_eq!(seq, 4);
     batch.iterate(&mut counts);
     assert!(iter.next().is_none());
-    assert_eq!(counts.puts, 1);
-    assert_eq!(counts.deletes, 1);
+    assert_eq!(counts.puts, 2);
+    assert_eq!(counts.deletes, 0);
 }
 
 #[test]
@@ -600,6 +696,46 @@ fn test_open_with_ttl() {
 }
 
 #[test]
+fn test_ttl_mix() {
+    let path = DBPath::new("_rust_rocksdb_test_open_with_ttl_mix");
+
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+
+    let cf1 = ColumnFamilyDescriptor::new_with_ttl(
+        "ttl_1",
+        Options::default(),
+        ColumnFamilyTtl::Duration(Duration::from_secs(1)),
+    );
+    let no_ttl = ColumnFamilyDescriptor::new_with_ttl(
+        "no_ttl",
+        Options::default(),
+        ColumnFamilyTtl::Disabled,
+    );
+
+    let db = DB::open_cf_descriptors_with_ttl(&opts, &path, [cf1, no_ttl], Duration::from_secs(1))
+        .unwrap();
+    db.put(b"key1", b"value1").unwrap();
+
+    let cf1 = db.cf_handle("ttl_1").unwrap();
+    let no_ttl = db.cf_handle("no_ttl").unwrap();
+
+    db.put_cf(&cf1, b"key2", b"value2").unwrap();
+    db.put_cf(&no_ttl, b"key3", b"value3").unwrap();
+
+    thread::sleep(Duration::from_secs(2));
+    // Trigger a manual compaction, this will check the TTL filter
+    // in the database and drop all expired entries.
+    db.compact_range(None::<&[u8]>, None::<&[u8]>);
+    db.compact_range_cf(&cf1, None::<&[u8]>, None::<&[u8]>);
+    db.compact_range_cf(&no_ttl, None::<&[u8]>, None::<&[u8]>);
+    assert!(db.get(b"key1").unwrap().is_none());
+    assert!(db.get_cf(&cf1, b"key2").unwrap().is_none());
+    assert!(db.get_cf(&no_ttl, b"key3").unwrap().is_some());
+}
+
+#[test]
 fn test_open_cf_with_ttl() {
     let path = DBPath::new("_rust_rocksdb_test_open_cf_with_ttl");
 
@@ -650,7 +786,7 @@ fn test_open_with_multiple_refs_as_single_threaded() {
 
 #[test]
 fn test_open_utf8_path() {
-    let path = DBPath::new("_rust_rocksdb_utf8_path_temporärer_Ordner");
+    let path = DBPath::new("_rust_rocksdb_utf8_path_temporärer_Order");
 
     {
         let db = DB::open_default(&path).unwrap();
@@ -719,6 +855,7 @@ fn fifo_compaction_test() {
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
+        opts.set_level_compaction_dynamic_level_bytes(false);
 
         // set compaction style
         {
@@ -752,7 +889,7 @@ fn fifo_compaction_test() {
         let livefiles = db.live_files().unwrap();
         assert_eq!(livefiles.len(), 1);
         livefiles.iter().for_each(|f| {
-            assert_eq!(f.level, 1);
+            assert_eq!(f.level, 6);
             assert_eq!(f.column_family_name, "cf1");
             assert!(!f.name.is_empty());
             assert_eq!(f.start_key.as_ref().unwrap().as_slice(), "k1".as_bytes());
@@ -760,6 +897,38 @@ fn fifo_compaction_test() {
             assert_eq!(f.num_entries, 5);
             assert_eq!(f.num_deletions, 0);
         });
+    }
+}
+
+#[test]
+fn wait_for_compact_test() {
+    let path = DBPath::new("_rust_rocksdb_wait_for_compact_test");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+
+        // set wait for compact options
+        let mut wait_for_compact_opts: WaitForCompactOptions = WaitForCompactOptions::default();
+        wait_for_compact_opts.set_abort_on_pause(false);
+        wait_for_compact_opts.set_flush(true);
+
+        let cfs = vec!["cf1"];
+        let db = DB::open_cf(&opts, &path, cfs).unwrap();
+        let cf1 = db.cf_handle("cf1").unwrap();
+        db.put_cf(&cf1, b"k1", b"v1").unwrap();
+        db.put_cf(&cf1, b"k2", b"v2").unwrap();
+        db.put_cf(&cf1, b"k3", b"v3").unwrap();
+        db.put_cf(&cf1, b"k4", b"v4").unwrap();
+        db.put_cf(&cf1, b"k5", b"v5").unwrap();
+
+        db.put(b"k1", b"v1").unwrap();
+        db.put(b"k2", b"v2").unwrap();
+        db.put(b"k3", b"v3").unwrap();
+        db.put(b"k4", b"v4").unwrap();
+        db.put(b"k5", b"v5").unwrap();
+
+        db.wait_for_compact(&wait_for_compact_opts).unwrap()
     }
 }
 
@@ -827,133 +996,140 @@ fn prefix_extract_and_iterate_test() {
 
 #[test]
 fn get_with_cache_and_bulkload_test() {
-    let path = DBPath::new("_rust_rocksdb_get_with_cache_and_bulkload_test");
-    let log_path = DBPath::new("_rust_rocksdb_log_path_test");
+    let batches = [
+        WriteBatch::default(),
+        WriteBatch::with_capacity_bytes(13),
+        WriteBatch::with_capacity_bytes(100_000),
+    ];
+    for mut batch in batches {
+        let path = DBPath::new("_rust_rocksdb_get_with_cache_and_bulkload_test");
+        let log_path = DBPath::new("_rust_rocksdb_log_path_test");
 
-    // create options
-    let mut opts = Options::default();
-    opts.create_if_missing(true);
-    opts.create_missing_column_families(true);
-    opts.set_wal_bytes_per_sync(8 << 10); // 8KB
-    opts.set_writable_file_max_buffer_size(512 << 10); // 512KB
-    opts.set_enable_write_thread_adaptive_yield(true);
-    opts.set_unordered_write(true);
-    opts.set_max_subcompactions(2);
-    opts.set_max_background_jobs(4);
-    opts.set_use_adaptive_mutex(true);
-    opts.set_db_log_dir(&log_path);
-    opts.set_memtable_whole_key_filtering(true);
-    opts.set_dump_malloc_stats(true);
-
-    // trigger all sst files in L1/2 instead of L0
-    opts.set_max_bytes_for_level_base(64 << 10); // 64KB
-
-    {
-        // set block based table and cache
-        let cache = Cache::new_lru_cache(512 << 10);
-        assert_eq!(cache.get_usage(), 0);
-        let mut block_based_opts = BlockBasedOptions::default();
-        block_based_opts.set_block_cache(&cache);
-        block_based_opts.set_cache_index_and_filter_blocks(true);
-        opts.set_block_based_table_factory(&block_based_opts);
-
-        // open db
-        let db = DB::open(&opts, &path).unwrap();
-
-        // write a lot
-        let mut batch = WriteBatch::default();
-        for i in 0..10_000 {
-            batch.put(format!("{i:0>4}").as_bytes(), b"v");
-        }
-        assert!(db.write(batch).is_ok());
-
-        // flush memory table to sst and manual compaction
-        assert!(db.flush().is_ok());
-        db.compact_range(Some(format!("{:0>4}", 0).as_bytes()), None::<Vec<u8>>);
-
-        // get -> trigger caching
-        let _ = db.get(b"1");
-        assert!(cache.get_usage() > 0);
-
-        // get approximated memory usage
-        let mem_usage = get_memory_usage_stats(Some(&[&db]), None).unwrap();
-        assert!(mem_usage.mem_table_total > 0);
-
-        // get approximated cache usage
-        let mem_usage = get_memory_usage_stats(None, Some(&[&cache])).unwrap();
-        assert!(mem_usage.cache_total > 0);
-    }
-
-    // bulk loading
-    {
-        // open db
-        let db = DB::open(&opts, &path).unwrap();
-
-        // try to get key
-        let iter = db.iterator(IteratorMode::Start);
-        for (expected, (k, _)) in iter.map(Result::unwrap).enumerate() {
-            assert_eq!(k.as_ref(), format!("{expected:0>4}").as_bytes());
-        }
-
-        // check live files (sst files meta)
-        let livefiles = db.live_files().unwrap();
-        assert_eq!(livefiles.len(), 1);
-        livefiles.iter().for_each(|f| {
-            assert_eq!(f.level, 2);
-            assert_eq!(f.column_family_name, "default");
-            assert!(!f.name.is_empty());
-            assert_eq!(
-                f.start_key.as_ref().unwrap().as_slice(),
-                format!("{:0>4}", 0).as_bytes()
-            );
-            assert_eq!(
-                f.end_key.as_ref().unwrap().as_slice(),
-                format!("{:0>4}", 9999).as_bytes()
-            );
-            assert_eq!(f.num_entries, 10000);
-            assert_eq!(f.num_deletions, 0);
-        });
-
-        // delete sst file in range (except L0)
-        assert!(db
-            .delete_file_in_range(
-                format!("{:0>4}", 0).as_bytes(),
-                format!("{:0>4}", 9999).as_bytes()
-            )
-            .is_ok());
-        let livefiles = db.live_files().unwrap();
-        assert_eq!(livefiles.len(), 0);
-
-        // try to get a deleted key
-        assert!(db.get(format!("{:0>4}", 123).as_bytes()).unwrap().is_none());
-    }
-
-    // raise error when db exists
-    {
-        opts.set_error_if_exists(true);
-        assert!(DB::open(&opts, &path).is_err());
-    }
-
-    // disable all threads
-    {
-        // create new options
+        // create options
         let mut opts = Options::default();
-        opts.set_max_background_jobs(0);
-        opts.set_stats_dump_period_sec(0);
-        opts.set_stats_persist_period_sec(0);
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        opts.set_wal_bytes_per_sync(8 << 10); // 8KB
+        opts.set_writable_file_max_buffer_size(512 << 10); // 512KB
+        opts.set_enable_write_thread_adaptive_yield(true);
+        opts.set_unordered_write(true);
+        opts.set_max_subcompactions(2);
+        opts.set_max_background_jobs(4);
+        opts.set_use_adaptive_mutex(true);
+        opts.set_db_log_dir(&log_path);
+        opts.set_memtable_whole_key_filtering(true);
+        opts.set_dump_malloc_stats(true);
+        opts.set_level_compaction_dynamic_level_bytes(false);
 
-        // test Env::Default()->SetBackgroundThreads(0, Env::Priority::BOTTOM);
-        let mut env = Env::new().unwrap();
-        env.set_bottom_priority_background_threads(0);
-        opts.set_env(&env);
+        // trigger all sst files in L1/2 instead of L0
+        opts.set_max_bytes_for_level_base(64 << 10); // 64KB
 
-        // open db
-        let db = DB::open(&opts, &path).unwrap();
+        {
+            // set block based table and cache
+            let cache = Cache::new_lru_cache(512 << 10);
+            assert_eq!(cache.get_usage(), 0);
+            let mut block_based_opts = BlockBasedOptions::default();
+            block_based_opts.set_block_cache(&cache);
+            block_based_opts.set_cache_index_and_filter_blocks(true);
+            opts.set_block_based_table_factory(&block_based_opts);
 
-        // try to get key
-        let iter = db.iterator(IteratorMode::Start);
-        for (expected, (k, _)) in iter.map(Result::unwrap).enumerate() {
-            assert_eq!(k.as_ref(), format!("{expected:0>4}").as_bytes());
+            // open db
+            let db = DB::open(&opts, &path).unwrap();
+
+            // write a lot
+            for i in 0..10_000 {
+                batch.put(format!("{i:0>4}").as_bytes(), b"v");
+            }
+            assert!(db.write(batch).is_ok());
+
+            // flush memory table to sst and manual compaction
+            assert!(db.flush().is_ok());
+            db.compact_range(Some(format!("{:0>4}", 0).as_bytes()), None::<Vec<u8>>);
+
+            // get -> trigger caching
+            let _ = db.get(b"1");
+            assert!(cache.get_usage() > 0);
+
+            // get approximated memory usage
+            let mem_usage = get_memory_usage_stats(Some(&[&db]), None).unwrap();
+            assert!(mem_usage.mem_table_total > 0);
+
+            // get approximated cache usage
+            let mem_usage = get_memory_usage_stats(None, Some(&[&cache])).unwrap();
+            assert!(mem_usage.cache_total > 0);
+        }
+
+        // bulk loading
+        {
+            // open db
+            let db = DB::open(&opts, &path).unwrap();
+
+            // try to get key
+            let iter = db.iterator(IteratorMode::Start);
+            for (expected, (k, _)) in iter.map(Result::unwrap).enumerate() {
+                assert_eq!(k.as_ref(), format!("{expected:0>4}").as_bytes());
+            }
+
+            // check live files (sst files meta)
+            let livefiles = db.live_files().unwrap();
+            assert_eq!(livefiles.len(), 1);
+            livefiles.iter().for_each(|f| {
+                assert_eq!(f.level, 2);
+                assert_eq!(f.column_family_name, "default");
+                assert!(!f.name.is_empty());
+                assert_eq!(
+                    f.start_key.as_ref().unwrap().as_slice(),
+                    format!("{:0>4}", 0).as_bytes()
+                );
+                assert_eq!(
+                    f.end_key.as_ref().unwrap().as_slice(),
+                    format!("{:0>4}", 9999).as_bytes()
+                );
+                assert_eq!(f.num_entries, 10000);
+                assert_eq!(f.num_deletions, 0);
+            });
+
+            // delete sst file in range (except L0)
+            assert!(db
+                .delete_file_in_range(
+                    format!("{:0>4}", 0).as_bytes(),
+                    format!("{:0>4}", 9999).as_bytes()
+                )
+                .is_ok());
+            let livefiles = db.live_files().unwrap();
+            assert_eq!(livefiles.len(), 0);
+
+            // try to get a deleted key
+            assert!(db.get(format!("{:0>4}", 123).as_bytes()).unwrap().is_none());
+        }
+
+        // raise error when db exists
+        {
+            opts.set_error_if_exists(true);
+            assert!(DB::open(&opts, &path).is_err());
+        }
+
+        // disable all threads
+        {
+            // create new options
+            let mut opts = Options::default();
+            opts.set_max_background_jobs(0);
+            opts.set_stats_dump_period_sec(0);
+            opts.set_stats_persist_period_sec(0);
+
+            // test Env::Default()->SetBackgroundThreads(0, Env::Priority::BOTTOM);
+            let mut env = Env::new().unwrap();
+            env.set_bottom_priority_background_threads(0);
+            opts.set_env(&env);
+
+            // open db
+            let db = DB::open(&opts, &path).unwrap();
+
+            // try to get key
+            let iter = db.iterator(IteratorMode::Start);
+            for (expected, (k, _)) in iter.map(Result::unwrap).enumerate() {
+                assert_eq!(k.as_ref(), format!("{expected:0>4}").as_bytes());
+            }
         }
     }
 }
@@ -979,6 +1155,7 @@ fn get_with_cache_and_bulkload_and_blobs_test() {
     opts.set_dump_malloc_stats(true);
     opts.set_enable_blob_files(true);
     opts.set_min_blob_size(256); // set small to ensure it is actually used
+    opts.set_level_compaction_dynamic_level_bytes(false);
 
     // trigger all sst files in L1/2 instead of L0
     opts.set_max_bytes_for_level_base(64 << 10); // 64KB
@@ -1395,5 +1572,149 @@ fn cuckoo() {
         assert_eq!(r.unwrap().unwrap(), b"v2");
         assert!(db.delete(b"k1").is_ok());
         assert!(db.get(b"k1").unwrap().is_none());
+    }
+}
+
+#[derive(Default)]
+struct EvilAsRef {
+    toggle: AtomicUsize,
+}
+
+impl AsRef<[u8]> for EvilAsRef {
+    fn as_ref(&self) -> &[u8] {
+        if self.toggle.fetch_xor(1, Ordering::Relaxed) == 0 {
+            b""
+        } else {
+            b"lorem ipsum dolor sit amet"
+        }
+    }
+}
+
+#[test]
+fn evil_as_ref() {
+    let path = DBPath::new("_rust_rocksdb_evil_as_ref");
+    let db = DB::open_default(&path).unwrap();
+
+    let evil = EvilAsRef {
+        toggle: AtomicUsize::new(0),
+    };
+
+    let result = &db.multi_get([evil])[0];
+    assert!(result.as_ref().unwrap().is_none());
+}
+
+#[test]
+fn test_atomic_flush_cfs() {
+    let n = DBPath::new("_rust_rocksdb_atomic_flush_cfs");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        opts.set_atomic_flush(true);
+
+        let db = DB::open_cf(&opts, &n, ["cf1", "cf2"]).unwrap();
+        let cf1 = db.cf_handle("cf1").unwrap();
+        let cf2 = db.cf_handle("cf2").unwrap();
+
+        let mut write_options = rocksdb::WriteOptions::new();
+        write_options.disable_wal(true);
+
+        db.put_cf_opt(&cf1, "k11", "v11", &write_options).unwrap();
+        db.put_cf_opt(&cf2, "k21", "v21", &write_options).unwrap();
+
+        let mut opts = rocksdb::FlushOptions::new();
+        opts.set_wait(true);
+        db.flush_cfs_opt(&[&cf1, &cf2], &opts).unwrap();
+    }
+
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        opts.set_atomic_flush(true);
+
+        let db = DB::open_cf(&opts, &n, ["cf1", "cf2"]).unwrap();
+        let cf1 = db.cf_handle("cf1").unwrap();
+        let cf2 = db.cf_handle("cf2").unwrap();
+
+        assert_eq!(
+            db.get_cf(&cf1, "k11").unwrap(),
+            Some("v11".as_bytes().to_vec())
+        );
+        assert_eq!(
+            db.get_cf(&cf2, "k21").unwrap(),
+            Some("v21".as_bytes().to_vec())
+        );
+    }
+}
+
+#[test]
+fn test_full_history_ts_low() {
+    let path = DBPath::new("_rust_full_history_ts_low");
+    let _ = DB::destroy(&Options::default(), &path);
+
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+
+        let mut cf_opts = Options::default();
+        cf_opts.set_comparator_with_ts(
+            U64Comparator::NAME,
+            U64Timestamp::SIZE,
+            Box::new(U64Comparator::compare),
+            Box::new(U64Comparator::compare_ts),
+            Box::new(U64Comparator::compare_without_ts),
+        );
+
+        let cfs = vec![("cf", cf_opts)];
+
+        let db = DB::open_cf_with_opts(&opts, &path, cfs).unwrap();
+        let cf = db.cf_handle("cf").unwrap();
+
+        let ts = U64Timestamp::new(1);
+        db.increase_full_history_ts_low(&cf, ts).unwrap();
+        let ret = U64Timestamp::from(db.get_full_history_ts_low(&cf).unwrap().as_slice());
+        assert_eq!(ts, ret);
+
+        let _ = DB::destroy(&Options::default(), &path);
+    }
+}
+
+#[test]
+fn test_get_approximate_sizes_cf() {
+    let path = DBPath::new("_rust_rocksdb_get_approximate_sizes_cf_test");
+    let _ = DB::destroy(&Options::default(), &path);
+
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+
+        let cf_opts = Options::default();
+        let cfs = vec![("default", cf_opts)];
+
+        let db = DB::open_cf_with_opts(&opts, &path, cfs).unwrap();
+        let cf = db.cf_handle("default").unwrap();
+
+        // Insert some data
+        for i in 0..1000 {
+            let key = format!("key_{i:04}");
+            let value = format!("value_{i:04}");
+            db.put_cf(&cf, key.as_bytes(), value.as_bytes()).unwrap();
+        }
+
+        // Flush to ensure data is written to disk
+        db.flush_cf(&cf).unwrap();
+
+        // Get approximate sizes
+        let start_key = b"key_0000";
+        let end_key = b"key_0999";
+        let sizes = db.get_approximate_sizes_cf(&cf, &[rocksdb::Range::new(start_key, end_key)]);
+
+        // Check that the sizes are greater than zero
+        assert!(sizes[0] > 0);
+
+        let _ = DB::destroy(&Options::default(), &path);
     }
 }

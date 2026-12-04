@@ -11,7 +11,7 @@ serde_json = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-rocksdb = { version = "0.21", optional = true }
+rocksdb = { version = "0.24", optional = true }
 lru = "0.16.3"
 uuid = { workspace = true }
 

@@ -37,7 +37,6 @@ rand = "0.9.3"
 blake3 = "1.3"
 sha2 = "0.10"
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
-prost = "0.12"
 bytes = "1"
 axum = { version = "0.7", features = ["macros"] }
 serde_with = "3.4"
@@ -51,7 +50,6 @@ libp2p = { version = "0.56", default-features = false, features = ["tokio", "tcp
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
 rcgen = "0.14"
 bincode = "1.3"
-rocksdb = { version = "0.21", features = ["static"] }
 
 [patch.crates-io]
 rocksdb = { path = "vendor/rocksdb" }

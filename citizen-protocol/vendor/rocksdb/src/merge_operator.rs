@@ -37,7 +37,11 @@
 //!    Some(result)
 //! }
 //!
-//!let path = "_rust_path_to_rocksdb";
+//!let tempdir = tempfile::Builder::new()
+//!    .prefix("_rust_path_to_rocksdb")
+//!    .tempdir()
+//!    .expect("Failed to create temporary path for the _rust_path_to_rocksdb");
+//!let path = tempdir.path();
 //!let mut opts = Options::default();
 //!
 //!opts.create_if_missing(true);
@@ -77,7 +81,7 @@ pub struct MergeOperatorCallback<F: MergeFn, PF: MergeFn> {
 }
 
 pub unsafe extern "C" fn destructor_callback<F: MergeFn, PF: MergeFn>(raw_cb: *mut c_void) {
-    drop(Box::from_raw(raw_cb as *mut MergeOperatorCallback<F, PF>));
+    drop(unsafe { Box::from_raw(raw_cb as *mut MergeOperatorCallback<F, PF>) });
 }
 
 pub unsafe extern "C" fn delete_callback(
@@ -86,17 +90,14 @@ pub unsafe extern "C" fn delete_callback(
     value_length: size_t,
 ) {
     if !value.is_null() {
-        drop(Box::from_raw(slice::from_raw_parts_mut(
-            value as *mut u8,
-            value_length,
-        )));
+        drop(unsafe { Box::from_raw(slice::from_raw_parts_mut(value as *mut u8, value_length)) });
     }
 }
 
 pub unsafe extern "C" fn name_callback<F: MergeFn, PF: MergeFn>(
     raw_cb: *mut c_void,
 ) -> *const c_char {
-    let cb = &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>);
+    let cb = unsafe { &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>) };
     cb.name.as_ptr()
 }
 
@@ -112,26 +113,23 @@ pub unsafe extern "C" fn full_merge_callback<F: MergeFn, PF: MergeFn>(
     success: *mut u8,
     new_value_length: *mut size_t,
 ) -> *mut c_char {
-    let cb = &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>);
+    let cb = unsafe { &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>) };
     let operands = &MergeOperands::new(operands_list, operands_list_len, num_operands);
-    let key = slice::from_raw_parts(raw_key as *const u8, key_len);
+    let key = unsafe { slice::from_raw_parts(raw_key as *const u8, key_len) };
     let oldval = if existing_value.is_null() {
         None
     } else {
-        Some(slice::from_raw_parts(
-            existing_value as *const u8,
-            existing_value_len,
-        ))
+        Some(unsafe { slice::from_raw_parts(existing_value as *const u8, existing_value_len) })
     };
     (cb.full_merge_fn)(key, oldval, operands).map_or_else(
         || {
-            *new_value_length = 0;
-            *success = 0_u8;
+            unsafe { *new_value_length = 0 };
+            unsafe { *success = 0_u8 };
             ptr::null_mut() as *mut c_char
         },
         |result| {
-            *new_value_length = result.len() as size_t;
-            *success = 1_u8;
+            unsafe { *new_value_length = result.len() as size_t };
+            unsafe { *success = 1_u8 };
             Box::into_raw(result.into_boxed_slice()) as *mut c_char
         },
     )
@@ -147,18 +145,18 @@ pub unsafe extern "C" fn partial_merge_callback<F: MergeFn, PF: MergeFn>(
     success: *mut u8,
     new_value_length: *mut size_t,
 ) -> *mut c_char {
-    let cb = &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>);
+    let cb = unsafe { &mut *(raw_cb as *mut MergeOperatorCallback<F, PF>) };
     let operands = &MergeOperands::new(operands_list, operands_list_len, num_operands);
-    let key = slice::from_raw_parts(raw_key as *const u8, key_len);
+    let key = unsafe { slice::from_raw_parts(raw_key as *const u8, key_len) };
     (cb.partial_merge_fn)(key, None, operands).map_or_else(
         || {
-            *new_value_length = 0;
-            *success = 0_u8;
+            unsafe { *new_value_length = 0 };
+            unsafe { *success = 0_u8 };
             ptr::null_mut::<c_char>()
         },
         |result| {
-            *new_value_length = result.len() as size_t;
-            *success = 1_u8;
+            unsafe { *new_value_length = result.len() as size_t };
+            unsafe { *success = 1_u8 };
             Box::into_raw(result.into_boxed_slice()) as *mut c_char
         },
     )
@@ -211,10 +209,7 @@ impl MergeOperands {
                 let len_ptr = (base_len + (spacing_len * index)) as *const size_t;
                 let len = *len_ptr;
                 let ptr = base + (spacing * index);
-                Some(slice::from_raw_parts(
-                    *(ptr as *const *const u8) as *const u8,
-                    len,
-                ))
+                Some(slice::from_raw_parts(*(ptr as *const *const u8), len))
             }
         }
     }
