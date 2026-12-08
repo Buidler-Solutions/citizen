@@ -63,6 +63,7 @@ This document describes the post-quantum work that is implemented in this worksp
 - The WASM module takes all entropy from the host and has zero imports, so host entropy quality is the caller's responsibility.
 - The hybrid wrap binds the wrap context (entry id or context id plus reader DID) and the ML-KEM ciphertext into the key derivation, so wraps for the same reader in different entries share no key.
 - HNDL guidance: encrypt-then-commit flows should adopt hybrid wraps for new data; existing legacy wraps remain readable and can be re-wrapped on the next write.
+- Enforcement is per namespace through `require_signature_scheme`; `docs/POST_QUANTUM_ENFORCEMENT_RUNBOOK.md` covers the rule shape, rollout, verification steps, and rollback.
 
 Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
 

@@ -4914,6 +4914,65 @@ mod tests {
     }
 
     #[test]
+    fn downgrade_attempts_against_hybrid_namespace_are_rejected() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature_scheme".into(),
+                config: json!({"scheme": "hybrid-ed25519-mldsa65"}),
+            }],
+        )]);
+
+        // A legacy bare-hex Ed25519 signature replayed against the namespace.
+        let mut legacy = ed25519_signed_entry(namespace);
+        legacy.signature = legacy
+            .signature
+            .trim_start_matches("ed25519:")
+            .to_string();
+        let err = ledger
+            .validate_entry_submission(&legacy)
+            .expect_err("legacy Ed25519 replay must fail");
+        assert!(err
+            .to_string()
+            .contains("requires signature scheme 'hybrid-ed25519-mldsa65'"));
+
+        // A hybrid signature relabelled as Ed25519.
+        let key = hybrid_test_key();
+        let mut relabelled = test_entry(namespace);
+        relabelled.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut relabelled, &key, ENTRY_SIGNING_DOMAIN_V2);
+        let hybrid_payload = relabelled
+            .signature
+            .trim_start_matches("hybrid-ed25519-mldsa65:")
+            .to_string();
+        relabelled.signature = format!("ed25519:{hybrid_payload}");
+        let err = ledger
+            .validate_entry_submission(&relabelled)
+            .expect_err("relabelled hybrid signature must fail the scheme rule");
+        assert!(err
+            .to_string()
+            .contains("requires signature scheme 'hybrid-ed25519-mldsa65'"));
+
+        // A hybrid label with the ML-DSA component stripped off.
+        let mut stripped = test_entry(namespace);
+        stripped.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut stripped, &key, ENTRY_SIGNING_DOMAIN_V2);
+        let hybrid_hex = stripped
+            .signature
+            .trim_start_matches("hybrid-ed25519-mldsa65:")
+            .to_string();
+        stripped.signature = format!("hybrid-ed25519-mldsa65:{}", &hybrid_hex[..128]);
+        let err = ledger
+            .validate_entry_submission(&stripped)
+            .expect_err("stripping the ML-DSA component must fail verification");
+        assert!(err
+            .to_string()
+            .contains("hybrid signature verification failed"));
+    }
+
+    #[test]
     fn require_signature_scheme_rejects_unknown_config_scheme() {
         let ledger = Ledger::in_memory();
         let namespace = "audit.procurement";
