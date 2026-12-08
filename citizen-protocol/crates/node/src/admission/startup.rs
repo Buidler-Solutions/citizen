@@ -237,6 +237,17 @@ fn compute_local_genesis_hash<S: LedgerStorage>(storage: &S) -> Result<String, A
 
 #[cfg(test)]
 mod tests {
+
+    // Startup metrics are process-global, so tests that reset or assert on them
+    // must not interleave with each other.
+    static METRICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     use super::*;
     use citizen_storage::MemoryStorage;
 
@@ -275,6 +286,7 @@ mod tests {
 
     #[test]
     fn preflight_runtime_network_policy_depends_on_baked_identity() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let mut settings = base_settings();
@@ -293,6 +305,7 @@ mod tests {
 
     #[test]
     fn preflight_requires_manifest_when_enforced() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let mut settings = base_settings();
@@ -304,6 +317,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_placeholder_manifest_path() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let mut settings = base_settings();
@@ -319,6 +333,7 @@ mod tests {
 
     #[test]
     fn preflight_allows_no_manifest_when_not_enforced() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let settings = base_settings();
@@ -330,6 +345,7 @@ mod tests {
     }
     #[test]
     fn preflight_rejects_expired_manifest() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let genesis_hash = compute_local_genesis_hash(&storage).expect("genesis hash");
@@ -350,6 +366,7 @@ mod tests {
 
     #[test]
     fn preflight_accepts_fresh_manifest() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let genesis_hash = compute_local_genesis_hash(&storage).expect("genesis hash");
@@ -367,6 +384,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_manifest_with_empty_allowlist() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let genesis_hash = compute_local_genesis_hash(&storage).expect("genesis hash");
@@ -386,6 +404,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_invalid_manifest_signature() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let genesis_hash = compute_local_genesis_hash(&storage).expect("genesis hash");
@@ -416,6 +435,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_manifest_genesis_mismatch() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let issued_at = unix_now();
@@ -435,6 +455,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_local_genesis_mismatch() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let issued_at = unix_now();
@@ -456,6 +477,7 @@ mod tests {
 
     #[test]
     fn preflight_records_startup_failure_reason_metric() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let mut settings = base_settings();
@@ -484,6 +506,7 @@ mod tests {
 
     #[test]
     fn preflight_records_manifest_verification_duration_metric() {
+        let _metrics = metrics_test_lock();
         reset_metrics();
         let storage = MemoryStorage::new();
         let genesis_hash = compute_local_genesis_hash(&storage).expect("genesis hash");

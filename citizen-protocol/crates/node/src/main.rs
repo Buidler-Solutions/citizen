@@ -14,7 +14,10 @@ use chrono::Utc;
 use uuid::Uuid;
 use citizen_api::{ApiClientProfile, ApiEdgeConfig, ApiServer, MinioOffchainObjectStoreConfig};
 use citizen_consensus::{BlockSyncer, ConsensusEngine};
-use citizen_crypto::{verifying_key_to_string, KeyRegistry, ValidatorKeypair};
+use citizen_crypto::{
+    entry_signing_message, hash_block_header, sign_message, verifying_key_to_string,
+    KeyRegistry, ValidatorKeypair,
+};
 use citizen_ledger::Ledger;
 use citizen_execution::ExecutionConfig;
 use citizen_network::{
@@ -323,6 +326,20 @@ async fn main() -> anyhow::Result<()> {
             })))
         };
 
+        if let Some(settings) = config.checkpoint_anchor_settings()? {
+            let poll_secs = (config.block_time_millis.saturating_mul(5) / 1000).max(5);
+            tracing::info!(
+                namespace = %settings.namespace,
+                interval_blocks = settings.interval_blocks,
+                "checkpoint anchor emitter enabled"
+            );
+            spawn_checkpoint_anchor_task(
+                Arc::clone(&ledger),
+                settings,
+                Duration::from_secs(poll_secs),
+            );
+        }
+
         let mut consensus = ConsensusEngine::new(
             config.validator_id.clone(),
             keypair,
@@ -516,6 +533,145 @@ fn build_local_ledger(
 
 /// Load everything needed to verify commit proofs without a running consensus
 /// engine: configured validator keys plus the persisted validator-set snapshot.
+
+#[derive(Clone)]
+struct CheckpointAnchorSettings {
+    namespace: String,
+    interval_blocks: u64,
+    signing_key_hex: String,
+    validator_id: ValidatorId,
+    validator_keypair: ValidatorKeypair,
+}
+
+impl NodeConfig {
+    fn checkpoint_anchor_settings(&self) -> Result<Option<CheckpointAnchorSettings>, ProtocolError> {
+        let Some(config) = &self.checkpoint_anchor else {
+            return Ok(None);
+        };
+        if config.signing_key_hex.trim().is_empty() {
+            return Err(ProtocolError::crypto(
+                "checkpoint_anchor.signing_key_hex must not be empty",
+            ));
+        }
+        // Derive once at startup so a bad seed fails fast instead of on the
+        // first anchor interval.
+        citizen_pqsign::SlhDsaSigningKey::from_seed_hex(&config.signing_key_hex).map_err(
+            |err| ProtocolError::crypto(format!("invalid checkpoint anchor key: {err}")),
+        )?;
+        if config.interval_blocks == 0 {
+            return Err(ProtocolError::crypto(
+                "checkpoint_anchor.interval_blocks must be greater than zero",
+            ));
+        }
+        Ok(Some(CheckpointAnchorSettings {
+            namespace: config.namespace.clone(),
+            interval_blocks: config.interval_blocks,
+            signing_key_hex: config.signing_key_hex.clone(),
+            validator_id: self.validator_id.clone(),
+            validator_keypair: self.load_or_generate_keypair()?,
+        }))
+    }
+}
+
+/// Emits one ANCHOR_CHECKPOINT entry when the chain tip has advanced by at
+/// least `interval_blocks` past the last anchor in the namespace. Returns
+/// whether an anchor was written.
+fn emit_checkpoint_anchor<S: LedgerStorage + 'static>(
+    ledger: &Ledger<S>,
+    settings: &CheckpointAnchorSettings,
+) -> Result<bool, ProtocolError> {
+    let latest_height = ledger.storage().latest_height()?;
+    if latest_height == 0 {
+        return Ok(false);
+    }
+
+    let namespace_entries = ledger.storage().namespace_entries(&settings.namespace)?;
+    let last_anchor = namespace_entries
+        .iter()
+        .filter(|entry| entry.action == "ANCHOR_CHECKPOINT")
+        .filter_map(|entry| entry.payload.get("height").and_then(serde_json::Value::as_u64))
+        .max();
+    if let Some(last) = last_anchor {
+        if latest_height < last.saturating_add(settings.interval_blocks) {
+            return Ok(false);
+        }
+    }
+
+    let block = ledger
+        .storage()
+        .get_block(latest_height)?
+        .ok_or_else(|| {
+            ProtocolError::storage(format!("missing block at anchored height {latest_height}"))
+        })?;
+    let block_hash = hash_block_header(&block.header);
+
+    let anchor_key = citizen_pqsign::SlhDsaSigningKey::from_seed_hex(&settings.signing_key_hex)
+        .map_err(|err| ProtocolError::crypto(format!("invalid checkpoint anchor key: {err}")))?;
+    let anchor_public_key = anchor_key.verifying_key().public_key_hex();
+    let anchor_signature = citizen_pqsign::sign_slhdsa(
+        &anchor_key,
+        citizen_pqsign::SLH_DSA_SIGNING_DOMAIN,
+        citizen_pqsign::checkpoint_anchor_message(latest_height, &block_hash).as_bytes(),
+    );
+
+    let mut entry = LedgerEntry {
+        entry_id: Uuid::new_v4(),
+        namespace: settings.namespace.clone(),
+        action: "ANCHOR_CHECKPOINT".to_string(),
+        object_id: format!("anchor-{latest_height}"),
+        payload: json!({
+            "height": latest_height,
+            "block_hash": block_hash,
+            "anchor_public_key": anchor_public_key,
+            "anchor_signature": anchor_signature,
+        }),
+        privacy_flag: false,
+        privacy_mode: PrivacyMode::None,
+        payload_commitment: None,
+        ciphertext_hex: None,
+        nonce_hex: None,
+        salt_hex: None,
+        kdf_params: None,
+        consent_receipt: None,
+        authorized_readers: Vec::new(),
+        custodian_policy_id: None,
+        field_reader_acls: BTreeMap::new(),
+        key_wrapped_secrets: Vec::new(),
+        revocation_events: Vec::new(),
+        author: settings.validator_id.clone(),
+        signature: String::new(),
+        timestamp: Utc::now().timestamp(),
+    };
+    let message = entry_signing_message(&entry);
+    let signature = sign_message(&settings.validator_keypair, message.as_bytes());
+    entry.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
+
+    ledger.apply_entry(entry)?;
+    tracing::info!(
+        height = latest_height,
+        namespace = %settings.namespace,
+        "checkpoint anchor committed"
+    );
+    Ok(true)
+}
+
+fn spawn_checkpoint_anchor_task<S: LedgerStorage + 'static>(
+    ledger: Arc<Ledger<S>>,
+    settings: CheckpointAnchorSettings,
+    poll_interval: Duration,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            match emit_checkpoint_anchor(ledger.as_ref(), &settings) {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(err) => tracing::warn!(?err, "checkpoint anchor emission failed"),
+            }
+        }
+    });
+}
+
 fn prime_key_registry(ledger: &Ledger<RocksDbStorage>, config: &NodeConfig) {
     for validator in &config.validators {
         if let Err(err) = ledger
@@ -873,6 +1029,18 @@ struct NodeConfig {
     offline_sync_bundle: Option<PathBuf>,
     #[serde(default = "default_offline_sync_poll_secs")]
     offline_sync_poll_interval_secs: u64,
+    #[serde(default)]
+    checkpoint_anchor: Option<CheckpointAnchorConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CheckpointAnchorConfig {
+    #[serde(default = "default_checkpoint_anchor_namespace")]
+    namespace: String,
+    /// 48-byte SLH-DSA-128s seed hex (`--scheme slhdsa-128s` keygen output).
+    signing_key_hex: String,
+    #[serde(default = "default_checkpoint_anchor_interval_blocks")]
+    interval_blocks: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1259,6 +1427,7 @@ impl Default for NodeConfig {
             offline_sync_enabled: false,
             offline_sync_bundle: None,
             offline_sync_poll_interval_secs: default_offline_sync_poll_secs(),
+            checkpoint_anchor: None,
         }
     }
 }
@@ -1313,6 +1482,14 @@ fn default_minio_key_prefix() -> String {
 
 fn default_api_port() -> u16 {
     8080
+}
+
+fn default_checkpoint_anchor_namespace() -> String {
+    "checkpoint.anchor".to_string()
+}
+
+fn default_checkpoint_anchor_interval_blocks() -> u64 {
+    100
 }
 
 fn default_rotation_secs() -> u64 {
@@ -1950,6 +2127,118 @@ mldsa_signing_key_hex = "{}"
                 .hybrid_public_key
                 .as_deref(),
             Some(hybrid_public_key.as_str())
+        );
+    }
+
+
+    #[test]
+    fn checkpoint_anchor_config_parses_and_rejects_bad_seeds() {
+        let config: NodeConfig = toml::from_str(
+            r#"validator_id = "validator-alpha"
+[checkpoint_anchor]
+signing_key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+"#,
+        )
+        .expect("anchor config deserializes");
+        let anchor = config.checkpoint_anchor.as_ref().expect("anchor config");
+        assert_eq!(anchor.namespace, "checkpoint.anchor");
+        assert_eq!(anchor.interval_blocks, 100);
+
+        let mut invalid = config.clone();
+        invalid.checkpoint_anchor.as_mut().expect("anchor config").signing_key_hex =
+            "not-hex".to_string();
+        match invalid.checkpoint_anchor_settings() {
+            Ok(_) => panic!("invalid seed must fail at startup"),
+            Err(err) => assert!(err.to_string().contains("invalid checkpoint anchor key")),
+        }
+    }
+
+    fn anchor_block(height: u64) -> Block {
+        Block {
+            header: BlockHeader {
+                height,
+                prev_hash: if height == 0 {
+                    "GENESIS".to_string()
+                } else {
+                    format!("height-{}", height - 1)
+                },
+                entry_root: "EMPTY".into(),
+                proposer: "validator-alpha".into(),
+                timestamp: 1_736_500_000 + height as i64,
+                commit_proof: CommitProof {
+                    aggregated_signature: String::new(),
+                    participant_ids: Default::default(),
+                    proof_scheme: None,
+                },
+            },
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checkpoint_anchor_emits_once_per_interval() {
+        use citizen_storage::MemoryStorage;
+        use citizen_types::{NamespaceDescriptor, NamespaceRule, NamespaceRuleset};
+        use std::collections::BTreeSet;
+
+        let storage = Arc::new(MemoryStorage::new());
+        for height in 0..=3u64 {
+            storage.store_block(anchor_block(height)).unwrap();
+        }
+        let ledger = Ledger::new(storage.clone(), KeyRegistry::new());
+        let anchor_key = citizen_pqsign::SlhDsaSigningKey::from_seed_hex(&hex::encode(
+            [21u8; citizen_pqsign::SLH_DSA_KEYGEN_SEED_BYTES],
+        ))
+        .expect("anchor key");
+        ledger.bootstrap_namespaces(vec![NamespaceRuleset {
+            descriptor: NamespaceDescriptor {
+                namespace: "checkpoint.anchor".into(),
+                version: 1,
+                rules_hash: "anchor-v1".into(),
+                governed_by: "governance".into(),
+            },
+            writers: BTreeSet::new(),
+            validators: vec![NamespaceRule {
+                name: "checkpoint_anchor_policy".into(),
+                config: json!({"allowed_anchor_keys": [anchor_key.verifying_key().public_key_hex()]}),
+            }],
+        }]);
+        let settings = CheckpointAnchorSettings {
+            namespace: "checkpoint.anchor".into(),
+            interval_blocks: 2,
+            signing_key_hex: anchor_key.seed_hex(),
+            validator_id: "validator-alpha".into(),
+            validator_keypair: ValidatorKeypair::generate("validator-alpha".into()),
+        };
+
+        assert!(emit_checkpoint_anchor(&ledger, &settings).expect("first anchor"));
+        let entries = ledger
+            .storage()
+            .namespace_entries(&"checkpoint.anchor".to_string())
+            .expect("anchor entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].payload["height"], 3);
+        assert!(entries[0].payload["anchor_signature"]
+            .as_str()
+            .expect("anchor signature")
+            .starts_with("slhdsa-128s:"));
+
+        assert!(
+            !emit_checkpoint_anchor(&ledger, &settings).expect("second call"),
+            "the interval has not elapsed yet"
+        );
+
+        for height in 4..=5u64 {
+            storage.store_block(anchor_block(height)).unwrap();
+        }
+        assert!(emit_checkpoint_anchor(&ledger, &settings).expect("third anchor"));
+        assert_eq!(
+            ledger
+                .storage()
+                .namespace_entries(&"checkpoint.anchor".to_string())
+                .expect("anchor entries")
+                .len(),
+            2
         );
     }
 

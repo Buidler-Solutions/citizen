@@ -25,7 +25,7 @@ This document describes the post-quantum work that is implemented in this worksp
 | Simulation harness signing-scheme injection and commit-proof weight baseline | Implemented | `crates/simulation`, `crates/types` (`SimulationConfig.signing_scheme`) |
 | SLH-DSA-128s primitives (keygen, sign, verify over `citizen.checkpoint.v1`) | Implemented | `crates/pqsign`, `tools/validator-keygen` |
 | SLH-DSA-128s checkpoint anchor verification (`checkpoint_anchor_policy`) | Implemented | `crates/ledger` |
-| Periodic anchor emission by the node | Not implemented | anchors are submitted as `ANCHOR_CHECKPOINT` entries |
+| Periodic anchor emission by the node (`checkpoint_anchor` config block) | Implemented | `crates/node` |
 
 ## Formats
 
@@ -59,6 +59,18 @@ A `checkpoint.anchor` namespace can require `checkpoint_anchor_policy`, which va
 ```
 
 The rule fails closed unless: `config.allowed_anchor_keys` lists the public key, the height exists on the stored chain, `block_hash` matches the stored block's header hash, the SLH-DSA signature verifies over `checkpoint_anchor_message(height, block_hash)` in `citizen.checkpoint.v1`, and the height is strictly greater than the previous anchor in the namespace. Anchors are witnesses only: they never rewrite history.
+
+
+A node can emit anchors itself:
+
+```toml
+[checkpoint_anchor]
+namespace = "checkpoint.anchor"
+signing_key_hex = "<48-byte SLH-DSA-128s seed from `--scheme slhdsa-128s`>"
+interval_blocks = 100
+```
+
+The emitter polls the chain tip, and when the tip has advanced at least `interval_blocks` past the last anchor in the namespace it builds an `ANCHOR_CHECKPOINT` entry, signs the anchor payload with SLH-DSA, signs the entry itself with the validator key (so `require_signature` also works), and submits it through the normal ledger and gossip path. Bad seeds and a zero interval fail at startup rather than at the first interval.
 
 ## Vectors and verification
 
@@ -119,4 +131,4 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
-- Nodes do not emit `ANCHOR_CHECKPOINT` entries themselves yet; an operator or automation submits them once the namespace rule is active.
+- Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.
