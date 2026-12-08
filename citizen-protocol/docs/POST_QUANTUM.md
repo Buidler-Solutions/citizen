@@ -81,6 +81,8 @@ Reported `commit_proof_weight` is measured from a real signature of each scheme:
 
 Signing cost measured by the `hybrid_signing_is_slower_and_reports_baseline` test (median of 25 signatures): Ed25519 13 us versus hybrid 749 us in release, and 93 us versus 15,664 us in the debug profile. The ML-DSA half dominates and is the number the D1 parameter-set gate reads: ML-DSA-44 signatures (2,420 B) would cut the per-validator segment to about 4.4 KB and a 100-validator commit proof to about 440 KB if the 663 KB ML-DSA-65 figure proves too large for block and sync budgets.
 
+Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scenario finalized 5 blocks with ed25519 and 2 blocks with hybrid at 50 validators, and 0 blocks under either scheme at 100 validators, where a round needs 67 prevotes and the mock network plus 1 s block time is already the limit. Network latency percentiles are identical across schemes (p50 about 110 ms, p99 about 193 ms) because the mock model dominates; the finalization difference is hybrid signature verification cost inside message handling, which a release build reduces by roughly an order of magnitude. The 100-validator stall predates this work and is a harness timing limit, not a signing-scheme effect.
+
 ## Open gaps
 
 - Hybrid governance votes can use `ValidatorMetadata.hybrid_public_key` once vote verification is switched onto that field.
