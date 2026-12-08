@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { fetchBlockByHeight } from '../../lib/blocks';
-import { shortHash, toReadableDate } from '../../lib/format';
+import { commitProofScheme, shortHash, signatureScheme, toReadableDate } from '../../lib/format';
 import CopyableHash from '../../components/copyable-hash';
 import { blockDetailHref, parseBlockHeightParam } from '../../lib/block-routes';
 import { resolveBlockWeight, resolveEntryWeights } from '../../lib/indexer-metrics';
@@ -175,6 +175,10 @@ export default async function BlockDetailPage({
             />
           </div>
           <div className="row">
+            <span className="label">Proof scheme</span>
+            <span>{commitProofScheme(block.header.commit_proof.proof_scheme)}</span>
+          </div>
+          <div className="row">
             <span className="label">Aggregated signature</span>
             <CopyableHash
               label="aggregated signature"
@@ -295,6 +299,10 @@ export default async function BlockDetailPage({
                       value={asString(entryRecord?.payload_commitment)}
                       preview={shortHash(asString(entryRecord?.payload_commitment), 10)}
                     />
+                  </div>
+                  <div className="row">
+                    <span className="label">Entry signature scheme</span>
+                    <span>{signatureScheme(asString(entryRecord?.signature))}</span>
                   </div>
                   <div className="row">
                     <span className="label">Entry signature</span>

@@ -52,3 +52,19 @@ function makeBlock(height) {
     strict_1.default.equal(merged.nextCursor, '0');
     strict_1.default.equal(merged.hasMore, true);
 });
+(0, node_test_1.default)('isRestoredStateCompatible returns false when overlapping heights have different block identities', () => {
+    const initial = [makeBlock(5), makeBlock(4), makeBlock(3)];
+    const restored = [makeBlock(5), makeBlock(4), makeBlock(3)];
+    restored[0].header.entry_root = 'different-root';
+    strict_1.default.equal((0, blocks_list_state_1.isRestoredStateCompatible)(initial, restored), false);
+});
+(0, node_test_1.default)('isRestoredStateCompatible returns false when cache only has heights above current chain tip', () => {
+    const initial = [makeBlock(2), makeBlock(1), makeBlock(0)];
+    const restored = [makeBlock(12), makeBlock(11), makeBlock(10)];
+    strict_1.default.equal((0, blocks_list_state_1.isRestoredStateCompatible)(initial, restored), false);
+});
+(0, node_test_1.default)('isRestoredStateCompatible returns true for matching overlap despite additional cached pages', () => {
+    const initial = [makeBlock(8), makeBlock(7), makeBlock(6)];
+    const restored = [makeBlock(8), makeBlock(7), makeBlock(6), makeBlock(5), makeBlock(4)];
+    strict_1.default.equal((0, blocks_list_state_1.isRestoredStateCompatible)(initial, restored), true);
+});

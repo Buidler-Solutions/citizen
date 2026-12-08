@@ -19,3 +19,22 @@ export function shortHash(value: string | undefined, visible = 8): string {
   if (value.length <= visible * 2 + 3) return value;
   return `${value.slice(0, visible)}...${value.slice(-visible)}`;
 }
+
+const KNOWN_SCHEMES = ['ed25519', 'hybrid-ed25519-mldsa65', 'slhdsa-128s'] as const;
+
+/**
+ * Reads the scheme label a signature carries. Bare hex signatures predate the
+ * label convention and are Ed25519; anything with an unrecognised label is
+ * reported as unknown rather than guessed.
+ */
+export function signatureScheme(signature: string | undefined | null): string {
+  if (!signature) return 'unknown';
+  const separator = signature.indexOf(':');
+  if (separator <= 0) return 'ed25519';
+  const label = signature.slice(0, separator);
+  return (KNOWN_SCHEMES as readonly string[]).includes(label) ? label : 'unknown';
+}
+
+export function commitProofScheme(proofScheme: string | null | undefined): string {
+  return proofScheme && proofScheme.length > 0 ? proofScheme : 'ed25519 (legacy)';
+}

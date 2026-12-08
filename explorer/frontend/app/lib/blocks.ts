@@ -4,6 +4,7 @@ const nodeRuntimeBase = process.env.NEXT_PUBLIC_NODE_RUNTIME_URL ?? 'http://127.
 
 type CommitProof = {
   aggregated_signature: string;
+  proof_scheme?: string | null;
 };
 
 export type BlockSummary = {
@@ -165,6 +166,9 @@ function normalizeBlockSummaryItem(raw: unknown): BlockSummary | null {
   const aggregatedSignature = typeof commitProofCandidate?.aggregated_signature === 'string'
     ? commitProofCandidate.aggregated_signature
     : null;
+  const proofScheme = typeof commitProofCandidate?.proof_scheme === 'string'
+    ? commitProofCandidate.proof_scheme
+    : null;
   const entryCount =
     typeof value.entry_count === 'number'
       ? value.entry_count
@@ -196,6 +200,7 @@ function normalizeBlockSummaryItem(raw: unknown): BlockSummary | null {
       entry_root: entryRoot,
       commit_proof: {
         aggregated_signature: aggregatedSignature,
+        proof_scheme: proofScheme,
       },
     },
     entry_count: entryCount,
