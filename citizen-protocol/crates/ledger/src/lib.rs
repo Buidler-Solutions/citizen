@@ -3,7 +3,10 @@ use citizen_crypto::{
     split_signature_scheme, verify_commit_proof, verify_signature, KeyRegistry, SignatureScheme,
     ENTRY_SIGNING_DOMAIN_V2,
 };
-use citizen_pqsign::HybridVerifyingKey;
+use citizen_pqsign::{
+    checkpoint_anchor_message, verify_slhdsa, HybridVerifyingKey, SlhDsaVerifyingKey,
+    SLH_DSA_SIGNING_DOMAIN,
+};
 use citizen_execution::{ExecutionConfig, ExecutionEngine, ExecutionError, ExecutionResult, WasmHost};
 use citizen_storage::{LedgerStorage, MemoryStorage};
 use citizen_types::{
@@ -247,6 +250,7 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             "voter_registration_policy" => self.voter_registration_policy(entry, config),
             "voter_jurisdiction_policy" => self.voter_jurisdiction_policy(entry, config),
             "wasm_runtime_policy" => self.wasm_runtime_policy(entry, config),
+            "checkpoint_anchor_policy" => self.checkpoint_anchor_policy(entry, config),
             "interop_adapter_policy" => self.interop_adapter_policy(entry, config),
             // Off-chain encrypted file policy is enforced at the API edge
             // (size/mime/encryption-mode/action gates on the files endpoints).
@@ -1702,6 +1706,108 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                         entry.author, recipient, wash_count, wash_window_secs, max_wash_cycles
                     )));
                 }
+            }
+        }
+
+        Ok(())
+    }
+
+
+    fn checkpoint_anchor_policy(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
+        let fail = |message: String| ProtocolError::ValidationFailed(format!(
+            "checkpoint_anchor_policy: {message}"
+        ));
+        if entry.action != "ANCHOR_CHECKPOINT" {
+            return Err(fail(format!(
+                "unsupported action '{}'; only ANCHOR_CHECKPOINT is accepted",
+                entry.action
+            )));
+        }
+        let height = entry
+            .payload
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| fail("payload.height is required".to_string()))?;
+        let block_hash = entry
+            .payload
+            .get("block_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("payload.block_hash is required".to_string()))?;
+        let anchor_public_key = entry
+            .payload
+            .get("anchor_public_key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("payload.anchor_public_key is required".to_string()))?;
+        let anchor_signature = entry
+            .payload
+            .get("anchor_signature")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("payload.anchor_signature is required".to_string()))?;
+
+        let allowed_keys: HashSet<&str> = config
+            .get("allowed_anchor_keys")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if allowed_keys.is_empty() {
+            return Err(fail(
+                "config requires at least one allowed_anchor_keys entry".to_string(),
+            ));
+        }
+        if !allowed_keys
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(anchor_public_key))
+        {
+            return Err(fail(format!(
+                "anchor key {anchor_public_key} is not in allowed_anchor_keys"
+            )));
+        }
+
+        let latest_height = self
+            .storage
+            .latest_height()
+            .map_err(|err| fail(format!("storage error: {err}")))?;
+        if height > latest_height {
+            return Err(fail(format!(
+                "cannot anchor height {height}; chain tip is {latest_height}"
+            )));
+        }
+        let block = self
+            .storage
+            .get_block(height)
+            .map_err(|err| fail(format!("storage error: {err}")))?
+            .ok_or_else(|| fail(format!("no stored block at height {height}")))?;
+        let actual_hash = hash_block_header(&block.header);
+        if !actual_hash.eq_ignore_ascii_case(block_hash) {
+            return Err(fail(format!(
+                "block hash mismatch at height {height}: expected {actual_hash}"
+            )));
+        }
+
+        let verifying_key = SlhDsaVerifyingKey::from_public_key_hex(anchor_public_key)
+            .map_err(|err| fail(format!("invalid anchor public key: {err}")))?;
+        verify_slhdsa(
+            &verifying_key,
+            SLH_DSA_SIGNING_DOMAIN,
+            checkpoint_anchor_message(height, block_hash).as_bytes(),
+            anchor_signature,
+        )
+        .map_err(|err| fail(format!("invalid anchor signature: {err}")))?;
+
+        let namespace_entries = self
+            .storage
+            .namespace_entries(&entry.namespace)
+            .map_err(|err| fail(format!("storage error: {err}")))?;
+        if let Some(previous) = namespace_entries
+            .iter()
+            .filter(|prior| prior.action == "ANCHOR_CHECKPOINT")
+            .filter_map(|prior| prior.payload.get("height").and_then(Value::as_u64))
+            .max()
+        {
+            if height <= previous {
+                return Err(fail(format!(
+                    "anchor height {height} must be greater than the last anchor {previous}"
+                )));
             }
         }
 
@@ -3355,15 +3461,17 @@ mod tests {
     use super::Ledger;
     use crate::canonical_json;
     use citizen_crypto::{
-        entry_signing_message, sign_message, verifying_key_to_string, ValidatorKeypair,
-        ENTRY_SIGNING_DOMAIN_V2,
+        entry_signing_message, hash_block_header, sign_message, verifying_key_to_string,
+        ValidatorKeypair, ENTRY_SIGNING_DOMAIN_V2,
     };
-    use citizen_pqsign::{sign_hybrid, HybridSigningKey};
+    use citizen_pqsign::{
+        checkpoint_anchor_message, sign_hybrid, HybridSigningKey, SLH_DSA_SIGNING_DOMAIN,
+    };
     use citizen_execution::WasmHost;
     use citizen_storage::{LedgerStorage, MemoryStorage};
     use citizen_types::{
-        BlockHeader, CommitProof, EpochState, LedgerEntry, NamespaceDescriptor, NamespaceRule,
-        NamespaceRuleset, PrivacyMode, ValidatorMetadata, ValidatorPerformance,
+        Block, BlockHeader, CommitProof, EpochState, LedgerEntry, NamespaceDescriptor,
+        NamespaceRule, NamespaceRuleset, PrivacyMode, ValidatorMetadata, ValidatorPerformance,
         ValidatorSetSnapshot, ValidatorStatus,
     };
     use citizen_wallet::{sign_entry, EntryDraft, WalletKeypair};
@@ -5692,6 +5800,155 @@ mod tests {
         entry.payload = json!({"choice": "yes"});
         let err = ledger.apply_entry(entry).unwrap_err();
         assert!(err.to_string().contains("proposal_id is required"));
+    }
+
+
+    // ── Checkpoint anchor tests ────────────────────────────────────────
+
+    fn slhdsa_anchor_key() -> citizen_pqsign::SlhDsaSigningKey {
+        citizen_pqsign::SlhDsaSigningKey::from_seed_hex(&hex::encode(
+            [13u8; citizen_pqsign::SLH_DSA_KEYGEN_SEED_BYTES],
+        ))
+        .expect("anchor key")
+    }
+
+    fn anchor_block(height: u64) -> Block {
+        Block {
+            header: BlockHeader {
+                height,
+                prev_hash: if height == 0 {
+                    "GENESIS".to_string()
+                } else {
+                    format!("height-{}", height - 1)
+                },
+                entry_root: "EMPTY".into(),
+                proposer: "validator-alpha".into(),
+                timestamp: 1_736_500_000 + height as i64,
+                commit_proof: CommitProof {
+                    aggregated_signature: String::new(),
+                    participant_ids: Default::default(),
+                    proof_scheme: None,
+                },
+            },
+            entries: Vec::new(),
+        }
+    }
+
+    fn anchor_entry(height: u64, block_hash: &str, public_key: &str, signature: &str) -> LedgerEntry {
+        let mut entry = test_entry("checkpoint.anchor");
+        entry.action = "ANCHOR_CHECKPOINT".into();
+        entry.object_id = format!("anchor-{height}");
+        entry.payload = json!({
+            "height": height,
+            "block_hash": block_hash,
+            "anchor_public_key": public_key,
+            "anchor_signature": signature,
+        });
+        entry
+    }
+
+    fn anchor_namespace(public_key: &str) -> Vec<NamespaceRuleset> {
+        vec![namespace_with_rules(
+            "checkpoint.anchor",
+            vec![NamespaceRule {
+                name: "checkpoint_anchor_policy".into(),
+                config: json!({"allowed_anchor_keys": [public_key]}),
+            }],
+        )]
+    }
+
+    #[test]
+    fn checkpoint_anchor_policy_accepts_a_signed_anchor_once() {
+        let key = slhdsa_anchor_key();
+        let public_key = key.verifying_key().public_key_hex();
+        let ledger = Ledger::in_memory();
+        ledger.storage().store_block(anchor_block(0)).unwrap();
+        ledger.storage().store_block(anchor_block(1)).unwrap();
+        ledger.bootstrap_namespaces(anchor_namespace(&public_key));
+
+        let block_hash = hash_block_header(&anchor_block(1).header);
+        let signature = citizen_pqsign::sign_slhdsa(
+            &key,
+            SLH_DSA_SIGNING_DOMAIN,
+            checkpoint_anchor_message(1, &block_hash).as_bytes(),
+        );
+        let entry = anchor_entry(1, &block_hash, &public_key, &signature);
+        ledger.apply_entry(entry.clone()).expect("valid anchor");
+
+        let mut duplicate = entry.clone();
+        duplicate.entry_id = Uuid::new_v4();
+        let err = ledger
+            .validate_entry(&duplicate)
+            .expect_err("anchoring the same height twice must be rejected");
+        assert!(err
+            .to_string()
+            .contains("must be greater than the last anchor"));
+    }
+
+    #[test]
+    fn checkpoint_anchor_policy_rejects_invalid_anchors() {
+        let key = slhdsa_anchor_key();
+        let public_key = key.verifying_key().public_key_hex();
+        let ledger = Ledger::in_memory();
+        ledger.storage().store_block(anchor_block(0)).unwrap();
+        ledger.storage().store_block(anchor_block(1)).unwrap();
+        ledger.bootstrap_namespaces(anchor_namespace(&public_key));
+
+        let block_hash = hash_block_header(&anchor_block(1).header);
+        let signature = citizen_pqsign::sign_slhdsa(
+            &key,
+            SLH_DSA_SIGNING_DOMAIN,
+            checkpoint_anchor_message(1, &block_hash).as_bytes(),
+        );
+
+        let unknown_key = "ab".repeat(32);
+        let err = ledger
+            .validate_entry(&anchor_entry(1, &block_hash, &unknown_key, &signature))
+            .expect_err("anchor key outside the allowlist must be rejected");
+        assert!(err.to_string().contains("not in allowed_anchor_keys"));
+
+        let err = ledger
+            .validate_entry(&anchor_entry(5, &block_hash, &public_key, &signature))
+            .expect_err("anchoring beyond the chain tip must be rejected");
+        assert!(err.to_string().contains("chain tip"));
+
+        let err = ledger
+            .validate_entry(&anchor_entry(1, &"00".repeat(32), &public_key, &signature))
+            .expect_err("a block hash that does not match the stored block must be rejected");
+        assert!(err.to_string().contains("block hash mismatch"));
+
+        let mut wrong_action = anchor_entry(1, &block_hash, &public_key, &signature);
+        wrong_action.action = "RECORD_EVENT".into();
+        let err = ledger
+            .validate_entry(&wrong_action)
+            .expect_err("only ANCHOR_CHECKPOINT is accepted");
+        assert!(err.to_string().contains("only ANCHOR_CHECKPOINT is accepted"));
+
+        let mut missing_signature = anchor_entry(1, &block_hash, &public_key, &signature);
+        missing_signature
+            .payload
+            .as_object_mut()
+            .expect("payload object")
+            .remove("anchor_signature");
+        let err = ledger
+            .validate_entry(&missing_signature)
+            .expect_err("anchor signature is required");
+        assert!(err.to_string().contains("anchor_signature is required"));
+
+        let empty_allowlist = Ledger::in_memory();
+        empty_allowlist.storage().store_block(anchor_block(0)).unwrap();
+        empty_allowlist.storage().store_block(anchor_block(1)).unwrap();
+        empty_allowlist.bootstrap_namespaces(vec![namespace_with_rules(
+            "checkpoint.anchor",
+            vec![NamespaceRule {
+                name: "checkpoint_anchor_policy".into(),
+                config: json!({"allowed_anchor_keys": []}),
+            }],
+        )]);
+        let err = empty_allowlist
+            .validate_entry(&anchor_entry(1, &block_hash, &public_key, &signature))
+            .expect_err("an empty anchor allowlist must fail closed");
+        assert!(err.to_string().contains("at least one allowed_anchor_keys"));
     }
 
     // ── Election ballot tests ──────────────────────────────────────────

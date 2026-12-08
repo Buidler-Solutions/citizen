@@ -24,7 +24,8 @@ This document describes the post-quantum work that is implemented in this worksp
 | QUIC TLS with X25519MLKEM768 | Implemented (default) | `crates/network` (`pq-tls` feature, `aws-lc-rs` provider) |
 | Simulation harness signing-scheme injection and commit-proof weight baseline | Implemented | `crates/simulation`, `crates/types` (`SimulationConfig.signing_scheme`) |
 | SLH-DSA-128s primitives (keygen, sign, verify over `citizen.checkpoint.v1`) | Implemented | `crates/pqsign`, `tools/validator-keygen` |
-| SLH-DSA-128s checkpoint anchoring (periodic anchor entries) | Not implemented | next slice, builds on the primitives |
+| SLH-DSA-128s checkpoint anchor verification (`checkpoint_anchor_policy`) | Implemented | `crates/ledger` |
+| Periodic anchor emission by the node | Not implemented | anchors are submitted as `ANCHOR_CHECKPOINT` entries |
 
 ## Formats
 
@@ -42,6 +43,22 @@ This document describes the post-quantum work that is implemented in this worksp
 - Public key: `ed25519(32) || mldsa65(1952)` bytes, used as `did:key:hybrid-ed25519-mldsa65:<hex>`.
 - Domains: `citizen.entry.v2` for ledger entries, `citizen.vote.v1` for governance votes, `citizen.prevote.v1` for consensus prevotes, `citizen.commit.v1` for commit proofs, `citizen.manifest.v1` for admission manifests, `citizen.handshake.v1` for admission handshakes, `citizen.checkpoint.v1` for SLH-DSA checkpoint anchors, `citizen.sig.v1` for the fixed test vector.
 - Rust signs with the deterministic FIPS 204 ML-DSA variant; noble signs with the hedged variant. Verification accepts both.
+
+
+### Checkpoint anchor (`SLH-DSA-128s`)
+
+A `checkpoint.anchor` namespace can require `checkpoint_anchor_policy`, which validates an entry that commits to a height and block hash under an independent hash-based signature:
+
+```json
+{
+  "height": 128,
+  "block_hash": "<hash_block_header of the stored block>",
+  "anchor_public_key": "<32-byte hex>",
+  "anchor_signature": "slhdsa-128s:<hex>"
+}
+```
+
+The rule fails closed unless: `config.allowed_anchor_keys` lists the public key, the height exists on the stored chain, `block_hash` matches the stored block's header hash, the SLH-DSA signature verifies over `checkpoint_anchor_message(height, block_hash)` in `citizen.checkpoint.v1`, and the height is strictly greater than the previous anchor in the namespace. Anchors are witnesses only: they never rewrite history.
 
 ## Vectors and verification
 
@@ -102,4 +119,4 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
-- SLH-DSA-128s anchors are not yet emitted by consensus or accepted by a namespace rule; only the primitives and key tooling exist.
+- Nodes do not emit `ANCHOR_CHECKPOINT` entries themselves yet; an operator or automation submits them once the namespace rule is active.
