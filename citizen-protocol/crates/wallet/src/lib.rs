@@ -4,7 +4,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce,
 };
-use citizen_crypto::{parse_signature_for_scheme, split_signature_scheme};
+use citizen_crypto::{
+    entry_signing_message, parse_signature_for_scheme, split_signature_scheme,
+    ENTRY_SIGNING_DOMAIN_V2,
+};
+use citizen_pqsign::{sign_hybrid, HybridSigningKey};
 use citizen_types::{
     ConsentReceipt, DidDocument, DidStatus, KdfParams, KeyWrap, LedgerEntry, PrivacyMode,
     ProtocolError, RevocationEvent, UnixTimestamp,
@@ -456,8 +460,47 @@ pub enum WrapScheme {
     HybridKem,
 }
 
+enum EntrySignatureMode<'a> {
+    WrcpV1,
+    LedgerV1,
+    HybridLedgerV2(&'a HybridSigningKey),
+}
+
 pub fn sign_entry(draft: EntryDraft, keypair: &WalletKeypair) -> Result<LedgerEntry> {
-    sign_entry_with_wrap_scheme(draft, keypair, WrapScheme::LegacyX25519, &BTreeMap::new())
+    sign_entry_with_wrap_scheme(
+        draft,
+        keypair,
+        WrapScheme::LegacyX25519,
+        &BTreeMap::new(),
+        EntrySignatureMode::WrcpV1,
+    )
+}
+
+pub fn sign_entry_with_ledger_signature(
+    draft: EntryDraft,
+    keypair: &WalletKeypair,
+) -> Result<LedgerEntry> {
+    sign_entry_with_wrap_scheme(
+        draft,
+        keypair,
+        WrapScheme::LegacyX25519,
+        &BTreeMap::new(),
+        EntrySignatureMode::LedgerV1,
+    )
+}
+
+pub fn sign_entry_with_hybrid_ledger_signature(
+    draft: EntryDraft,
+    keypair: &WalletKeypair,
+    hybrid_key: &HybridSigningKey,
+) -> Result<LedgerEntry> {
+    sign_entry_with_wrap_scheme(
+        draft,
+        keypair,
+        WrapScheme::LegacyX25519,
+        &BTreeMap::new(),
+        EntrySignatureMode::HybridLedgerV2(hybrid_key),
+    )
 }
 
 pub fn sign_entry_with_hybrid_wrap(
@@ -470,6 +513,7 @@ pub fn sign_entry_with_hybrid_wrap(
         keypair,
         WrapScheme::HybridKem,
         reader_mlkem_public_keys,
+        EntrySignatureMode::WrcpV1,
     )
 }
 
@@ -478,6 +522,7 @@ fn sign_entry_with_wrap_scheme(
     keypair: &WalletKeypair,
     wrap_scheme: WrapScheme,
     reader_mlkem_public_keys: &BTreeMap<String, String>,
+    signature_mode: EntrySignatureMode<'_>,
 ) -> Result<LedgerEntry> {
     let entry_id = Uuid::new_v4();
     let normalized_authorized_readers = normalize_authorized_readers(&draft.authorized_readers);
@@ -631,31 +676,7 @@ fn sign_entry_with_wrap_scheme(
             BTreeMap::new(),
         ),
     };
-    let signing_payload = WrcpTxV1SigningPayload {
-        entry_id,
-        namespace: draft.namespace.clone(),
-        action: draft.action.clone(),
-        object_id: draft.object_id.clone(),
-        payload: entry_payload.clone(),
-        privacy_flag: resolved_privacy_mode != PrivacyMode::None,
-        payload_commitment: Some(payload_commitment.clone()),
-        ciphertext_hex: ciphertext_hex.clone(),
-        nonce_hex: nonce_hex.clone(),
-        salt_hex: salt_hex.clone(),
-        kdf_params: kdf_params.clone(),
-        consent_receipt: consent_receipt.clone(),
-        privacy_mode: resolved_privacy_mode.clone(),
-        authorized_readers: normalized_authorized_readers.clone(),
-        custodian_policy_id: draft.custodian_policy_id.clone(),
-        key_wrapped_secrets: key_wrapped_secrets.clone(),
-        revocation_events: draft.revocation_events.clone(),
-        field_reader_acls: field_reader_acls.clone(),
-        author: draft.author.clone(),
-        timestamp: draft.timestamp,
-    };
-    let canonical_payload = wrcp_tx_v1_canonical_json(&signing_payload)?;
-    let signature = keypair.sign_bytes(canonical_payload.as_bytes());
-    Ok(LedgerEntry {
+    let mut entry = LedgerEntry {
         entry_id,
         namespace: draft.namespace,
         action: draft.action,
@@ -675,9 +696,28 @@ fn sign_entry_with_wrap_scheme(
         revocation_events: draft.revocation_events,
         field_reader_acls,
         author: draft.author,
-        signature: hex::encode(signature.to_bytes()),
+        signature: String::new(),
         timestamp: draft.timestamp,
-    })
+    };
+    entry.signature = match signature_mode {
+        EntrySignatureMode::WrcpV1 => {
+            let signing_payload = build_wrcp_tx_v1_signing_payload(&entry);
+            let canonical_payload = wrcp_tx_v1_canonical_json(&signing_payload)?;
+            hex::encode(keypair.sign_bytes(canonical_payload.as_bytes()).to_bytes())
+        }
+        EntrySignatureMode::LedgerV1 => {
+            let message = entry_signing_message(&entry);
+            format!(
+                "ed25519:{}",
+                hex::encode(keypair.sign_bytes(message.as_bytes()).to_bytes())
+            )
+        }
+        EntrySignatureMode::HybridLedgerV2(hybrid_key) => {
+            let message = entry_signing_message(&entry);
+            sign_hybrid(hybrid_key, ENTRY_SIGNING_DOMAIN_V2, message.as_bytes())
+        }
+    };
+    Ok(entry)
 }
 
 fn build_privacy_payload(payload: &Value, payload_commitment: &str) -> Result<(Value, Value)> {
@@ -2723,6 +2763,77 @@ mod tests {
             "SAMPLE_WHOLE_PAYLOAD_ENTRY={}\n",
             serde_json::to_string_pretty(&entry).expect("serialize whole-payload entry sample")
         );
+    }
+
+    fn ledger_signature_draft(author: &str) -> EntryDraft {
+        EntryDraft {
+            namespace: "audit.procurement".to_string(),
+            action: "RECORD_EVENT".to_string(),
+            object_id: "AUD-LEDGER".to_string(),
+            payload: json!({"document_hash": "ledger123"}),
+            privacy_flag: false,
+            privacy_mode: PrivacyMode::None,
+            encryption_passphrase: None,
+            authorized_readers: vec![],
+            custodian_policy_id: None,
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys: BTreeMap::new(),
+            author: author.to_string(),
+            timestamp: 1_736_500_170,
+        }
+    }
+
+    #[test]
+    fn signs_entries_with_ledger_verifiable_ed25519_signature() {
+        let keypair = WalletKeypair::generate();
+        let entry = sign_entry_with_ledger_signature(
+            ledger_signature_draft("did:key:wallet-ledger"),
+            &keypair,
+        )
+        .expect("sign entry with ledger signature");
+
+        let message = citizen_crypto::entry_signing_message(&entry);
+        let (scheme, signature_payload) =
+            citizen_crypto::split_signature_scheme(&entry.signature).expect("scheme split");
+        assert_eq!(scheme, citizen_crypto::SignatureScheme::Ed25519);
+        let signature =
+            citizen_crypto::parse_signature_for_scheme(scheme, signature_payload)
+                .expect("signature parses");
+        assert!(citizen_crypto::verify_signature(
+            keypair.verifying_key(),
+            message.as_bytes(),
+            &signature
+        ));
+    }
+
+    #[test]
+    fn signs_entries_with_ledger_verifiable_hybrid_signature() {
+        let keypair = WalletKeypair::generate();
+        let hybrid_key = HybridSigningKey::from_seeds(&"71".repeat(32), &"81".repeat(32))
+            .expect("hybrid key");
+        let author = hybrid_key.verifying_key().to_did();
+
+        let entry = sign_entry_with_hybrid_ledger_signature(
+            ledger_signature_draft(&author),
+            &keypair,
+            &hybrid_key,
+        )
+        .expect("sign entry with hybrid ledger signature");
+        assert_eq!(entry.author, author);
+        assert!(entry
+            .signature
+            .starts_with("hybrid-ed25519-mldsa65:"));
+
+        let message = citizen_crypto::entry_signing_message(&entry);
+        citizen_pqsign::verify_hybrid(
+            &hybrid_key.verifying_key(),
+            citizen_crypto::ENTRY_SIGNING_DOMAIN_V2,
+            message.as_bytes(),
+            &entry.signature,
+        )
+        .expect("hybrid signature must verify under the ledger domain");
     }
 
     #[test]

@@ -540,6 +540,13 @@ new Ed25519Signer(privateKeyHex)
 ### BrowserWalletSigner
 Uses an EIP-1193 provider to sign Citizen payloads via browser wallet.
 
+### Hybrid post-quantum signers
+The SDK also ships ESM-only subpaths for the protocol hybrid primitives:
+@citizen-protocol/typescript-sdk/pqkem (X25519 plus ML-KEM-768 DEK wrapping) and
+@citizen-protocol/typescript-sdk/pqsign (composite Ed25519 plus ML-DSA-65 signatures,
+did:key:hybrid-ed25519-mldsa65 identifiers, and the citizen.entry.v2 domain used by
+namespaces that require hybrid signatures).
+
 ## Utility Functions
 | Function | Description |
 |--------|-------------|
