@@ -9,8 +9,10 @@ use axum::{serve, Json, Router};
 use chrono::Utc;
 use citizen_crypto::{
     canonical_json, hash_block_header, parse_signature_for_scheme, parse_verifying_key,
-    sha256_hex, split_signature_scheme, verify_signature,
+    sha256_hex, split_signature_scheme, verify_signature, SignatureScheme,
+    ENTRY_SIGNING_DOMAIN_V2,
 };
+use citizen_pqsign::HybridVerifyingKey;
 use citizen_ledger::Ledger;
 use citizen_storage::LedgerStorage;
 use citizen_types::{
@@ -5118,6 +5120,8 @@ mod tests {
     use sha2::Digest as _;
     use chrono::Utc;
     use citizen_crypto::{sign_message, verifying_key_to_string, KeyRegistry, ValidatorKeypair};
+    use citizen_crypto::ENTRY_SIGNING_DOMAIN_V2;
+    use citizen_pqsign::{sign_hybrid, HybridSigningKey};
     use citizen_ledger::Ledger;
     use citizen_storage::{LedgerStorage, MemoryStorage};
     use citizen_types::{
@@ -6866,6 +6870,97 @@ mod tests {
         let payload: Value = serde_json::from_slice(&body).expect("interop payload");
         assert_eq!(payload["latest_link"], "did:web:example.com:alice");
         assert_eq!(payload["latest_proof_hash"], "proof:0xabc");
+    }
+
+    #[tokio::test]
+    async fn envelope_submission_accepts_hybrid_multisig_signatures() {
+        let app = build_server().router();
+        let author_key =
+            HybridSigningKey::from_seeds(&"91".repeat(32), &"92".repeat(32)).expect("author key");
+        let co_signer_key =
+            HybridSigningKey::from_seeds(&"93".repeat(32), &"94".repeat(32)).expect("co-signer key");
+        let author_did = author_key.verifying_key().to_did();
+        let co_signer_did = co_signer_key.verifying_key().to_did();
+
+        let mut payload = LedgerEntry {
+            entry_id: Uuid::new_v4(),
+            namespace: "audit.procurement".to_string(),
+            action: "RECORD_EVENT".to_string(),
+            object_id: "PROC-PQ".to_string(),
+            payload: json!({"event":"BID_OPENED"}),
+            privacy_flag: false,
+            privacy_mode: citizen_types::PrivacyMode::None,
+            payload_commitment: None,
+            ciphertext_hex: None,
+            nonce_hex: None,
+            salt_hex: None,
+            kdf_params: None,
+            consent_receipt: None,
+            authorized_readers: vec![],
+            custodian_policy_id: None,
+            field_reader_acls: BTreeMap::new(),
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            author: author_did.clone(),
+            signature: String::new(),
+            timestamp: chrono::Utc::now().timestamp(),
+        };
+
+        let preimage = canonical_envelope_preimage(&payload, "canonical_payload_v1")
+            .expect("canonical preimage");
+        let author_signature =
+            sign_hybrid(&author_key, ENTRY_SIGNING_DOMAIN_V2, preimage.as_bytes());
+        let co_signature =
+            sign_hybrid(&co_signer_key, ENTRY_SIGNING_DOMAIN_V2, preimage.as_bytes());
+        payload.signature = author_signature.clone();
+
+        let envelope = SignedEnvelope {
+            envelope_id: Uuid::new_v4(),
+            signer: author_did,
+            signature: author_signature,
+            signature_scope: Some("canonical_payload_v1".to_string()),
+            co_signatures: vec![citizen_types::EnvelopeCoSignature {
+                signer: co_signer_did.clone(),
+                signature: co_signature,
+            }],
+            multisig_policy: Some(citizen_types::EnvelopeMultisigPolicy {
+                threshold: 2,
+                allowed_signers: vec![payload.author.clone(), co_signer_did],
+                require_author_signature: true,
+            }),
+            submitted_at: chrono::Utc::now(),
+            payload,
+        };
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/envelopes/submit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&envelope).expect("serialize envelope"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("submit response");
+
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let payload_json: Value = serde_json::from_slice(&body).expect("submit payload");
+        let signers = payload_json["receipt"]["validation"]["multisig"]["signers"]
+            .as_array()
+            .expect("multisig signers");
+        assert_eq!(signers.len(), 2);
     }
 
     #[tokio::test]
@@ -13178,43 +13273,83 @@ fn verify_signer_signature(
     preimage: &str,
     payload: &LedgerEntry,
 ) -> Result<(), ProtocolError> {
-    let verifying_key_hex = signer
-            .strip_prefix("did:key:")
-            .map(ToString::to_string)
-            .or_else(|| {
-                payload
-                    .payload
-                    .get("multisig_signer_keys")
-                    .and_then(|value| value.as_object())
-                    .and_then(|map| map.get(signer))
-                    .and_then(|value| value.as_str())
-                    .map(ToString::to_string)
-            })
-            .ok_or_else(|| {
-                ProtocolError::ValidationFailed(format!(
-                    "unable to resolve verifying key for signer {signer}; use did:key or payload.multisig_signer_keys"
-                ))
-            })?;
-
-    let verifying_key = parse_verifying_key(&verifying_key_hex).map_err(|err| {
-        ProtocolError::ValidationFailed(format!("invalid verifying key for signer {signer}: {err}"))
-    })?;
     let (scheme, signature_payload) = split_signature_scheme(signature_hex).map_err(|err| {
         ProtocolError::ValidationFailed(format!(
             "invalid signature encoding for signer {signer}: {err}"
         ))
     })?;
-    let signature = parse_signature_for_scheme(scheme, signature_payload).map_err(|err| {
-        ProtocolError::ValidationFailed(format!("invalid signature for signer {signer}: {err}"))
-    })?;
-    if !verify_signature(&verifying_key, preimage.as_bytes(), &signature) {
-        return Err(ProtocolError::ValidationFailed(format!(
-            "signature verification failed for signer {signer}"
-        )));
+
+    let key_material = signer
+        .strip_prefix("did:key:")
+        .map(ToString::to_string)
+        .or_else(|| {
+            payload
+                .payload
+                .get("multisig_signer_keys")
+                .and_then(|value| value.as_object())
+                .and_then(|map| map.get(signer))
+                .and_then(|value| value.as_str())
+                .map(ToString::to_string)
+        })
+        .ok_or_else(|| {
+            ProtocolError::ValidationFailed(format!(
+                "unable to resolve verifying key for signer {signer}; use did:key or payload.multisig_signer_keys"
+            ))
+        })?;
+
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let verifying_key = parse_verifying_key(&key_material).map_err(|err| {
+                ProtocolError::ValidationFailed(format!(
+                    "invalid verifying key for signer {signer}: {err}"
+                ))
+            })?;
+            let signature =
+                parse_signature_for_scheme(SignatureScheme::Ed25519, signature_payload).map_err(
+                    |err| {
+                        ProtocolError::ValidationFailed(format!(
+                            "invalid signature for signer {signer}: {err}"
+                        ))
+                    },
+                )?;
+            if !verify_signature(&verifying_key, preimage.as_bytes(), &signature) {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "signature verification failed for signer {signer}"
+                )));
+            }
+        }
+        SignatureScheme::HybridEd25519MlDsa65 => {
+            let hybrid_hex = key_material
+                .strip_prefix("hybrid-ed25519-mldsa65:")
+                .unwrap_or(&key_material);
+            let verifying_key = HybridVerifyingKey::from_public_key_hex(hybrid_hex).map_err(
+                |err| {
+                    ProtocolError::ValidationFailed(format!(
+                        "invalid hybrid verifying key for signer {signer}: {err}"
+                    ))
+                },
+            )?;
+            citizen_pqsign::verify_hybrid(
+                &verifying_key,
+                ENTRY_SIGNING_DOMAIN_V2,
+                preimage.as_bytes(),
+                signature_hex,
+            )
+            .map_err(|err| {
+                ProtocolError::ValidationFailed(format!(
+                    "hybrid signature verification failed for signer {signer}: {err}"
+                ))
+            })?;
+        }
+        SignatureScheme::SlhDsa128s => {
+            return Err(ProtocolError::ValidationFailed(
+                "signature scheme slhdsa-128s is not supported for envelope verification yet"
+                    .to_string(),
+            ));
+        }
     }
     Ok(())
 }
-
 struct EnvelopeValidationResult {
     entry: LedgerEntry,
     outcome: String,

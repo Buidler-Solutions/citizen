@@ -687,6 +687,7 @@ dependencies = [
  "chrono",
  "citizen-crypto",
  "citizen-ledger",
+ "citizen-pqsign",
  "citizen-storage",
  "citizen-types",
  "ed25519-dalek",
