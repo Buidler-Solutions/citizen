@@ -12,6 +12,71 @@ use std::sync::Arc;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureScheme {
+    Ed25519,
+    HybridEd25519MlDsa65,
+    SlhDsa128s,
+}
+
+impl SignatureScheme {
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            SignatureScheme::Ed25519 => "ed25519",
+            SignatureScheme::HybridEd25519MlDsa65 => "hybrid-ed25519-mldsa65",
+            SignatureScheme::SlhDsa128s => "slhdsa-128s",
+        }
+    }
+
+    pub fn parse_label(label: &str) -> Result<Self> {
+        match label {
+            "ed25519" => Ok(SignatureScheme::Ed25519),
+            "hybrid-ed25519-mldsa65" => Ok(SignatureScheme::HybridEd25519MlDsa65),
+            "slhdsa-128s" => Ok(SignatureScheme::SlhDsa128s),
+            other => Err(ProtocolError::crypto(format!(
+                "unsupported signature scheme label: {other}"
+            ))),
+        }
+    }
+
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(
+            self,
+            SignatureScheme::HybridEd25519MlDsa65 | SignatureScheme::SlhDsa128s
+        )
+    }
+}
+
+pub fn split_signature_scheme(signature: &str) -> Result<(SignatureScheme, &str)> {
+    match signature.split_once(':') {
+        Some((label, payload)) => {
+            let scheme = SignatureScheme::parse_label(label)?;
+            if payload.is_empty() {
+                return Err(ProtocolError::crypto(
+                    "signature payload is empty after scheme label",
+                ));
+            }
+            Ok((scheme, payload))
+        }
+        None => Ok((SignatureScheme::Ed25519, signature)),
+    }
+}
+
+pub fn parse_verifying_key_for_scheme(
+    scheme: SignatureScheme,
+    encoded: &str,
+) -> Result<VerifyingKey> {
+    match scheme {
+        SignatureScheme::Ed25519 => parse_verifying_key(encoded),
+        SignatureScheme::HybridEd25519MlDsa65 | SignatureScheme::SlhDsa128s => {
+            Err(ProtocolError::crypto(format!(
+                "verifying key parsing for scheme {} is not implemented yet",
+                scheme.as_label()
+            )))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ValidatorKeypair {
     pub validator_id: ValidatorId,
@@ -365,5 +430,74 @@ mod tests {
         }"#;
         let parsed = serde_json::from_str::<LedgerEntry>(malformed_fixture);
         assert!(parsed.is_err(), "malformed payload should not decode");
+    }
+
+    #[test]
+    fn signature_scheme_labels_round_trip() {
+        for scheme in [
+            SignatureScheme::Ed25519,
+            SignatureScheme::HybridEd25519MlDsa65,
+            SignatureScheme::SlhDsa128s,
+        ] {
+            assert_eq!(SignatureScheme::parse_label(scheme.as_label()).unwrap(), scheme);
+        }
+    }
+
+    #[test]
+    fn unknown_signature_scheme_label_fails_closed() {
+        assert!(SignatureScheme::parse_label("rsa").is_err());
+        assert!(SignatureScheme::parse_label("").is_err());
+        assert!(SignatureScheme::parse_label("mldsa44").is_err());
+    }
+
+    #[test]
+    fn split_signature_scheme_bare_hex_defaults_to_ed25519() {
+        let bare = "a".repeat(128);
+        let (scheme, payload) = split_signature_scheme(&bare).expect("bare hex splits");
+        assert_eq!(scheme, SignatureScheme::Ed25519);
+        assert_eq!(payload, bare);
+    }
+
+    #[test]
+    fn split_signature_scheme_reads_label_prefix() {
+        let (scheme, payload) = split_signature_scheme("ed25519:0011").expect("ed25519 prefix");
+        assert_eq!(scheme, SignatureScheme::Ed25519);
+        assert_eq!(payload, "0011");
+
+        let (scheme, payload) =
+            split_signature_scheme("hybrid-ed25519-mldsa65:3300").expect("hybrid prefix");
+        assert_eq!(scheme, SignatureScheme::HybridEd25519MlDsa65);
+        assert_eq!(payload, "3300");
+    }
+
+    #[test]
+    fn split_signature_scheme_rejects_empty_payload() {
+        assert!(split_signature_scheme("ed25519:").is_err());
+    }
+
+    #[test]
+    fn split_signature_scheme_rejects_unknown_label() {
+        assert!(split_signature_scheme("validator-alpha:deadbeef").is_err());
+    }
+
+    #[test]
+    fn post_quantum_scheme_detection() {
+        assert!(!SignatureScheme::Ed25519.is_post_quantum());
+        assert!(SignatureScheme::HybridEd25519MlDsa65.is_post_quantum());
+        assert!(SignatureScheme::SlhDsa128s.is_post_quantum());
+    }
+
+    #[test]
+    fn parse_verifying_key_for_scheme_only_supports_ed25519() {
+        let keypair = ValidatorKeypair::generate("validator-scheme-test".to_string());
+        let encoded = verifying_key_to_string(keypair.verifying_key());
+        assert!(parse_verifying_key_for_scheme(SignatureScheme::Ed25519, &encoded).is_ok());
+
+        for scheme in [
+            SignatureScheme::HybridEd25519MlDsa65,
+            SignatureScheme::SlhDsa128s,
+        ] {
+            assert!(parse_verifying_key_for_scheme(scheme, &encoded).is_err());
+        }
     }
 }
