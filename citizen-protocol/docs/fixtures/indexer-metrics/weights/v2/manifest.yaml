@@ -1,0 +1,7 @@
+version: v2
+fixtures:
+  - fixture_id: entry_case_prefixed_signature
+    kind: entry
+    source_file: entry_case_prefixed_signature.json
+    expected_weight_bytes: 440
+    notes: Baseline-shaped entry carrying a scheme-tagged Ed25519 signature (ed25519:<hex>) as accepted by the signature scheme registry. The signature is a real Ed25519 signature over the submission signing payload signed by the key with public key 18b17b37d0df7c6cd83ecd70c6ff4c6a66cde62b0211cf0876e2d473818d39cb.

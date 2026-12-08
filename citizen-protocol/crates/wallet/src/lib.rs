@@ -4,6 +4,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce,
 };
+use citizen_crypto::{parse_signature_for_scheme, split_signature_scheme};
 use citizen_types::{
     ConsentReceipt, DidDocument, DidStatus, KdfParams, KeyWrap, LedgerEntry, PrivacyMode,
     ProtocolError, RevocationEvent, UnixTimestamp,
@@ -1495,10 +1496,10 @@ pub fn decrypt_secret_key(
 pub fn verify_entry_signature(entry: &LedgerEntry, verifying_key: &VerifyingKey) -> Result<()> {
     let signing_payload = build_wrcp_tx_v1_signing_payload(entry);
     let canonical_payload = wrcp_tx_v1_canonical_json(&signing_payload)?;
-    let signature_bytes = hex::decode(&entry.signature)
-        .map_err(|err| ProtocolError::crypto(format!("invalid signature hex: {err}")))?;
-    let signature = Signature::from_slice(&signature_bytes)
-        .map_err(|err| ProtocolError::crypto(format!("invalid signature bytes: {err}")))?;
+    let (scheme, signature_payload) = split_signature_scheme(&entry.signature)
+        .map_err(|err| ProtocolError::crypto(format!("invalid signature encoding: {err}")))?;
+    let signature = parse_signature_for_scheme(scheme, signature_payload)
+        .map_err(|err| ProtocolError::crypto(format!("invalid entry signature: {err}")))?;
     verifying_key
         .verify_strict(canonical_payload.as_bytes(), &signature)
         .map_err(|err| ProtocolError::crypto(format!("signature verification failed: {err}")))
@@ -2185,6 +2186,65 @@ mod tests {
             "SAMPLE_PUBLIC_ENTRY={}\n",
             serde_json::to_string_pretty(&entry).expect("serialize public entry sample")
         );
+    }
+
+    #[test]
+    fn verify_entry_signature_accepts_scheme_prefixed_signature() {
+        let keypair = WalletKeypair::generate();
+        let draft = EntryDraft {
+            namespace: "identity.citizen".to_string(),
+            action: "REGISTER_IDENTITY".to_string(),
+            object_id: "did:ledger:prefixed".to_string(),
+            payload: json!({ "claims_hash": "prefixed-abc123" }),
+            privacy_flag: false,
+            privacy_mode: PrivacyMode::None,
+            encryption_passphrase: None,
+            authorized_readers: vec![],
+            custodian_policy_id: None,
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys: BTreeMap::new(),
+            author: "did:ledger:prefixed".to_string(),
+            timestamp: 1_736_500_020,
+        };
+        let entry = sign_entry(draft, &keypair).expect("sign entry");
+        let mut prefixed = entry.clone();
+        prefixed.signature = format!("ed25519:{}", prefixed.signature);
+
+        verify_entry_signature(&entry, keypair.verifying_key())
+            .expect("verify legacy bare hex signature");
+        verify_entry_signature(&prefixed, keypair.verifying_key())
+            .expect("verify scheme-prefixed signature");
+    }
+
+    #[test]
+    fn verify_entry_signature_rejects_post_quantum_scheme_until_implemented() {
+        let keypair = WalletKeypair::generate();
+        let draft = EntryDraft {
+            namespace: "identity.citizen".to_string(),
+            action: "REGISTER_IDENTITY".to_string(),
+            object_id: "did:ledger:pq-reject".to_string(),
+            payload: json!({ "claims_hash": "pq-reject-abc123" }),
+            privacy_flag: false,
+            privacy_mode: PrivacyMode::None,
+            encryption_passphrase: None,
+            authorized_readers: vec![],
+            custodian_policy_id: None,
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys: BTreeMap::new(),
+            author: "did:ledger:pq-reject".to_string(),
+            timestamp: 1_736_500_030,
+        };
+        let entry = sign_entry(draft, &keypair).expect("sign entry");
+        let mut hybrid = entry.clone();
+        hybrid.signature = format!("hybrid-ed25519-mldsa65:{}", hybrid.signature);
+
+        let err = verify_entry_signature(&hybrid, keypair.verifying_key())
+            .expect_err("post-quantum scheme labels must fail closed until verification lands");
+        assert!(err.to_string().contains("not implemented yet"));
     }
 
     #[test]

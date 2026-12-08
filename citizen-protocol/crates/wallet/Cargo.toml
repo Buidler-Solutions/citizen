@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+citizen-crypto = { path = "../crypto" }
 citizen-types = { path = "../types" }
 anyhow = { workspace = true }
 argon2 = "0.5"

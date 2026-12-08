@@ -1,0 +1,17 @@
+{
+  "entry_id": "22222222-2222-2222-2222-222222222222",
+  "namespace": "identity.citizen",
+  "action": "REGISTER",
+  "object_id": "did:citizen:prefixed-sig",
+  "payload": {
+    "z": 2,
+    "a": 1,
+    "nested": {
+      "b": true,
+      "a": false
+    }
+  },
+  "author": "did:key:author-2",
+  "signature": "ed25519:c13d4a002beff2469028ecade557575b06cd45f9bba35f3a0aebd5b94c78470f1ed7b78a0054854188dc62969ed7d25d494c501904f74db034ed594739603b04",
+  "timestamp": 1735689600
+}

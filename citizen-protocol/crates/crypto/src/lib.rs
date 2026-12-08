@@ -77,6 +77,25 @@ pub fn parse_verifying_key_for_scheme(
     }
 }
 
+pub fn parse_signature_for_scheme(scheme: SignatureScheme, payload: &str) -> Result<Signature> {
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let signature_bytes = hex::decode(payload).map_err(|err| {
+                ProtocolError::crypto(format!("invalid signature hex: {err}"))
+            })?;
+            Signature::from_slice(&signature_bytes).map_err(|err| {
+                ProtocolError::crypto(format!("invalid signature bytes: {err}"))
+            })
+        }
+        SignatureScheme::HybridEd25519MlDsa65 | SignatureScheme::SlhDsa128s => {
+            Err(ProtocolError::crypto(format!(
+                "signature parsing for scheme {} is not implemented yet",
+                scheme.as_label()
+            )))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ValidatorKeypair {
     pub validator_id: ValidatorId,
@@ -385,6 +404,7 @@ mod tests {
             ("entry_case_unicode_nested", include_str!("../../../docs/fixtures/indexer-metrics/weights/v1/entry_case_unicode_nested.json"), 361_u64),
             ("entry_case_large_payload", include_str!("../../../docs/fixtures/indexer-metrics/weights/v1/entry_case_large_payload.json"), 1117_u64),
             ("entry_case_selective_encrypted_fields", include_str!("../../../docs/fixtures/indexer-metrics/weights/v1/entry_case_selective_encrypted_fields.json"), 1064_u64),
+            ("entry_case_prefixed_signature", include_str!("../../../docs/fixtures/indexer-metrics/weights/v2/entry_case_prefixed_signature.json"), 440_u64),
         ];
 
         for (fixture_id, fixture, expected_weight_bytes) in entry_cases {
@@ -499,5 +519,42 @@ mod tests {
         ] {
             assert!(parse_verifying_key_for_scheme(scheme, &encoded).is_err());
         }
+    }
+
+    #[test]
+    fn parse_signature_for_scheme_decodes_ed25519_hex() {
+        let keypair = ValidatorKeypair::generate("validator-scheme-test".to_string());
+        let message = b"scheme-aware signature decoding";
+        let signature = sign_message(&keypair, message);
+        let encoded = hex::encode(signature.to_bytes());
+
+        let prefixed = format!("ed25519:{encoded}");
+        let (scheme, payload) =
+            split_signature_scheme(&prefixed).expect("prefixed signature splits");
+        let parsed = parse_signature_for_scheme(scheme, payload).expect("ed25519 signature parses");
+        assert_eq!(parsed, signature);
+
+        let (scheme, payload) = split_signature_scheme(&encoded).expect("bare hex splits");
+        let parsed = parse_signature_for_scheme(scheme, payload).expect("bare signature parses");
+        assert_eq!(parsed, signature);
+    }
+
+    #[test]
+    fn parse_signature_for_scheme_fails_closed_for_post_quantum_schemes() {
+        let encoded = "11".repeat(64);
+        for scheme in [
+            SignatureScheme::HybridEd25519MlDsa65,
+            SignatureScheme::SlhDsa128s,
+        ] {
+            let err = parse_signature_for_scheme(scheme, &encoded)
+                .expect_err("post-quantum schemes must fail closed");
+            assert!(err.to_string().contains("not implemented yet"));
+        }
+    }
+
+    #[test]
+    fn parse_signature_for_scheme_rejects_malformed_ed25519_hex() {
+        assert!(parse_signature_for_scheme(SignatureScheme::Ed25519, "not-hex").is_err());
+        assert!(parse_signature_for_scheme(SignatureScheme::Ed25519, "0011").is_err());
     }
 }

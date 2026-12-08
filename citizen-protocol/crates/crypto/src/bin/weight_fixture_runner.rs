@@ -16,54 +16,60 @@ fn main() {
         (
             "entry_case_baseline",
             "entry",
-            "entry_case_baseline.json",
+            "v1/entry_case_baseline.json",
             323_u64,
         ),
         (
             "entry_case_empty_payload",
             "entry",
-            "entry_case_empty_payload.json",
+            "v1/entry_case_empty_payload.json",
             272_u64,
         ),
         (
             "entry_case_unicode_nested",
             "entry",
-            "entry_case_unicode_nested.json",
+            "v1/entry_case_unicode_nested.json",
             361_u64,
         ),
         (
             "entry_case_large_payload",
             "entry",
-            "entry_case_large_payload.json",
+            "v1/entry_case_large_payload.json",
             1117_u64,
         ),
         (
             "entry_case_selective_encrypted_fields",
             "entry",
-            "entry_case_selective_encrypted_fields.json",
+            "v1/entry_case_selective_encrypted_fields.json",
             1064_u64,
         ),
         (
             "block_case_empty",
             "block",
-            "block_case_empty.json",
+            "v1/block_case_empty.json",
             253_u64,
         ),
         (
             "block_case_mixed_entries",
             "block",
-            "block_case_mixed_entries.json",
+            "v1/block_case_mixed_entries.json",
             1004_u64,
         ),
         (
             "block_case_simulation_regression",
             "block",
-            "block_case_simulation_regression.json",
+            "v1/block_case_simulation_regression.json",
             1295_u64,
+        ),
+        (
+            "entry_case_prefixed_signature",
+            "entry",
+            "v2/entry_case_prefixed_signature.json",
+            440_u64,
         ),
     ];
     for (fixture_id, kind, source_file, expected_weight_bytes) in fixtures {
-        let fixture_path = format!("docs/fixtures/indexer-metrics/weights/v1/{source_file}");
+        let fixture_path = format!("docs/fixtures/indexer-metrics/weights/{source_file}");
         let json = std::fs::read_to_string(&fixture_path).expect("fixture json");
         let computed_weight_bytes = match kind {
             "entry" => {

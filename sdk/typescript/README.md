@@ -156,6 +156,8 @@ const submission = await client.submitTransaction({
 });
 ```
 
+`Ed25519Signer.sign` returns the signature as `ed25519:<hex>`: the signature scheme label followed by the hex-encoded Ed25519 signature bytes. Nodes accept this scheme-prefixed form as well as legacy bare-hex signatures.
+
 
 ## Live smoke script modes
 

@@ -8,7 +8,8 @@ use axum::routing::{get, post};
 use axum::{serve, Json, Router};
 use chrono::Utc;
 use citizen_crypto::{
-    canonical_json, hash_block_header, parse_verifying_key, sha256_hex, verify_signature,
+    canonical_json, hash_block_header, parse_signature_for_scheme, parse_verifying_key,
+    sha256_hex, split_signature_scheme, verify_signature,
 };
 use citizen_ledger::Ledger;
 use citizen_storage::LedgerStorage;
@@ -18,7 +19,6 @@ use citizen_types::{
     MultisigValidationSummary, NamespaceRuleset, OffchainCommitmentSummary,
     PayloadFieldCommitmentSummary, ProtocolError, ReceiptStatus, SignedEnvelope, ValidationSummary,
 };
-use ed25519_dalek::Signature;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -6932,6 +6932,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn envelope_submission_accepts_scheme_prefixed_multisig_signatures() {
+        let app = build_server().router();
+        let mut envelope = test_multisig_envelope();
+        envelope.payload.signature = format!("ed25519:{}", envelope.payload.signature);
+        envelope.signature = format!("ed25519:{}", envelope.signature);
+        for co_signature in &mut envelope.co_signatures {
+            co_signature.signature = format!("ed25519:{}", co_signature.signature);
+        }
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/envelopes/submit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&envelope).expect("serialize envelope"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("submit response");
+
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let payload: Value = serde_json::from_slice(&body).expect("submit payload");
+        let outcome = payload["receipt"]["validation"]["outcome"]
+            .as_str()
+            .expect("outcome");
+        assert!(outcome.contains("multisig scope=canonical_payload_v1"));
+        let signers = payload["receipt"]["validation"]["multisig"]["signers"]
+            .as_array()
+            .expect("multisig signers");
+        assert_eq!(signers.len(), 2);
+    }
+
+    #[tokio::test]
     async fn envelope_submission_rejects_multisig_threshold_shortfall() {
         let app = build_server().router();
         let mut envelope = test_multisig_envelope();
@@ -13159,13 +13199,13 @@ fn verify_signer_signature(
     let verifying_key = parse_verifying_key(&verifying_key_hex).map_err(|err| {
         ProtocolError::ValidationFailed(format!("invalid verifying key for signer {signer}: {err}"))
     })?;
-    let signature_bytes = hex::decode(signature_hex).map_err(|err| {
-        ProtocolError::ValidationFailed(format!("invalid signature hex for signer {signer}: {err}"))
-    })?;
-    let signature = Signature::from_slice(&signature_bytes).map_err(|err| {
+    let (scheme, signature_payload) = split_signature_scheme(signature_hex).map_err(|err| {
         ProtocolError::ValidationFailed(format!(
-            "invalid signature bytes for signer {signer}: {err}"
+            "invalid signature encoding for signer {signer}: {err}"
         ))
+    })?;
+    let signature = parse_signature_for_scheme(scheme, signature_payload).map_err(|err| {
+        ProtocolError::ValidationFailed(format!("invalid signature for signer {signer}: {err}"))
     })?;
     if !verify_signature(&verifying_key, preimage.as_bytes(), &signature) {
         return Err(ProtocolError::ValidationFailed(format!(

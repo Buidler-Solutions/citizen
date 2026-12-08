@@ -23,6 +23,6 @@ export class Ed25519Signer {
     const { createPrivateKey, sign } = await import("node:crypto");
     const privateKey = createPrivateKey(this.privateKeyPem);
     const signature = sign(null, Buffer.from(message) as unknown as Uint8Array, privateKey);
-    return `ed25519:${signature.toString("base64")}`;
+    return `ed25519:${signature.toString("hex")}`;
   }
 }

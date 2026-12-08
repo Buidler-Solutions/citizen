@@ -1,5 +1,6 @@
 use citizen_crypto::{
-    hash_block_header, parse_verifying_key, verify_commit_proof, verify_signature, KeyRegistry,
+    hash_block_header, parse_signature_for_scheme, parse_verifying_key, split_signature_scheme,
+    verify_commit_proof, verify_signature, KeyRegistry,
 };
 use citizen_execution::{ExecutionConfig, ExecutionEngine, ExecutionError, ExecutionResult, WasmHost};
 use citizen_storage::{LedgerStorage, MemoryStorage};
@@ -2642,11 +2643,12 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             "timestamp": entry.timestamp,
         });
         let canonical_payload = canonical_json(&signing_payload);
-        let signature_bytes = hex::decode(&entry.signature).map_err(|err| {
-            ProtocolError::ValidationFailed(format!("invalid signature hex: {err}"))
-        })?;
-        let signature = Signature::from_slice(&signature_bytes).map_err(|err| {
-            ProtocolError::ValidationFailed(format!("invalid signature bytes: {err}"))
+        let (scheme, signature_payload) =
+            split_signature_scheme(&entry.signature).map_err(|err| {
+                ProtocolError::ValidationFailed(format!("invalid signature encoding: {err}"))
+            })?;
+        let signature = parse_signature_for_scheme(scheme, signature_payload).map_err(|err| {
+            ProtocolError::ValidationFailed(format!("invalid submission signature: {err}"))
         })?;
         if !verify_signature(&verifying_key, canonical_payload.as_bytes(), &signature) {
             return Err(ProtocolError::ValidationFailed(
@@ -2860,9 +2862,9 @@ impl<S: LedgerStorage + 'static> WasmHost for LedgerWasmHost<S> {
         let message_bytes = hex::decode(message_hex)
             .map(|bytes| bytes)
             .unwrap_or_else(|_| message_hex.as_bytes().to_vec());
-        let sig_bytes = hex::decode(signature_hex)
-            .map_err(|e| ExecutionError::HostError(format!("invalid signature hex: {e}")))?;
-        let sig = Signature::from_slice(&sig_bytes)
+        let (scheme, signature_payload) = split_signature_scheme(signature_hex)
+            .map_err(|e| ExecutionError::HostError(format!("invalid signature encoding: {e}")))?;
+        let sig = parse_signature_for_scheme(scheme, signature_payload)
             .map_err(|e| ExecutionError::HostError(format!("invalid signature: {e}")))?;
 
         let hex_key = signer_did
@@ -4522,6 +4524,95 @@ mod tests {
     }
 
     #[test]
+    fn validate_entry_submission_accepts_scheme_prefixed_signature() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let keypair = ValidatorKeypair::generate("did:author:a".into());
+        let mut entry = test_entry(namespace);
+        entry.payload["author_public_key"] =
+            json!(verifying_key_to_string(keypair.verifying_key()));
+        let signing_payload = serde_json::json!({
+            "entry_id": entry.entry_id,
+            "namespace": entry.namespace,
+            "action": entry.action,
+            "object_id": entry.object_id,
+            "payload": entry.payload,
+            "author": entry.author,
+            "timestamp": entry.timestamp,
+        });
+        let signature = sign_message(&keypair, canonical_json(&signing_payload).as_bytes());
+        entry.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
+
+        ledger
+            .validate_entry_submission(&entry)
+            .expect("scheme-prefixed signature should be accepted");
+    }
+
+    #[test]
+    fn validate_entry_submission_rejects_unknown_signature_scheme_label() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let keypair = ValidatorKeypair::generate("did:author:a".into());
+        let mut entry = test_entry(namespace);
+        entry.payload["author_public_key"] =
+            json!(verifying_key_to_string(keypair.verifying_key()));
+        entry.signature = format!(
+            "rsa-3072:{}",
+            hex::encode([0u8; 64])
+        );
+
+        let err = ledger
+            .validate_entry_submission(&entry)
+            .expect_err("unknown scheme label must fail closed");
+        assert!(err
+            .to_string()
+            .contains("unsupported signature scheme label"));
+    }
+
+    #[test]
+    fn validate_entry_submission_rejects_post_quantum_scheme_until_implemented() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let keypair = ValidatorKeypair::generate("did:author:a".into());
+        let mut entry = test_entry(namespace);
+        entry.payload["author_public_key"] =
+            json!(verifying_key_to_string(keypair.verifying_key()));
+        entry.signature = format!(
+            "hybrid-ed25519-mldsa65:{}",
+            hex::encode([1u8; 64])
+        );
+
+        let err = ledger
+            .validate_entry_submission(&entry)
+            .expect_err("post-quantum scheme labels must fail closed until verification lands");
+        assert!(err.to_string().contains("not implemented yet"));
+    }
+
+    #[test]
     fn require_payload_fields_accepts_nested_field_paths() {
         let ledger = Ledger::in_memory();
         let namespace = "forms.commitment";
@@ -4676,6 +4767,29 @@ mod tests {
         assert!(result.is_err(), "should reject too many batch items");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("item"), "expected item limit violation: {err}");
+    }
+
+    #[test]
+    fn wasm_host_verify_signature_accepts_scheme_prefixed_signatures() {
+        let storage = Arc::new(MemoryStorage::new());
+        let host = make_test_host(storage);
+        let keypair = ValidatorKeypair::generate("did:author:host-test".into());
+        let verifier_did =
+            format!("did:key:ed25519:{}", verifying_key_to_string(keypair.verifying_key()));
+        let message = "host verify scheme-prefixed message";
+        let signature = sign_message(&keypair, message.as_bytes());
+        let signature_hex = format!("ed25519:{}", hex::encode(signature.to_bytes()));
+
+        let result = WasmHost::verify_signature(&host, &verifier_did, message, &signature_hex);
+        assert_eq!(result.unwrap(), true, "prefixed signature should verify");
+
+        let bare_hex = hex::encode(signature.to_bytes());
+        let result = WasmHost::verify_signature(&host, &verifier_did, message, &bare_hex);
+        assert_eq!(result.unwrap(), true, "legacy bare hex should verify");
+
+        let unknown_scheme = format!("validator-alpha:{}", hex::encode(signature.to_bytes()));
+        let result = WasmHost::verify_signature(&host, &verifier_did, message, &unknown_scheme);
+        assert!(result.is_err(), "unknown scheme label must fail closed");
     }
 
     #[test]
