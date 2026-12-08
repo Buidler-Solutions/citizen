@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { describe, expect, it } from 'vitest';
 
 import { canonicalJson, sha256DigestHex } from './canonical';
@@ -6,6 +10,33 @@ describe('canonicalJson', () => {
   it('sorts keys and drops undefined object fields', () => {
     const output = canonicalJson({ z: 1, a: { d: 2, c: 1, omit: undefined }, maybe: undefined });
     expect(output).toBe('{"a":{"c":1,"d":2},"z":1}');
+  });
+
+  it('keeps explicit null object values', () => {
+    expect(canonicalJson({ keep: 'value', explicit_null: null })).toBe(
+      '{"explicit_null":null,"keep":"value"}'
+    );
+  });
+
+  it('sorts non-ASCII keys by UTF-8 byte order', () => {
+    const output = canonicalJson({ 'é': 2, z: 1, '名': 3, Z: 4, a: 5, 'É': 6 });
+    expect(output).toBe('{"Z":4,"a":5,"z":1,"É":6,"é":2,"名":3}');
+  });
+
+  it('matches the shared protocol conformance vectors', () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const fixturePath = path.resolve(
+      testDir,
+      '../../../citizen-protocol/docs/test-vectors/canonical_json_conformance.json'
+    );
+    const vectors = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+      vectors: Array<{ id: string; input: unknown; expected_canonical_json: string }>;
+    };
+
+    expect(vectors.vectors.length).toBeGreaterThan(0);
+    for (const vector of vectors.vectors) {
+      expect(canonicalJson(vector.input)).toBe(vector.expected_canonical_json);
+    }
   });
 });
 

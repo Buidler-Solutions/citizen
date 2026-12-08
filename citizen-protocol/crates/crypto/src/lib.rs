@@ -397,6 +397,42 @@ mod tests {
     }
 
     #[test]
+    fn canonical_json_conformance_vectors_match() {
+        #[derive(Debug, Deserialize)]
+        struct ConformanceVectorFile {
+            vectors: Vec<ConformanceVector>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct ConformanceVector {
+            id: String,
+            input: Value,
+            expected_canonical_json: String,
+            expected_sha256: String,
+        }
+
+        let vectors: ConformanceVectorFile = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/canonical_json_conformance.json"
+        ))
+        .expect("valid canonical json conformance vectors");
+
+        for vector in vectors.vectors {
+            let canonical = canonical_json(&vector.input);
+            assert_eq!(
+                canonical, vector.expected_canonical_json,
+                "canonical mismatch for vector {}",
+                vector.id
+            );
+            assert_eq!(
+                sha256_hex(&canonical),
+                vector.expected_sha256,
+                "sha256 mismatch for vector {}",
+                vector.id
+            );
+        }
+    }
+
+    #[test]
     fn compute_weight_fixtures_match_expected_weights() {
         let entry_cases = [
             ("entry_case_baseline", include_str!("../../../docs/fixtures/indexer-metrics/weights/v1/entry_case_baseline.json"), 323_u64),

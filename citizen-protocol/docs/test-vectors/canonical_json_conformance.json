@@ -1,0 +1,159 @@
+{
+  "version": "1.0.0",
+  "algorithm": "sha256(canonical_json(value)) with object keys sorted by UTF-8 byte order and no insignificant whitespace",
+  "vectors": [
+    {
+      "id": "ascii_keys_nested",
+      "description": "ASCII keys sorted at every nesting level with arrays preserved in order.",
+      "input": {
+        "z": 1,
+        "a": {
+          "d": 2,
+          "c": 1
+        },
+        "m": [
+          {
+            "b": true,
+            "a": false
+          }
+        ]
+      },
+      "expected_canonical_json": "{\"a\":{\"c\":1,\"d\":2},\"m\":[{\"a\":false,\"b\":true}],\"z\":1}",
+      "expected_sha256": "sha256:a6d822abec5f5ce84037481ac609084494e2102c0284ec10b2d8012b8478b2a0"
+    },
+    {
+      "id": "mixed_case_ascii_keys",
+      "description": "Uppercase keys sort before lowercase keys in byte order.",
+      "input": {
+        "b": 1,
+        "B": 2,
+        "a": 3,
+        "A": 4
+      },
+      "expected_canonical_json": "{\"A\":4,\"B\":2,\"a\":3,\"b\":1}",
+      "expected_sha256": "sha256:07ef08f01b496e1c02f78ac6ff33df9938cec88da07c3c15b317776325597d79"
+    },
+    {
+      "id": "non_ascii_keys",
+      "description": "Accented and CJK keys sort by UTF-8 byte value after all ASCII keys.",
+      "input": {
+        "z": 1,
+        "é": 2,
+        "名": 3,
+        "Z": 4,
+        "a": 5,
+        "É": 6
+      },
+      "expected_canonical_json": "{\"Z\":4,\"a\":5,\"z\":1,\"É\":6,\"é\":2,\"名\":3}",
+      "expected_sha256": "sha256:4ca16b105c9175e65584f3509e7ae4ceee35fb5ccff0ae4b5094b55c6d66288b"
+    },
+    {
+      "id": "supplementary_plane_keys",
+      "description": "Supplementary plane keys sort by UTF-8 byte value, which differs from UTF-16 code unit order.",
+      "input": {
+        "😀": 1,
+        "": 2
+      },
+      "expected_canonical_json": "{\"\":2,\"😀\":1}",
+      "expected_sha256": "sha256:cddbdeacace14eb6923e88dfafb2a3e7df21ec908682f50a886b7b9567692d02"
+    },
+    {
+      "id": "nested_arrays_objects",
+      "description": "Arrays keep element order while object keys are sorted recursively.",
+      "input": {
+        "items": [
+          {
+            "id": "b",
+            "tags": [
+              "z",
+              "a"
+            ]
+          },
+          {
+            "id": "a",
+            "meta": {
+              "y": 2,
+              "x": 1
+            }
+          }
+        ],
+        "count": 2
+      },
+      "expected_canonical_json": "{\"count\":2,\"items\":[{\"id\":\"b\",\"tags\":[\"z\",\"a\"]},{\"id\":\"a\",\"meta\":{\"x\":1,\"y\":2}}]}",
+      "expected_sha256": "sha256:bae244837f2d700934c89251f5ba773dd996ece356916769ae03e6ecd2d6dd14"
+    },
+    {
+      "id": "unicode_values",
+      "description": "Non-ASCII values are emitted as raw UTF-8 without escaping.",
+      "input": {
+        "greeting": "こんにちは",
+        "accented": "café",
+        "emoji": "🚀",
+        "ascii": "plain"
+      },
+      "expected_canonical_json": "{\"accented\":\"café\",\"ascii\":\"plain\",\"emoji\":\"🚀\",\"greeting\":\"こんにちは\"}",
+      "expected_sha256": "sha256:15bb571d8968f2e7b9ba8c07f05266a9b5d47607ed290e76fe8a18fd911a340a"
+    },
+    {
+      "id": "numbers_and_booleans",
+      "description": "Integers, negatives, plain decimals, booleans, and timestamps keep their literal form.",
+      "input": {
+        "int": 42,
+        "negative": -7,
+        "decimal": 1.5,
+        "quarter": 0.25,
+        "timestamp": 1735689600,
+        "flag_true": true,
+        "flag_false": false
+      },
+      "expected_canonical_json": "{\"decimal\":1.5,\"flag_false\":false,\"flag_true\":true,\"int\":42,\"negative\":-7,\"quarter\":0.25,\"timestamp\":1735689600}",
+      "expected_sha256": "sha256:11ecbab66e9666a1a32055f6c75c61b62e33cf219aa5ec91adae2e34ce709ecb"
+    },
+    {
+      "id": "null_values",
+      "description": "Explicit null object values are preserved, not dropped.",
+      "input": {
+        "keep": "value",
+        "explicit_null": null,
+        "nested": {
+          "inner_null": null,
+          "inner": "x"
+        }
+      },
+      "expected_canonical_json": "{\"explicit_null\":null,\"keep\":\"value\",\"nested\":{\"inner\":\"x\",\"inner_null\":null}}",
+      "expected_sha256": "sha256:47af03a73db9e00d3f67ff6073d5df9f49790726497678ee8fc63832b85844f1"
+    },
+    {
+      "id": "empty_structures",
+      "description": "Empty objects and arrays serialize as {} and [].",
+      "input": {
+        "empty_object": {},
+        "empty_array": [],
+        "nested_empty": {
+          "a": []
+        }
+      },
+      "expected_canonical_json": "{\"empty_array\":[],\"empty_object\":{},\"nested_empty\":{\"a\":[]}}",
+      "expected_sha256": "sha256:154cf89621bc2964ef94aec5806c2e76a3dc246ccd0394c73b8779511a1e350d"
+    },
+    {
+      "id": "deep_nesting",
+      "description": "Four levels of nesting still sort keys at every level.",
+      "input": {
+        "l1": {
+          "l2": {
+            "l3": {
+              "l4": {
+                "value": "deep",
+                "z": 1,
+                "a": 2
+              }
+            }
+          }
+        }
+      },
+      "expected_canonical_json": "{\"l1\":{\"l2\":{\"l3\":{\"l4\":{\"a\":2,\"value\":\"deep\",\"z\":1}}}}}",
+      "expected_sha256": "sha256:99891baa29852128b4df6e34dff4d3bd175907474edd089a205616dccd662422"
+    }
+  ]
+}

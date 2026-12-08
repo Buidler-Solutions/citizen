@@ -1,3 +1,17 @@
+function compareUtf8Bytes(left: string, right: string): number {
+  const leftBytes = new TextEncoder().encode(left);
+  const rightBytes = new TextEncoder().encode(right);
+  const length = Math.min(leftBytes.length, rightBytes.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftByte = leftBytes[index]!;
+    const rightByte = rightBytes[index]!;
+    if (leftByte !== rightByte) {
+      return leftByte - rightByte;
+    }
+  }
+  return leftBytes.length - rightBytes.length;
+}
+
 export function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => canonicalizeValue(item));
@@ -7,7 +21,7 @@ export function canonicalizeValue(value: unknown): unknown {
     const input = value as Record<string, unknown>;
     const orderedEntries = Object.entries(input)
       .filter(([, entryValue]) => entryValue !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
+      .sort(([left], [right]) => compareUtf8Bytes(left, right))
       .map(([key, entryValue]) => [key, canonicalizeValue(entryValue)] as const);
     return Object.fromEntries(orderedEntries);
   }
