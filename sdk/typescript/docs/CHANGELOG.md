@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0 - 2026-12-08
+
+- Ed25519Signer emits `ed25519:<hex>` signatures, matching the wallet and node encoding.
+- Canonical JSON key ordering uses UTF-8 byte order, matching the protocol implementation.
+- New ESM-only `pqkem` subpath with hybrid X25519 plus ML-KEM-768 DEK wrapping and reader keyrings.
+
 ## 0.1.0 - 2026-04-23
 
 - No user-facing SDK changes recorded.

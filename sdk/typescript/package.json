@@ -10,6 +10,11 @@
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.js",
       "default": "./dist/esm/index.js"
+    },
+    "./pqkem": {
+      "types": "./dist/esm/pqkem.d.ts",
+      "import": "./dist/esm/pqkem.js",
+      "default": "./dist/esm/pqkem.js"
     }
   },
   "engines": {
@@ -52,5 +57,9 @@
   "overrides": {
     "js-yaml": ">=4.3.1",
     "minimatch": ">=11.0.1"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/post-quantum": "^0.7.1"
   }
 }

@@ -216,6 +216,12 @@ Signer options:
 - `BrowserWalletSigner({ provider?, account?, requestMethod? })`
 - `Ed25519Signer({ signerId, privateKeyPem })`
 
+## Post-quantum DEK wrapping (`/pqkem` subpath)
+
+`@citizen-protocol/typescript-sdk/pqkem` exposes the hybrid X25519 plus ML-KEM-768 DEK wrap shared with the wallet surfaces: `wrapDekHybrid`, `unwrapDekHybrid`, `deriveHybridWrapKey`, `generateReaderKeyring`, `readerKeyringFromSecrets`, and `readerKeyringPublicKeys`. The wire format is version 2, then a 24-byte XChaCha20-Poly1305 nonce, the ML-KEM ciphertext, and the sealed DEK, matching the Rust wallet byte for byte. `docs/test-vectors/pq/dek_wrap_hybrid.json` in the protocol repository holds the shared vectors.
+
+The subpath is ESM-only because it depends on `@noble/post-quantum`, needs Node 20.19 or newer, and is excluded from the CommonJS build.
+
 ## JavaScript migration notes
 
 The package remains compatible with JavaScript consumers. No runtime wrapper is required; use either ESM `import` or CJS `require` depending on your project:

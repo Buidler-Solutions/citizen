@@ -685,75 +685,100 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_wrap_vector_matches_expected_bytes() {
-        let vector: serde_json::Value = serde_json::from_str(include_str!(
+    fn hybrid_wrap_vectors_match_and_interop() {
+        let document: serde_json::Value = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/pq/dek_wrap_hybrid.json"
         ))
         .expect("valid hybrid wrap vectors");
-        let vector = &vector["vectors"][0];
+        let vectors = document["vectors"].as_array().expect("vector list");
+        assert!(!vectors.is_empty(), "expected at least one vector");
 
-        let author_secret = StaticSecret::from(
-            <[u8; 32]>::try_from(
-                hex::decode(vector["author_x25519_secret_hex"].as_str().expect("author secret"))
-                    .expect("author secret hex"),
+        for vector in vectors {
+            let vector_id = vector["id"].as_str().expect("vector id");
+            let keyring = ReaderKeyring::from_secrets(
+                vector["reader_x25519_secret_hex"]
+                    .as_str()
+                    .expect("reader secret"),
+                vector["reader_mlkem_seed_hex"]
+                    .as_str()
+                    .expect("reader mlkem seed"),
             )
-            .expect("author secret length"),
-        );
-        let keyring = ReaderKeyring::from_secrets(
-            vector["reader_x25519_secret_hex"]
+            .expect("reader keyring");
+            let dek: [u8; 32] = hex::decode(vector["dek_hex"].as_str().expect("dek"))
+                .expect("dek hex")
+                .try_into()
+                .expect("dek length");
+            let wrap_context = vector["wrap_context"].as_str().expect("wrap context");
+            let reader_did = vector["reader_did"].as_str().expect("reader did");
+            let expected_wrapped_dek = vector["expected_wrapped_dek_hex"]
                 .as_str()
-                .expect("reader secret"),
-            vector["reader_mlkem_seed_hex"]
-                .as_str()
-                .expect("reader mlkem seed"),
-        )
-        .expect("reader keyring");
-        let dek: [u8; 32] = hex::decode(vector["dek_hex"].as_str().expect("dek"))
-            .expect("dek hex")
-            .try_into()
-            .expect("dek length");
-        let encapsulation_randomness: [u8; 32] = hex::decode(
-            vector["mlkem_encapsulation_randomness_hex"]
-                .as_str()
-                .expect("encapsulation randomness"),
-        )
-        .expect("encapsulation randomness hex")
-        .try_into()
-        .expect("encapsulation randomness length");
-        let nonce: [u8; 24] = hex::decode(vector["nonce_hex"].as_str().expect("nonce"))
-            .expect("nonce hex")
-            .try_into()
-            .expect("nonce length");
-        let wrap_context = vector["wrap_context"].as_str().expect("wrap context");
-        let reader_did = vector["reader_did"].as_str().expect("reader did");
+                .expect("expected wrapped dek");
 
-        let wrapped = wrap_dek_hybrid_for_reader_with_entropy(
-            &dek,
-            &author_secret,
-            keyring.x25519_public_key(),
-            &keyring.mlkem_public_key_hex(),
-            wrap_context,
-            reader_did,
-            &encapsulation_randomness,
-            &nonce,
-        )
-        .expect("deterministic hybrid wrap");
-        assert_eq!(
-            wrapped,
-            vector["expected_wrapped_dek_hex"]
-                .as_str()
-                .expect("expected wrapped dek")
-        );
+            let (author_secret, author_public) = match (
+                vector["author_x25519_secret_hex"].as_str(),
+                vector["author_x25519_public_key_hex"].as_str(),
+            ) {
+                (Some(secret_hex), _) => {
+                    let secret = StaticSecret::from(
+                        <[u8; 32]>::try_from(hex::decode(secret_hex).expect("author secret hex"))
+                            .expect("author secret length"),
+                    );
+                    let public = PublicKey::from(&secret);
+                    (Some(secret), public)
+                }
+                (None, Some(public_hex)) => {
+                    let public_bytes =
+                        hex::decode(public_hex).expect("author public key hex");
+                    let bytes: [u8; 32] = public_bytes
+                        .as_slice()
+                        .try_into()
+                        .expect("author public key length");
+                    (None, PublicKey::from(bytes))
+                }
+                (None, None) => panic!("vector {vector_id} needs author key material"),
+            };
 
-        let unwrapped = unwrap_dek_hybrid_for_reader(
-            &wrapped,
-            &keyring,
-            &PublicKey::from(&author_secret),
-            wrap_context,
-            reader_did,
-        )
-        .expect("vector unwrap");
-        assert_eq!(unwrapped, dek);
+            if let (Some(author_secret), Some(randomness_hex), Some(nonce_hex)) = (
+                author_secret.as_ref(),
+                vector["mlkem_encapsulation_randomness_hex"].as_str(),
+                vector["nonce_hex"].as_str(),
+            ) {
+                let encapsulation_randomness: [u8; 32] =
+                    hex::decode(randomness_hex)
+                        .expect("encapsulation randomness hex")
+                        .try_into()
+                        .expect("encapsulation randomness length");
+                let nonce: [u8; 24] = hex::decode(nonce_hex)
+                    .expect("nonce hex")
+                    .try_into()
+                    .expect("nonce length");
+                let wrapped = wrap_dek_hybrid_for_reader_with_entropy(
+                    &dek,
+                    author_secret,
+                    keyring.x25519_public_key(),
+                    &keyring.mlkem_public_key_hex(),
+                    wrap_context,
+                    reader_did,
+                    &encapsulation_randomness,
+                    &nonce,
+                )
+                .expect("deterministic hybrid wrap");
+                assert_eq!(
+                    wrapped, expected_wrapped_dek,
+                    "deterministic wrap mismatch for {vector_id}"
+                );
+            }
+
+            let unwrapped = unwrap_dek_hybrid_for_reader(
+                expected_wrapped_dek,
+                &keyring,
+                &author_public,
+                wrap_context,
+                reader_did,
+            )
+            .expect("vector unwrap");
+            assert_eq!(unwrapped, dek, "unwrap mismatch for {vector_id}");
+        }
     }
 
 }

@@ -10,7 +10,11 @@
  *   - Compatible with the wallet's built-in Decrypt tab
  */
 
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+
 import { chacha20Poly1305Encrypt, chacha20Poly1305Decrypt } from './chacha20poly1305';
+import type { HybridReaderKeyring } from './pqkem';
+import { unwrapDekHybrid } from './pqkem';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -101,16 +105,52 @@ async function wrapDekForReader(
   return toHex(output);
 }
 
+export interface HybridUnwrapOptions {
+  readerKeyring: HybridReaderKeyring;
+  wrapContext: string;
+  readerDid: string;
+}
+
+const HYBRID_WRAP_WIRE_BYTES = 1 + 24 + 1088 + 32 + 16;
+
 async function unwrapDekForReader(
   wrappedDekHex: string,
   readerSecret: Uint8Array,
   authorPublicKeyHex: string,
+  hybridOptions?: HybridUnwrapOptions,
 ): Promise<Uint8Array | null> {
+  const wrapped = fromHex(wrappedDekHex);
+  if (wrapped.length === HYBRID_WRAP_WIRE_BYTES) {
+    if (!hybridOptions) return null;
+    try {
+      return unwrapDekHybrid({
+        wrappedDekHex,
+        readerKeyring: hybridOptions.readerKeyring,
+        authorX25519PublicKeyHex: authorPublicKeyHex,
+        wrapContext: hybridOptions.wrapContext,
+        readerDid: hybridOptions.readerDid,
+      });
+    } catch {
+      return null;
+    }
+  }
+
   const authorPub = fromHex(authorPublicKeyHex);
   const sharedSecret = await x25519SharedSecret(readerSecret, authorPub);
   const wrapKey = await sha256(sharedSecret);
-  const wrapped = fromHex(wrappedDekHex);
-  if (wrapped.length <= 12) return null;
+
+  if (wrapped.length === 24 + 32 + 16) {
+    const nonce = wrapped.slice(0, 24);
+    const ciphertext = wrapped.slice(24);
+    try {
+      const dek = xchacha20poly1305(wrapKey, nonce).decrypt(ciphertext);
+      return dek.length === 32 ? dek : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (wrapped.length !== 12 + 32 + 16) return null;
   const nonce = wrapped.slice(0, 12);
   const ciphertext = wrapped.slice(12);
   const dek = chacha20Poly1305Decrypt(wrapKey, nonce, ciphertext);
@@ -161,18 +201,34 @@ export async function decryptKycAsHolderHybrid(
   keyWrappedSecrets: KycWrappedSecret[],
   holderReaderDid: string,
   holderSecret: Uint8Array,
+  hybridOptions?: HybridUnwrapOptions,
 ): Promise<{ full_name: string; address: string } | null> {
   const matching = keyWrappedSecrets.find((s) => s.reader_id === holderReaderDid)
     ?? keyWrappedSecrets[0];
   if (!matching) return null;
 
-  const dek = await unwrapDekForReader(matching.wrapped_dek, holderSecret, authorPublicKeyHex);
+  const dek = await unwrapDekForReader(
+    matching.wrapped_dek,
+    holderSecret,
+    authorPublicKeyHex,
+    hybridOptions,
+  );
   if (!dek) return null;
 
   const nonce = fromHex(nonceHex);
-  if (nonce.length !== 12) return null;
   const ciphertext = fromHex(ciphertextHex);
-  const plaintext = chacha20Poly1305Decrypt(dek, nonce, ciphertext);
+  let plaintext: Uint8Array | null = null;
+  if (nonce.length === 12) {
+    plaintext = chacha20Poly1305Decrypt(dek, nonce, ciphertext);
+  } else if (nonce.length === 24) {
+    try {
+      plaintext = xchacha20poly1305(dek, nonce).decrypt(ciphertext);
+    } catch {
+      plaintext = null;
+    }
+  } else {
+    return null;
+  }
   if (!plaintext) return null;
 
   return JSON.parse(TEXT_DECODER.decode(plaintext));

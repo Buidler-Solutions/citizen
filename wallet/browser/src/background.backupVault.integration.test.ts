@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@noble/curves/ed25519', () => ({
+vi.mock('@noble/curves/ed25519.js', () => ({
   x25519: {
     getSharedSecret: () => new Uint8Array(32),
   },

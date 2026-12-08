@@ -6,5 +6,8 @@
     "declaration": false,
     "declarationMap": false,
     "moduleResolution": "Node"
-  }
+  },
+  "exclude": [
+    "src/pqkem.ts"
+  ]
 }
