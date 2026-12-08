@@ -1,0 +1,41 @@
+name: Protocol Tests
+
+on:
+  push:
+    branches:
+      - main
+      - post-quantum
+    paths:
+      - "citizen-protocol/**"
+      - ".github/workflows/protocol-tests.yml"
+  pull_request:
+    paths:
+      - "citizen-protocol/**"
+      - ".github/workflows/protocol-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo test (workspace)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "citizen-protocol"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev cmake
+
+      - name: Run workspace tests
+        working-directory: citizen-protocol
+        run: cargo test --workspace --no-fail-fast

@@ -6773,12 +6773,13 @@ mod tests {
             field_reader_acls: BTreeMap::new(),
             key_wrapped_secrets: vec![],
             revocation_events: vec![],
-            author: "governance:vote".to_string(),
+            author: "did:ledger:maintainer".to_string(),
             signature: "sig".to_string(),
             timestamp: 1_736_500_201,
         };
 
-        app.clone()
+        let register_response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6791,7 +6792,13 @@ mod tests {
             )
             .await
             .expect("register submit response");
-        app.clone()
+        assert!(
+            register_response.status().is_success(),
+            "module registration must be accepted, got {}",
+            register_response.status()
+        );
+        let activate_response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6804,6 +6811,11 @@ mod tests {
             )
             .await
             .expect("activate submit response");
+        assert!(
+            activate_response.status().is_success(),
+            "module activation must be accepted, got {}",
+            activate_response.status()
+        );
 
         let response = app
             .oneshot(

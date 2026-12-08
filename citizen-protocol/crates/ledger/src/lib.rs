@@ -2195,6 +2195,23 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         &self,
         election_id: &str,
     ) -> Result<(Value, Vec<Value>)> {
+        fn upsert_race(races: &mut Vec<Value>, race: Value) {
+            match race.get("race_id").and_then(Value::as_str) {
+                Some(race_id) => {
+                    match races
+                        .iter_mut()
+                        .find(|existing| {
+                            existing.get("race_id").and_then(Value::as_str) == Some(race_id)
+                        })
+                    {
+                        Some(existing) => *existing = race,
+                        None => races.push(race),
+                    }
+                }
+                None => races.push(race),
+            }
+        }
+
         let ns = "civic.election".to_string();
         let entries = self.storage.namespace_entries(&ns)
             .map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
@@ -2203,11 +2220,21 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         for entry in entries.iter().filter(|e| e.object_id == election_id) {
             match entry.action.as_str() {
                 "OPEN_ELECTION" => {
+                    // Elections opened with an inline race list carry their races
+                    // in the OPEN_ELECTION payload, so seed the reconstruction
+                    // from it before applying later ADD_RACE/UPDATE_RACE entries.
                     election = entry.payload.clone();
+                    if let Some(initial_races) =
+                        entry.payload.get("races").and_then(Value::as_array)
+                    {
+                        for race in initial_races {
+                            upsert_race(&mut races, race.clone());
+                        }
+                    }
                 }
                 "ADD_RACE" => {
                     if let Some(race) = entry.payload.get("race") {
-                        races.push(race.clone());
+                        upsert_race(&mut races, race.clone());
                     }
                 }
                 "REMOVE_RACE" => {
@@ -5690,6 +5717,59 @@ mod tests {
             "selections": selections
         });
         entry
+    }
+
+    #[test]
+    fn reconstruct_election_reads_inline_races_and_applies_race_changes() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(election_namespaces());
+        ledger
+            .apply_entry(open_election_entry("elec-inline", "governance:vote"))
+            .unwrap();
+
+        let (election, races) = ledger.reconstruct_election("elec-inline").unwrap();
+        assert_eq!(election["title"], "2026 National Elections");
+        assert_eq!(races.len(), 3, "inline races from OPEN_ELECTION must appear");
+
+        let mut add_race = test_entry("civic.election");
+        add_race.action = "ADD_RACE".into();
+        add_race.object_id = "elec-inline".into();
+        add_race.author = "governance:vote".into();
+        add_race.payload = json!({
+            "election_id": "elec-inline",
+            "race": {"race_id": "mayor", "title": "Mayor", "candidates": []}
+        });
+        ledger.storage().store_entry(add_race).unwrap();
+
+        let (_, races) = ledger.reconstruct_election("elec-inline").unwrap();
+        assert_eq!(races.len(), 4, "ADD_RACE appends a new race");
+
+        let mut replace_race = test_entry("civic.election");
+        replace_race.action = "ADD_RACE".into();
+        replace_race.object_id = "elec-inline".into();
+        replace_race.author = "governance:vote".into();
+        replace_race.payload = json!({
+            "election_id": "elec-inline",
+            "race": {"race_id": "president", "title": "President (updated)", "candidates": []}
+        });
+        ledger.storage().store_entry(replace_race).unwrap();
+
+        let (_, races) = ledger.reconstruct_election("elec-inline").unwrap();
+        assert_eq!(races.len(), 4, "re-adding a race id replaces instead of duplicating");
+        assert!(races
+            .iter()
+            .any(|race| race["race_id"] == "president" && race["title"] == "President (updated)"));
+
+        let mut remove_race = test_entry("civic.election");
+        remove_race.action = "REMOVE_RACE".into();
+        remove_race.object_id = "elec-inline".into();
+        remove_race.author = "governance:vote".into();
+        remove_race.payload = json!({"election_id": "elec-inline", "race_id": "mayor"});
+        ledger.storage().store_entry(remove_race).unwrap();
+
+        let (_, races) = ledger.reconstruct_election("elec-inline").unwrap();
+        assert_eq!(races.len(), 3, "REMOVE_RACE drops the race");
+        assert!(!races.iter().any(|race| race["race_id"] == "mayor"));
     }
 
     #[test]
