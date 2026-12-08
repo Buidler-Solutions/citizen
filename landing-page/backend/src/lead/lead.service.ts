@@ -9,6 +9,7 @@ import { FormSettings } from './form-settings.entity';
 import { UpdateFormSettingsDto } from './dto/update-form-settings.dto';
 import { AsciinemaRecording } from './asciinema-recording.entity';
 import { OnboardingNotificationService } from '../mail/onboarding-notification.service';
+import { HYBRID_KEM_WRAP_ALGORITHM, encryptPayloadXChaCha, wrapDekHybridWithSharedSecret } from './pqkem';
 
 const DEFAULT_CAMPAIGN_CARDS = [
   {
@@ -335,7 +336,7 @@ export class LeadService {
 
     this.assertRelayMetadata(payload);
 
-    const relayPayload = this.buildRelayPayload(payload, normalizedRole, signatureScope, relayTraceId, relayDeduplicationKey);
+    const relayPayload = await this.buildRelayPayload(payload, normalizedRole, signatureScope, relayTraceId, relayDeduplicationKey);
 
     const retryPolicy = this.getRelayRetryPolicy();
 
@@ -412,13 +413,13 @@ export class LeadService {
     }
   }
 
-  private buildRelayPayload(
+  private async buildRelayPayload(
     payload: CreateLeadDto,
     normalizedRole: string,
     signatureScope: 'canonical_payload_v1' | 'payload_hash_v1',
     relayTraceId: string,
     relayDeduplicationKey: string,
-  ): Record<string, unknown> {
+  ): Promise<Record<string, unknown>> {
     const relayFormatRaw = this.normalizeEnvValue(process.env.CITIZEN_SIGNED_SUBMISSION_RELAY_FORMAT).toLowerCase();
     const relayFormat = relayFormatRaw === 'runtime_envelope' ? 'runtime_envelope' : 'metadata';
 
@@ -463,13 +464,13 @@ export class LeadService {
     };
   }
 
-  private buildRuntimeEnvelopeRelayPayload(
+  private async buildRuntimeEnvelopeRelayPayload(
     payload: CreateLeadDto,
     normalizedRole: string,
     signatureScope: 'canonical_payload_v1' | 'payload_hash_v1',
     relayTraceId: string,
     relayDeduplicationKey: string,
-  ): Record<string, unknown> {
+  ): Promise<Record<string, unknown>> {
     const runtimeNamespace = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_NAMESPACE?.trim() || DEFAULT_RUNTIME_NAMESPACE;
     const runtimeAction = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_ACTION?.trim() || DEFAULT_RUNTIME_ACTION;
     const runtimeAuthor = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_AUTHOR?.trim() || DEFAULT_RUNTIME_AUTHOR;
@@ -479,7 +480,7 @@ export class LeadService {
     const timestamp = Math.floor(Date.now() / 1000);
     const signedOnboardingPayload = JSON.parse(payload.walletSigningPayload) as Record<string, unknown>;
     const runtimeSigningPrivateKeyPemRaw = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_SIGNING_PRIVATE_KEY_PEM?.trim();
-    const runtimePrivacy = this.resolveRuntimePrivacySettings(
+    const runtimePrivacy = await this.resolveRuntimePrivacySettings(
       payload,
       payload.walletSignerDid,
       payload.walletPayloadHash,
@@ -603,13 +604,13 @@ export class LeadService {
     return runtimePrivacyMode;
   }
 
-  private resolveRuntimePrivacySettings(
+  private async resolveRuntimePrivacySettings(
     payload: CreateLeadDto,
     subjectDid: string,
     payloadCommitment: string,
     signedOnboardingPayload: Record<string, unknown>,
     entryId: string,
-  ): RuntimePrivacyResolution {
+  ): Promise<RuntimePrivacyResolution> {
     const runtimePrivacyMode = this.resolveRuntimePrivacyMode();
 
     if (runtimePrivacyMode === 'none') {
@@ -685,25 +686,69 @@ export class LeadService {
     }
     const plaintext = Buffer.from(this.canonicalJson(signedOnboardingPayload), 'utf8');
     const dek = randomBytes(32);
-    const payloadNonce = randomBytes(12);
-    const payloadCipher = createCipheriv('chacha20-poly1305', dek, payloadNonce, { authTagLength: 16 });
-    const payloadCiphertext = Buffer.concat([payloadCipher.update(plaintext), payloadCipher.final(), payloadCipher.getAuthTag()]);
-    const wrapAlgorithm = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_WRAP_ALGORITHM?.trim()
+    const configuredWrapAlgorithm = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_WRAP_ALGORITHM?.trim()
       || 'x25519-chacha20poly1305';
+    const hybridKemWrap = configuredWrapAlgorithm === HYBRID_KEM_WRAP_ALGORITHM;
 
-    const keyWrappedSecrets = effectiveAuthorizedReaders.map((readerId) => {
+    let payloadNonceHex: string;
+    let payloadCiphertextHex: string;
+    if (hybridKemWrap) {
+      const sealed = await encryptPayloadXChaCha(dek, plaintext);
+      payloadNonceHex = sealed.nonceHex;
+      payloadCiphertextHex = sealed.ciphertextHex;
+    } else {
+      const payloadNonce = randomBytes(12);
+      const payloadCipher = createCipheriv('chacha20-poly1305', dek, payloadNonce, { authTagLength: 16 });
+      payloadNonceHex = payloadNonce.toString('hex');
+      payloadCiphertextHex = Buffer.concat([
+        payloadCipher.update(plaintext),
+        payloadCipher.final(),
+        payloadCipher.getAuthTag(),
+      ]).toString('hex');
+    }
+
+    const readerMlkemPublicKeys = hybridKemWrap ? this.resolveReaderMlkemPublicKeys(payload) : {};
+    const wrappedReaders = hybridKemWrap
+      ? effectiveAuthorizedReaders.filter((readerId) => Boolean(readerMlkemPublicKeys[readerId]))
+      : effectiveAuthorizedReaders;
+    if (hybridKemWrap && wrappedReaders.length === 0) {
+      throw new BadRequestException(
+        'Hybrid KEM DEK wrapping requires an ML-KEM public key for at least one authorized reader.',
+      );
+    }
+
+    const keyWrappedSecrets = await Promise.all(wrappedReaders.map(async (readerId) => {
       const readerPublicKeyHex = readerPublicKeys[readerId];
+      const wrapContext = `${entryId}:${readerId}`;
+      if (hybridKemWrap) {
+        const readerPublicKey = this.createX25519PublicKeyFromHex(readerPublicKeyHex);
+        const sharedSecret = diffieHellman({
+          privateKey: authorPrivateKey,
+          publicKey: readerPublicKey,
+        });
+        return {
+          reader_id: readerId,
+          wrapped_dek: await wrapDekHybridWithSharedSecret({
+            dek,
+            sharedX25519: new Uint8Array(sharedSecret),
+            readerMlkemPublicKeyHex: readerMlkemPublicKeys[readerId],
+            wrapContext,
+            readerDid: readerId,
+          }),
+          wrap_algorithm: HYBRID_KEM_WRAP_ALGORITHM,
+        };
+      }
       return {
         reader_id: readerId,
         wrapped_dek: this.wrapDekForReader({
           dek,
           authorPrivateKey,
           readerPublicKeyHex,
-          wrapContext: `${entryId}:${readerId}`,
+          wrapContext,
         }),
-        wrap_algorithm: wrapAlgorithm,
+        wrap_algorithm: configuredWrapAlgorithm,
       };
-    });
+    }));
 
     const now = Math.floor(Date.now() / 1000);
     const ttlSeconds = Number.parseInt(
@@ -719,9 +764,9 @@ export class LeadService {
         privacy_flag: true,
         privacy_mode: 'hybrid',
         payload_commitment: payloadCommitment,
-        ciphertext_hex: payloadCiphertext.toString('hex'),
-        nonce_hex: payloadNonce.toString('hex'),
-        authorized_readers: effectiveAuthorizedReaders,
+        ciphertext_hex: payloadCiphertextHex,
+        nonce_hex: payloadNonceHex,
+        authorized_readers: wrappedReaders,
         key_wrapped_secrets: keyWrappedSecrets,
         consent_receipt: {
           subject_did: subjectDid,
@@ -729,7 +774,7 @@ export class LeadService {
           policy_ref: policyRef,
           granted_at: now,
           expires_at: now + normalizedTtlSeconds,
-          authorized_readers: effectiveAuthorizedReaders,
+          authorized_readers: wrappedReaders,
           field_reader_acls: {},
         },
       },
@@ -928,6 +973,47 @@ export class LeadService {
     } catch {
       return null;
     }
+  }
+
+  private resolveReaderMlkemPublicKeys(payload: CreateLeadDto): Record<string, string> {
+    const readerMlkemKeysRaw = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_READER_MLKEM_PUBLIC_KEYS_JSON?.trim();
+    const readerMlkemKeys: Record<string, string> = {};
+    if (readerMlkemKeysRaw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readerMlkemKeysRaw);
+      } catch (error) {
+        throw new BadRequestException(
+          `CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_READER_MLKEM_PUBLIC_KEYS_JSON must be valid JSON. reason=${this.toErrorMessage(error)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new BadRequestException(
+          'CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_READER_MLKEM_PUBLIC_KEYS_JSON must map reader IDs to ML-KEM-768 public key hex.',
+        );
+      }
+      for (const [readerId, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof value !== 'string' || !/^[0-9a-fA-F]{2368}$/.test(value.trim())) {
+          throw new BadRequestException(
+            `ML-KEM public key for reader ${readerId} must be 2368 hex characters.`,
+          );
+        }
+        readerMlkemKeys[readerId] = value.trim().toLowerCase();
+      }
+    }
+
+    const walletReaderDid = payload.walletReaderDid?.trim();
+    const walletReaderMlkemKeyRaw = payload.walletReaderMlkemPublicKey?.trim();
+    if (walletReaderDid && walletReaderMlkemKeyRaw) {
+      if (!/^[0-9a-fA-F]{2368}$/.test(walletReaderMlkemKeyRaw)) {
+        throw new BadRequestException(
+          'walletReaderMlkemPublicKey must be a valid ML-KEM-768 public key (2368 hex characters).',
+        );
+      }
+      readerMlkemKeys[walletReaderDid] = walletReaderMlkemKeyRaw.toLowerCase();
+    }
+
+    return readerMlkemKeys;
   }
 
   private wrapDekForReader(params: {

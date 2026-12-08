@@ -85,4 +85,9 @@ export class CreateLeadDto {
   @IsString()
   @MaxLength(1000)
   walletReaderX25519PublicKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(3000)
+  walletReaderMlkemPublicKey?: string;
 }

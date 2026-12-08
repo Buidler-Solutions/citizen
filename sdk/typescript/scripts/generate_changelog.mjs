@@ -27,7 +27,7 @@ const latestTag = (() => {
 })();
 
 const range = latestTag ? `${latestTag}..HEAD` : 'HEAD';
-const commitsRaw = run(`git log -n 25 ${range} --pretty=format:%s -- sdk/typescript`);
+const commitsRaw = run(`git log -n 25 ${range} --pretty=format:%s -- .`);
 const commits = commitsRaw
   .split('\n')
   .map((line) => line.trim())

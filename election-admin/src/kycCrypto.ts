@@ -5,7 +5,10 @@
  * Uses Web Crypto API for X25519 ECDH (no external deps).
  */
 
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+
 import { chacha20Poly1305Decrypt } from './chacha20poly1305';
+import { readerKeyringFromSecrets, unwrapDekHybrid } from './pqkem';
 
 const TEXT_DECODER = new TextDecoder();
 
@@ -96,6 +99,13 @@ export interface KycWrappedSecret {
   wrapped_dek: string;
 }
 
+export interface HybridDecryptOptions {
+  mlkemSeedHex: string;
+  wrapContext: string;
+}
+
+const HYBRID_WRAP_WIRE_BYTES = 1 + 24 + 1088 + 32 + 16;
+
 export async function decryptKycHybrid(
   ciphertextHex: string,
   nonceHex: string,
@@ -103,24 +113,63 @@ export async function decryptKycHybrid(
   keyWrappedSecrets: KycWrappedSecret[],
   adminReaderDid: string,
   adminPrivateKeyHex: string,
+  hybridOptions?: HybridDecryptOptions,
 ): Promise<{ full_name: string; address: string } | null> {
   const matching = keyWrappedSecrets.find((s) => s.reader_id === adminReaderDid);
   if (!matching) return null;
 
-  const sharedSecret = await x25519SharedSecret(adminPrivateKeyHex, authorPublicKeyHex);
-  const wrapKey = await sha256(sharedSecret);
-
   const wrapped = fromHex(matching.wrapped_dek);
-  if (wrapped.length <= 12) return null;
-  const wrapNonce = wrapped.slice(0, 12);
-  const wrapCt = wrapped.slice(12);
-  const dek = chacha20Poly1305Decrypt(wrapKey, wrapNonce, wrapCt);
-  if (!dek || dek.length !== 32) return null;
+  let dek: Uint8Array | null = null;
+
+  if (wrapped.length === HYBRID_WRAP_WIRE_BYTES) {
+    if (!hybridOptions) return null;
+    try {
+      const keyring = readerKeyringFromSecrets({
+        x25519SecretKeyHex: adminPrivateKeyHex,
+        mlkemSeedHex: hybridOptions.mlkemSeedHex,
+      });
+      dek = unwrapDekHybrid({
+        wrappedDekHex: matching.wrapped_dek,
+        readerKeyring: keyring,
+        authorX25519PublicKeyHex: authorPublicKeyHex,
+        wrapContext: hybridOptions.wrapContext,
+        readerDid: adminReaderDid,
+      });
+    } catch {
+      return null;
+    }
+  } else if (wrapped.length === 24 + 32 + 16) {
+    const sharedSecret = await x25519SharedSecret(adminPrivateKeyHex, authorPublicKeyHex);
+    const wrapKey = await sha256(sharedSecret);
+    try {
+      const candidate = xchacha20poly1305(wrapKey, wrapped.slice(0, 24)).decrypt(wrapped.slice(24));
+      if (candidate.length === 32) dek = candidate;
+    } catch {
+      dek = null;
+    }
+  } else if (wrapped.length === 12 + 32 + 16) {
+    const sharedSecret = await x25519SharedSecret(adminPrivateKeyHex, authorPublicKeyHex);
+    const wrapKey = await sha256(sharedSecret);
+    const candidate = chacha20Poly1305Decrypt(wrapKey, wrapped.slice(0, 12), wrapped.slice(12));
+    if (candidate && candidate.length === 32) dek = candidate;
+  }
+
+  if (!dek) return null;
 
   const payloadNonce = fromHex(nonceHex);
-  if (payloadNonce.length !== 12) return null;
   const ciphertext = fromHex(ciphertextHex);
-  const plaintext = chacha20Poly1305Decrypt(dek, payloadNonce, ciphertext);
+  let plaintext: Uint8Array | null = null;
+  if (payloadNonce.length === 12) {
+    plaintext = chacha20Poly1305Decrypt(dek, payloadNonce, ciphertext);
+  } else if (payloadNonce.length === 24) {
+    try {
+      plaintext = xchacha20poly1305(dek, payloadNonce).decrypt(ciphertext);
+    } catch {
+      plaintext = null;
+    }
+  } else {
+    return null;
+  }
   if (!plaintext) return null;
 
   return JSON.parse(TEXT_DECODER.decode(plaintext));
