@@ -37,6 +37,33 @@ use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
+/// True when this build serves QUIC with the post-quantum TLS provider.
+pub const PQ_TLS_ENABLED: bool = cfg!(feature = "pq-tls");
+
+/// TLS crypto provider used for QUIC. The default build enables `pq-tls` and
+/// uses aws-lc-rs, which offers X25519MLKEM768 and, with `prefer-post-quantum`,
+/// negotiates it ahead of the classical groups. `--no-default-features` falls
+/// back to *ring* for targets without a C toolchain.
+pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "pq-tls")]
+    {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+    #[cfg(not(feature = "pq-tls"))]
+    {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+}
+
+/// Installs the provider before any rustls config is built. When both providers
+/// are compiled in, rustls refuses to pick one on its own.
+fn install_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let provider = default_crypto_provider().as_ref().clone();
+        let _ = provider.install_default();
+    }
+}
+
 /// Used only when `quic_tls` is not configured. Every node generates its own
 /// self-signed certificate at startup, so certificate pinning cannot work
 /// without a shared CA. Peer identity is still authenticated cryptographically
@@ -877,6 +904,7 @@ impl QuicNetwork {
         local_signing_key: Option<Arc<SigningKey>>,
         tls_config: Option<QuicTlsConfig>,
     ) -> Result<Self> {
+        install_crypto_provider();
         let tls_config_configured = tls_config.is_some();
         let (certificate_chain, private_key, root_certs) = if let Some(config) = tls_config {
             let certificate_chain = vec![load_certificate(&config.cert_chain_path)?];
@@ -916,7 +944,7 @@ impl QuicNetwork {
             let _ = roots.add_parsable_certificates(root_certs);
             ClientConfig::with_root_certificates(roots.into()).map_err(ProtocolError::storage)?
         } else {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = default_crypto_provider();
             let rustls_client = rustls::ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
@@ -1458,6 +1486,27 @@ mod peer_health_tests {
         EpochState, ValidatorMetadata, ValidatorPerformance, ValidatorStatus,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn tls_provider_matches_build_feature() {
+        let provider = default_crypto_provider();
+        let groups: Vec<rustls::NamedGroup> =
+            provider.kx_groups.iter().map(|group| group.name()).collect();
+        let pq = rustls::NamedGroup::X25519MLKEM768;
+        if PQ_TLS_ENABLED {
+            assert_eq!(
+                groups.first().copied(),
+                Some(pq),
+                "pq-tls builds must negotiate X25519MLKEM768 first"
+            );
+        } else {
+            assert!(
+                !groups.contains(&pq),
+                "ring builds must not offer a post-quantum key exchange"
+            );
+        }
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
 
     fn signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

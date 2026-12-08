@@ -284,6 +284,10 @@ async fn main() -> anyhow::Result<()> {
                 Some(keypair.signing_key()),
                 config.quic_tls_config(),
             )?;
+            tracing::info!(
+                pq_tls = citizen_network::PQ_TLS_ENABLED,
+                "QUIC transport ready"
+            );
 
             if !config.observers.is_empty() {
                 let observers: HashMap<ValidatorId, String> = config

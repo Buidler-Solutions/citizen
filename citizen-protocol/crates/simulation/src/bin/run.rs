@@ -13,12 +13,14 @@ struct CliOptions {
     duration_secs: u64,
     matrix: bool,
     out_dir: PathBuf,
+    signing_scheme: String,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
 struct ReleaseMatrixReport {
     generated_at: String,
     duration_secs: u64,
+    signing_scheme: String,
     runs: Vec<ReleaseMatrixRun>,
 }
 
@@ -37,6 +39,8 @@ struct ReleaseMatrixRun {
     latency_p90_ms: u64,
     latency_p99_ms: u64,
     latency_samples: usize,
+    commit_proof_segment_bytes: usize,
+    commit_proof_bytes_for_validator_set: usize,
 }
 
 #[tokio::main]
@@ -61,6 +65,7 @@ async fn main() {
         validators: options.validators,
         scenario: options.scenario,
         network: default_network_model(),
+        signing_scheme: options.signing_scheme.clone(),
     };
 
     let report = run_simulation(config, options.duration_secs).await;
@@ -88,6 +93,7 @@ async fn run_release_matrix(options: &CliOptions) {
                 validators,
                 scenario: scenario.clone(),
                 network: default_network_model(),
+                signing_scheme: options.signing_scheme.clone(),
             };
             let report = run_simulation(config, options.duration_secs).await;
             print_matrix_line(validators, &scenario, &report);
@@ -98,6 +104,7 @@ async fn run_release_matrix(options: &CliOptions) {
     let matrix = ReleaseMatrixReport {
         generated_at: Utc::now().to_rfc3339(),
         duration_secs: options.duration_secs,
+        signing_scheme: options.signing_scheme.clone(),
         runs,
     };
 
@@ -136,6 +143,8 @@ fn matrix_run(
         latency_p90_ms: report.latency_ms.p90,
         latency_p99_ms: report.latency_ms.p99,
         latency_samples: report.latency_ms.samples,
+        commit_proof_segment_bytes: report.commit_proof_weight.segment_bytes,
+        commit_proof_bytes_for_validator_set: report.commit_proof_weight.bytes_for_validator_set,
     }
 }
 
@@ -144,7 +153,7 @@ fn print_matrix_line(validators: usize, scenario: &SimulationScenario, report: &
     let max_height = heights.iter().copied().max().unwrap_or(0);
     let min_height = heights.iter().copied().min().unwrap_or(0);
     println!(
-        "[matrix] validators={} scenario={} height(min/max)={}/{} latency(p50/p90/p99)={}/{}/{} samples={} artifact={}",
+        "[matrix] validators={} scenario={} height(min/max)={}/{} latency(p50/p90/p99)={}/{}/{} samples={} commit_proof_bytes={} artifact={}",
         validators,
         scenario_label(scenario),
         min_height,
@@ -153,6 +162,7 @@ fn print_matrix_line(validators: usize, scenario: &SimulationScenario, report: &
         report.latency_ms.p90,
         report.latency_ms.p99,
         report.latency_ms.samples,
+        report.commit_proof_weight.bytes_for_validator_set,
         report
             .golden_artifact
             .as_ref()
@@ -199,6 +209,12 @@ fn print_report(report: &SimulationReport) {
         report.message_counters.unicasts,
         report.message_counters.dropped
     );
+    println!(
+        "Commit proof ({}): {} bytes per validator segment, {} bytes for the validator set",
+        report.commit_proof_weight.signing_scheme,
+        report.commit_proof_weight.segment_bytes,
+        report.commit_proof_weight.bytes_for_validator_set
+    );
     if let Some(path) = report.golden_artifact.as_ref() {
         println!("Golden report written to {}", path.display());
     }
@@ -220,6 +236,7 @@ fn parse_cli(args: Vec<String>) -> CliOptions {
         duration_secs: 10,
         matrix: false,
         out_dir: PathBuf::from("reports/releases"),
+        signing_scheme: "ed25519".to_string(),
     };
 
     let mut idx = 1;
@@ -242,6 +259,10 @@ fn parse_cli(args: Vec<String>) -> CliOptions {
                 idx += 1;
                 options.out_dir = Path::new(required_arg(&args, idx, "--out-dir")).to_path_buf();
             }
+            "--scheme" => {
+                idx += 1;
+                options.signing_scheme = parse_scheme_arg(&args, idx);
+            }
             "--help" | "-h" => {
                 print_help_and_exit();
             }
@@ -253,6 +274,16 @@ fn parse_cli(args: Vec<String>) -> CliOptions {
     }
 
     options
+}
+
+fn parse_scheme_arg(args: &[String], idx: usize) -> String {
+    match required_arg(args, idx, "--scheme") {
+        "ed25519" => "ed25519".to_string(),
+        "hybrid-ed25519-mldsa65" => "hybrid-ed25519-mldsa65".to_string(),
+        value => panic!(
+            "unsupported scheme '{value}'. Expected one of: ed25519, hybrid-ed25519-mldsa65"
+        ),
+    }
 }
 
 fn parse_scenario_arg(args: &[String], idx: usize) -> SimulationScenario {
@@ -297,6 +328,7 @@ fn print_help_and_exit() -> ! {
          --validators <n>                 Validator count for single simulation run (default: 50)\n\
          --scenario <name>                Scenario for single run: normal | partial_failure | active_failure_10 | active_failure_15 | active_failure_30 | quorum_loss | malicious_leader | byzantine_subset | network_partition\n\
          --duration-secs <n>              Simulation duration in seconds (default: 10)\n\
+         --scheme <name>                  Signature scheme: ed25519 | hybrid-ed25519-mldsa65 (default: ed25519)\n\
          --out-dir <path>                 Output directory for release matrix report (default: reports/releases)\n\
          -h, --help                       Show this help"
     );

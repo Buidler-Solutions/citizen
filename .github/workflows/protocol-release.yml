@@ -60,6 +60,10 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: aarch64-linux-gnu-ar
+          # aws-lc-sys (post-quantum TLS provider) compiles C for the target.
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           # librocksdb-sys uses bindgen at build time and rocksdb's vendored C++
           # relies on <cstdint>; keep this as defense-in-depth for runners with
           # newer GCC that no longer transitively include it.

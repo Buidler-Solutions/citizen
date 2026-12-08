@@ -1,16 +1,23 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use citizen_consensus::ConsensusEngine;
-use citizen_crypto::{verifying_key_to_string, KeyRegistry, ValidatorKeypair};
+use citizen_crypto::{
+    sign_message, verifying_key_to_string, KeyRegistry, SignatureScheme, ValidatorKeypair,
+};
 use citizen_ledger::Ledger;
 use citizen_network::{MessageCounters, MockNetwork, NetworkLatency};
+use citizen_pqsign::{
+    commit_proof_signing_message, sign_hybrid, HybridSigningKey, COMMIT_PROOF_SIGNING_DOMAIN,
+    HYBRID_SIGNATURE_SCHEME_LABEL,
+};
 use citizen_storage::{LedgerStorage, MemoryStorage};
 use citizen_types::{
-    ConsensusConfig, EpochState, NetworkModel, ProtocolError, SimulationConfig, SimulationScenario,
-    ValidatorMetadata, ValidatorPerformance, ValidatorSetSnapshot, ValidatorStatus,
+    Block, BlockHeader, CommitProof, ConsensusConfig, EpochState, NetworkModel, ProtocolError,
+    SimulationConfig, SimulationScenario, ValidatorMetadata, ValidatorPerformance,
+    ValidatorSetSnapshot, ValidatorStatus,
 };
 use rand::seq::SliceRandom;
 use tokio::task::JoinHandle;
@@ -38,7 +45,18 @@ pub struct SimulationReport {
     pub duration_secs: u64,
     pub message_counters: MessageCounters,
     pub latency_ms: LatencySummary,
+    pub commit_proof_weight: CommitProofWeight,
     pub golden_artifact: Option<std::path::PathBuf>,
+}
+
+/// Commit-proof size for the validator set under test. The D1 parameter-set
+/// gate reads these numbers: a hybrid commit proof carries one ML-DSA-65
+/// signature per voting validator.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CommitProofWeight {
+    pub signing_scheme: String,
+    pub segment_bytes: usize,
+    pub bytes_for_validator_set: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -61,22 +79,28 @@ impl SimulationHarness {
             liveness_missed_prevote_threshold: 3,
         };
         let network = Arc::new(MockNetwork::new(latency_from_model(&config.network)));
-        let (validators, snapshot) = build_validator_set(config.validators);
+        let (validators, snapshot) =
+            build_validator_set(config.validators, &config.signing_scheme)?;
+        let genesis = simulation_genesis_block();
         let mut nodes = Vec::new();
-        for (id, keypair) in validators {
+        for (id, keypair, hybrid_signer) in validators {
             let storage = Arc::new(MemoryStorage::new());
+            storage.store_block(genesis.clone())?;
             let ledger = Arc::new(Ledger::new(storage.clone(), KeyRegistry::new()));
-            let consensus = Arc::new(ConsensusEngine::new(
+            let mut consensus = ConsensusEngine::new(
                 id.clone(),
                 keypair,
                 consensus_config.clone(),
                 network.clone(),
                 ledger.clone(),
                 snapshot.clone(),
-            )?);
+            )?;
+            if let Some(signer) = hybrid_signer {
+                consensus = consensus.with_hybrid_signer(signer);
+            }
             nodes.push(SimNode {
                 id,
-                consensus,
+                consensus: Arc::new(consensus),
                 ledger,
             });
         }
@@ -203,12 +227,16 @@ impl SimulationHarness {
 
         let (counters, latencies) = self.network.metrics().snapshot();
         let latency_ms = percentile_summary(latencies);
+        let validator_ids: Vec<String> = self.nodes.iter().map(|node| node.id.clone()).collect();
+        let commit_proof_weight =
+            commit_proof_weight(&self.config.signing_scheme, &validator_ids)?;
 
         let report = SimulationReport {
             final_heights: heights,
             duration_secs: duration.as_secs(),
             message_counters: counters,
             latency_ms,
+            commit_proof_weight,
             golden_artifact: None,
         };
 
@@ -225,12 +253,95 @@ fn latency_from_model(model: &NetworkModel) -> NetworkLatency {
     }
 }
 
-fn build_validator_set(count: usize) -> (Vec<(String, ValidatorKeypair)>, ValidatorSetSnapshot) {
+fn simulation_genesis_block() -> Block {
+    Block {
+        header: BlockHeader {
+            height: 0,
+            prev_hash: "GENESIS".to_string(),
+            entry_root: "EMPTY".to_string(),
+            proposer: "simulation-genesis".to_string(),
+            timestamp: 0,
+            commit_proof: CommitProof {
+                aggregated_signature: String::new(),
+                participant_ids: BTreeSet::new(),
+                proof_scheme: None,
+            },
+        },
+        entries: Vec::new(),
+    }
+}
+
+#[derive(Clone)]
+enum SimulationSigningScheme {
+    Ed25519,
+    Hybrid,
+}
+
+impl SimulationSigningScheme {
+    fn parse(scheme: &str) -> Result<Self> {
+        match SignatureScheme::parse_label(scheme)? {
+            SignatureScheme::Ed25519 => Ok(Self::Ed25519),
+            SignatureScheme::HybridEd25519MlDsa65 => Ok(Self::Hybrid),
+            SignatureScheme::SlhDsa128s => Err(ProtocolError::crypto(
+                "simulation does not support slhdsa-128s signing yet",
+            )),
+        }
+    }
+}
+
+fn commit_proof_weight(scheme: &str, validator_ids: &[String]) -> Result<CommitProofWeight> {
+    SimulationSigningScheme::parse(scheme)?;
+    let signature_hex_len = if scheme == HYBRID_SIGNATURE_SCHEME_LABEL {
+        let key = HybridSigningKey::generate();
+        let message = commit_proof_signing_message(0, "simulation-block-hash");
+        sign_hybrid(&key, COMMIT_PROOF_SIGNING_DOMAIN, message.as_bytes()).len()
+    } else {
+        let keypair = ValidatorKeypair::generate("simulation-measurement".to_string());
+        let signature = sign_message(&keypair, b"simulation-block-hash");
+        hex::encode(signature.to_bytes()).len()
+    };
+    let segment_bytes = validator_ids
+        .iter()
+        .map(|id| id.len() + 1 + signature_hex_len)
+        .max()
+        .unwrap_or(0);
+    let bytes_for_validator_set = validator_ids
+        .iter()
+        .map(|id| id.len() + 1 + signature_hex_len)
+        .sum::<usize>()
+        + validator_ids.len().saturating_sub(1);
+    Ok(CommitProofWeight {
+        signing_scheme: scheme.to_string(),
+        segment_bytes,
+        bytes_for_validator_set,
+    })
+}
+
+fn build_validator_set(
+    count: usize,
+    signing_scheme: &str,
+) -> Result<(
+    Vec<(String, ValidatorKeypair, Option<HybridSigningKey>)>,
+    ValidatorSetSnapshot,
+)> {
+    let scheme = SimulationSigningScheme::parse(signing_scheme)?;
     let mut validators = Vec::new();
     let mut metadata = BTreeMap::new();
     for idx in 0..count {
         let id = format!("validator-{idx:03}");
-        let keypair = ValidatorKeypair::generate(id.clone());
+        let (keypair, hybrid_signer, hybrid_public_key) = match scheme {
+            SimulationSigningScheme::Ed25519 => {
+                (ValidatorKeypair::generate(id.clone()), None, None)
+            }
+            SimulationSigningScheme::Hybrid => {
+                let hybrid_signer = HybridSigningKey::generate();
+                let ed25519_seed = hex::decode(hybrid_signer.ed25519_seed_hex())
+                    .map_err(|err| ProtocolError::crypto(format!("invalid seed hex: {err}")))?;
+                let keypair = ValidatorKeypair::from_secret_bytes(id.clone(), &ed25519_seed)?;
+                let hybrid_public_key = hybrid_signer.verifying_key().public_key_hex();
+                (keypair, Some(hybrid_signer), Some(hybrid_public_key))
+            }
+        };
         metadata.insert(
             id.clone(),
             ValidatorMetadata {
@@ -243,10 +354,10 @@ fn build_validator_set(count: usize) -> (Vec<(String, ValidatorKeypair)>, Valida
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
-                hybrid_public_key: None,
+                hybrid_public_key,
             },
         );
-        validators.push((id, keypair));
+        validators.push((id, keypair, hybrid_signer));
     }
     let snapshot = ValidatorSetSnapshot {
         height: 0,
@@ -260,7 +371,7 @@ fn build_validator_set(count: usize) -> (Vec<(String, ValidatorKeypair)>, Valida
             last_seed: "genesis".into(),
         },
     };
-    (validators, snapshot)
+    Ok((validators, snapshot))
 }
 
 fn quorum_count(total: usize, quorum_bps: u32) -> usize {
@@ -340,4 +451,119 @@ fn persist_golden(mut report: SimulationReport) -> Result<SimulationReport> {
     std::fs::write(&path, json).map_err(ProtocolError::storage)?;
     report.golden_artifact = Some(path);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn validator_ids(count: usize) -> Vec<String> {
+        (0..count).map(|idx| format!("validator-{idx:03}")).collect()
+    }
+
+    fn median_micros(mut samples: Vec<u64>) -> u64 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn ed25519_commit_proof_weight_matches_hex_signature() {
+        let weight = commit_proof_weight(SignatureScheme::Ed25519.as_label(), &validator_ids(50))
+            .expect("ed25519 weight");
+        assert_eq!(weight.signing_scheme, "ed25519");
+        assert_eq!(weight.segment_bytes, "validator-000".len() + 1 + 128);
+        assert_eq!(weight.bytes_for_validator_set, weight.segment_bytes * 50 + 49);
+    }
+
+    #[test]
+    fn hybrid_commit_proof_weight_carries_mldsa_per_validator() {
+        let weight = commit_proof_weight(HYBRID_SIGNATURE_SCHEME_LABEL, &validator_ids(50))
+            .expect("hybrid weight");
+        let signature_len =
+            HYBRID_SIGNATURE_SCHEME_LABEL.len() + 1 + citizen_pqsign::HYBRID_SIGNATURE_BYTES * 2;
+        assert_eq!(
+            weight.signing_scheme,
+            HYBRID_SIGNATURE_SCHEME_LABEL,
+            "weight must report the scheme it measured"
+        );
+        assert_eq!(weight.segment_bytes, "validator-000".len() + 1 + signature_len);
+        assert_eq!(weight.bytes_for_validator_set, weight.segment_bytes * 50 + 49);
+        assert!(
+            weight.bytes_for_validator_set < 350 * 1024,
+            "50 hybrid validators stay under 350 KiB, got {}",
+            weight.bytes_for_validator_set
+        );
+        let hundred = commit_proof_weight(HYBRID_SIGNATURE_SCHEME_LABEL, &validator_ids(100))
+            .expect("hybrid weight");
+        assert!(
+            hundred.bytes_for_validator_set < 700 * 1024,
+            "100 hybrid validators stay under 700 KiB, got {}",
+            hundred.bytes_for_validator_set
+        );
+    }
+
+    #[test]
+    fn commit_proof_weight_rejects_unsupported_schemes() {
+        assert!(commit_proof_weight("slhdsa-128s", &validator_ids(3)).is_err());
+        assert!(commit_proof_weight("nonsense", &validator_ids(3)).is_err());
+    }
+
+    #[test]
+    fn hybrid_validator_set_publishes_hybrid_keys() {
+        let (validators, snapshot) =
+            build_validator_set(3, HYBRID_SIGNATURE_SCHEME_LABEL).expect("hybrid set");
+        assert_eq!(validators.len(), 3);
+        assert!(validators.iter().all(|(_, _, signer)| signer.is_some()));
+        assert!(snapshot
+            .validators
+            .values()
+            .all(|metadata| metadata.hybrid_public_key.is_some()));
+    }
+
+    #[test]
+    fn ed25519_validator_set_has_no_hybrid_keys() {
+        let (validators, snapshot) =
+            build_validator_set(3, SignatureScheme::Ed25519.as_label()).expect("ed25519 set");
+        assert!(validators.iter().all(|(_, _, signer)| signer.is_none()));
+        assert!(snapshot
+            .validators
+            .values()
+            .all(|metadata| metadata.hybrid_public_key.is_none()));
+    }
+
+    #[test]
+    fn hybrid_signing_is_slower_and_reports_baseline() {
+        let iterations = 25;
+        let keypair = ValidatorKeypair::generate("bench-ed25519".to_string());
+        let mut ed_samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            let _ = sign_message(&keypair, b"simulation-benchmark");
+            ed_samples.push(started.elapsed().as_micros() as u64);
+        }
+
+        let hybrid = HybridSigningKey::generate();
+        let message = commit_proof_signing_message(1, "simulation-benchmark");
+        let mut hybrid_samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            let _ = sign_hybrid(
+                &hybrid,
+                COMMIT_PROOF_SIGNING_DOMAIN,
+                message.as_bytes(),
+            );
+            hybrid_samples.push(started.elapsed().as_micros() as u64);
+        }
+
+        let ed_median = median_micros(ed_samples);
+        let hybrid_median = median_micros(hybrid_samples);
+        eprintln!(
+            "signing p50: ed25519={ed_median}us hybrid-ed25519-mldsa65={hybrid_median}us"
+        );
+        assert!(
+            hybrid_median > ed_median,
+            "hybrid signing must actually pay the ML-DSA cost"
+        );
+    }
 }

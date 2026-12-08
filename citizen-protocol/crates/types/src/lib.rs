@@ -441,6 +441,12 @@ pub struct SimulationConfig {
     pub validators: usize,
     pub scenario: SimulationScenario,
     pub network: NetworkModel,
+    #[serde(default = "default_simulation_signing_scheme")]
+    pub signing_scheme: String,
+}
+
+pub fn default_simulation_signing_scheme() -> String {
+    "ed25519".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

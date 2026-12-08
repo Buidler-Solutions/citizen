@@ -5,8 +5,13 @@ edition = "2021"
 license = "Apache-2.0"
 
 [features]
-default = []
+default = ["pq-tls"]
 libp2p = ["dep:libp2p"]
+pq-tls = [
+    "rustls/aws-lc-rs",
+    "rustls/prefer-post-quantum",
+    "quinn/rustls-aws-lc-rs",
+]
 
 [dependencies]
 citizen-types = { path = "../types" }

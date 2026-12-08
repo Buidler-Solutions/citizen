@@ -449,6 +449,7 @@ async fn main() {
             jitter_ms: 20,
             packet_loss: 0.01,
         },
+        signing_scheme: "hybrid-ed25519-mldsa65".to_string(),
     };
 
     let harness = SimulationHarness::new(config).expect("simulation init");
@@ -460,7 +461,7 @@ async fn main() {
 }
 ```
 
-The harness covers the RFC scenarios: normal operation, partial outages, quorum loss, malicious leaders, byzantine subsets, and partitions.
+The harness covers the RFC scenarios: normal operation, partial outages, quorum loss, malicious leaders, byzantine subsets, and partitions. `signing_scheme` selects `ed25519` or `hybrid-ed25519-mldsa65`; the report includes the resulting commit-proof weight for the validator set.
 
 ## Testnet Outline
 

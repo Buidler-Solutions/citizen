@@ -20,7 +20,8 @@ This document describes the post-quantum work that is implemented in this worksp
 | Mobile Dart host for the WASM module | Not implemented | needs a device-validated runtime |
 | Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
 | `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
-| TLS provider flip to `aws-lc-rs` (X25519MLKEM768) | Deferred | adds a C/CMake toolchain to cross-builds |
+| QUIC TLS with X25519MLKEM768 | Implemented (default) | `crates/network` (`pq-tls` feature, `aws-lc-rs` provider) |
+| Simulation harness signing-scheme injection and commit-proof weight baseline | Implemented | `crates/simulation`, `crates/types` (`SimulationConfig.signing_scheme`) |
 | SLH-DSA-128s checkpoint anchoring | Not implemented | late-phase item |
 
 ## Formats
@@ -63,9 +64,26 @@ This document describes the post-quantum work that is implemented in this worksp
 
 Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
 
+### Transport (X25519MLKEM768)
+
+`citizen-network` builds with the `pq-tls` feature by default, which compiles rustls with the `aws-lc-rs` provider and `prefer-post-quantum`. QUIC then negotiates `X25519MLKEM768` ahead of the classical groups, and the node logs `pq_tls=true` when a QUIC endpoint starts. `cargo build --no-default-features` keeps the *ring* provider for builds where the C toolchain is unavailable; `citizen_network::PQ_TLS_ENABLED` reports which provider a binary carries, and a unit test asserts the key-exchange list matches the feature. Release builds cross-compile `aws-lc-sys` for `aarch64-unknown-linux-gnu`, so `protocol-release.yml` passes the aarch64 `CC`/`CXX`/`AR` and the workflow installs `libclang-dev` for bindgen.
+
+## Simulation baseline
+
+`SimulationConfig.signing_scheme` selects `ed25519` (default) or `hybrid-ed25519-mldsa65`; `cargo run -p citizen-simulation --bin run -- --scheme <label>` and the release matrix report both carry the scheme. The harness seeds a genesis block per node, so scenarios actually finalize blocks (before this, no node had height 0 and every height-1 proposal failed validation).
+
+Reported `commit_proof_weight` is measured from a real signature of each scheme:
+
+| Scheme | Segment per validator | 50 validators | 100 validators |
+|---|---|---|---|
+| `ed25519` | 142 B | 7,149 B | 14,299 B |
+| `hybrid-ed25519-mldsa65` | 6,783 B | 339,199 B | 678,399 B |
+
+Signing cost measured by the `hybrid_signing_is_slower_and_reports_baseline` test (median of 25 signatures): Ed25519 13 us versus hybrid 749 us in release, and 93 us versus 15,664 us in the debug profile. The ML-DSA half dominates and is the number the D1 parameter-set gate reads: ML-DSA-44 signatures (2,420 B) would cut the per-validator segment to about 4.4 KB and a 100-validator commit proof to about 440 KB if the 663 KB ML-DSA-65 figure proves too large for block and sync budgets.
+
 ## Open gaps
 
 - Hybrid governance votes can use `ValidatorMetadata.hybrid_public_key` once vote verification is switched onto that field.
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
-- TLS hybrid key exchange waits on the `aws-lc-rs` provider flip.
+- TLS records are post-quantum for key exchange but the peer identity handshake still uses the Ed25519 admission signature; composite handshake identity is the remaining transport item.
