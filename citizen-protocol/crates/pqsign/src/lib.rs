@@ -8,6 +8,10 @@ use ml_dsa::{
     Signer as MlDsaSigner, SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier,
     VerifyingKey as MlDsaVerifyingKey,
 };
+use slh_dsa::{
+    Sha2_128s as SlhDsaParams, Signature as SlhDsaSignature, SigningKey as SlhDsaKey,
+    VerifyingKey as SlhDsaVerifyingKeyInner,
+};
 use zeroize::Zeroizing;
 
 pub const HYBRID_SIGNATURE_SCHEME_LABEL: &str = "hybrid-ed25519-mldsa65";
@@ -16,6 +20,12 @@ pub const PREVOTE_SIGNING_DOMAIN: &str = "citizen.prevote.v1";
 pub const COMMIT_PROOF_SIGNING_DOMAIN: &str = "citizen.commit.v1";
 pub const MANIFEST_SIGNING_DOMAIN: &str = "citizen.manifest.v1";
 pub const HANDSHAKE_SIGNING_DOMAIN: &str = "citizen.handshake.v1";
+pub const SLH_DSA_SIGNATURE_SCHEME_LABEL: &str = "slhdsa-128s";
+pub const SLH_DSA_SIGNING_DOMAIN: &str = "citizen.checkpoint.v1";
+pub const SLH_DSA_SEED_BYTES: usize = 16;
+pub const SLH_DSA_KEYGEN_SEED_BYTES: usize = SLH_DSA_SEED_BYTES * 3;
+pub const SLH_DSA_PUBLIC_KEY_BYTES: usize = 32;
+pub const SLH_DSA_SIGNATURE_BYTES: usize = 7856;
 pub const ED25519_SEED_BYTES: usize = 32;
 pub const MLDSA65_SEED_BYTES: usize = 32;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
@@ -300,6 +310,125 @@ fn decode_fixed<const N: usize>(encoded: &str, label: &str) -> Result<[u8; N]> {
     })
 }
 
+/// SLH-DSA signing key. Checkpoint anchors use the SHA2-128s parameter set: the
+/// most conservative hash-based option, and its small public key keeps the
+/// anchor entries compact.
+pub struct SlhDsaSigningKey {
+    key: SlhDsaKey<SlhDsaParams>,
+    seed: Zeroizing<[u8; SLH_DSA_KEYGEN_SEED_BYTES]>,
+}
+
+#[derive(Clone)]
+pub struct SlhDsaVerifyingKey {
+    key: SlhDsaVerifyingKeyInner<SlhDsaParams>,
+}
+
+impl SlhDsaSigningKey {
+    pub fn generate() -> Self {
+        let mut seed = [0u8; SLH_DSA_KEYGEN_SEED_BYTES];
+        fill_random(&mut seed);
+        Self::from_seed_bytes(&seed)
+    }
+
+    pub fn from_seed_hex(seed_hex: &str) -> Result<Self> {
+        let seed = decode_fixed::<SLH_DSA_KEYGEN_SEED_BYTES>(seed_hex, "SLH-DSA seed")?;
+        Ok(Self::from_seed_bytes(&seed))
+    }
+
+    fn from_seed_bytes(seed: &[u8; SLH_DSA_KEYGEN_SEED_BYTES]) -> Self {
+        let (sk_seed, rest) = seed.split_at(SLH_DSA_SEED_BYTES);
+        let (sk_prf, pk_seed) = rest.split_at(SLH_DSA_SEED_BYTES);
+        Self {
+            key: SlhDsaKey::slh_keygen_internal(sk_seed, sk_prf, pk_seed),
+            seed: Zeroizing::new(*seed),
+        }
+    }
+
+    pub fn seed_hex(&self) -> String {
+        hex::encode(self.seed.as_slice())
+    }
+
+    pub fn verifying_key(&self) -> SlhDsaVerifyingKey {
+        SlhDsaVerifyingKey {
+            key: self.key.verifying_key(),
+        }
+    }
+}
+
+impl SlhDsaVerifyingKey {
+    pub fn from_public_key_hex(public_key_hex: &str) -> Result<Self> {
+        let bytes =
+            decode_fixed::<SLH_DSA_PUBLIC_KEY_BYTES>(public_key_hex, "SLH-DSA public key")?;
+        let key = SlhDsaVerifyingKeyInner::try_from(bytes.as_slice())
+            .map_err(|err| PqSignError::validation(format!("invalid SLH-DSA public key: {err}")))?;
+        Ok(Self { key })
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.key.to_bytes().as_slice())
+    }
+}
+
+/// Signing preimage for any labelled scheme: `domain || 0x00 || label || 0x00 || message`.
+pub fn scheme_signing_preimage(domain: &str, label: &str, message: &[u8]) -> Vec<u8> {
+    let mut preimage = Vec::with_capacity(domain.len() + label.len() + message.len() + 2);
+    preimage.extend_from_slice(domain.as_bytes());
+    preimage.push(0);
+    preimage.extend_from_slice(label.as_bytes());
+    preimage.push(0);
+    preimage.extend_from_slice(message);
+    preimage
+}
+
+pub fn sign_slhdsa(key: &SlhDsaSigningKey, domain: &str, message: &[u8]) -> String {
+    let preimage = scheme_signing_preimage(domain, SLH_DSA_SIGNATURE_SCHEME_LABEL, message);
+    let signature = key
+        .key
+        .try_sign(&preimage)
+        .expect("SLH-DSA signing is deterministic and cannot fail");
+    format!(
+        "{SLH_DSA_SIGNATURE_SCHEME_LABEL}:{}",
+        hex::encode(signature.to_bytes().as_slice())
+    )
+}
+
+pub fn verify_slhdsa(
+    verifying_key: &SlhDsaVerifyingKey,
+    domain: &str,
+    message: &[u8],
+    signature: &str,
+) -> Result<()> {
+    let prefix = format!("{SLH_DSA_SIGNATURE_SCHEME_LABEL}:");
+    let payload = signature
+        .strip_prefix(&prefix)
+        .ok_or_else(|| PqSignError::validation("missing SLH-DSA scheme label"))?;
+    let bytes = hex::decode(payload)
+        .map_err(|err| PqSignError::validation(format!("invalid SLH-DSA signature hex: {err}")))?;
+    if bytes.len() != SLH_DSA_SIGNATURE_BYTES {
+        return Err(PqSignError::validation(format!(
+            "invalid SLH-DSA signature length: expected {SLH_DSA_SIGNATURE_BYTES} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let signature = SlhDsaSignature::try_from(bytes.as_slice())
+        .map_err(|err| PqSignError::validation(format!("invalid SLH-DSA signature: {err}")))?;
+    let preimage = scheme_signing_preimage(domain, SLH_DSA_SIGNATURE_SCHEME_LABEL, message);
+    verifying_key
+        .key
+        .verify(&preimage, &signature)
+        .map_err(|err| PqSignError::validation(format!("SLH-DSA verification failed: {err}")))
+}
+
+/// SLH-DSA-128s checkpoint anchors commit to a height and block hash. History is
+/// never rewritten; the anchor only adds an independent, hash-based witness.
+pub fn checkpoint_anchor_message(height: u64, block_hash: &str) -> String {
+    serde_json::json!({
+        "block_hash": block_hash,
+        "height": height,
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,4 +671,90 @@ mod tests {
         .expect("vector signature verifies");
     }
 
+    fn slhdsa_test_key(seed: u8) -> SlhDsaSigningKey {
+        SlhDsaSigningKey::from_seed_hex(&hex::encode([seed; SLH_DSA_KEYGEN_SEED_BYTES]))
+            .expect("slh-dsa key")
+    }
+
+    #[test]
+    fn slhdsa_keypair_is_deterministic_for_a_seed() {
+        let a = slhdsa_test_key(7);
+        let b = slhdsa_test_key(7);
+        assert_eq!(a.seed_hex(), b.seed_hex());
+        assert_eq!(
+            a.verifying_key().public_key_hex(),
+            b.verifying_key().public_key_hex()
+        );
+        assert_eq!(
+            a.verifying_key().public_key_hex().len(),
+            SLH_DSA_PUBLIC_KEY_BYTES * 2
+        );
+    }
+
+    #[test]
+    fn slhdsa_checkpoint_anchor_round_trips() {
+        let key = slhdsa_test_key(9);
+        let verifying_key = key.verifying_key();
+        let message = checkpoint_anchor_message(42, "block-hash-42");
+
+        let signature = sign_slhdsa(&key, SLH_DSA_SIGNING_DOMAIN, message.as_bytes());
+        assert!(signature.starts_with(SLH_DSA_SIGNATURE_SCHEME_LABEL));
+        assert_eq!(
+            signature.len(),
+            SLH_DSA_SIGNATURE_SCHEME_LABEL.len() + 1 + SLH_DSA_SIGNATURE_BYTES * 2
+        );
+        verify_slhdsa(
+            &verifying_key,
+            SLH_DSA_SIGNING_DOMAIN,
+            message.as_bytes(),
+            &signature,
+        )
+        .expect("checkpoint anchor verifies");
+    }
+
+    #[test]
+    fn slhdsa_rejects_tampering_and_wrong_domains() {
+        let key = slhdsa_test_key(11);
+        let verifying_key = key.verifying_key();
+        let message = checkpoint_anchor_message(7, "block-hash-7");
+        let signature = sign_slhdsa(&key, SLH_DSA_SIGNING_DOMAIN, message.as_bytes());
+
+        assert!(verify_slhdsa(
+            &verifying_key,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            message.as_bytes(),
+            &signature
+        )
+        .is_err());
+
+        assert!(verify_slhdsa(
+            &verifying_key,
+            SLH_DSA_SIGNING_DOMAIN,
+            checkpoint_anchor_message(8, "block-hash-7").as_bytes(),
+            &signature
+        )
+        .is_err());
+
+        let mut tampered = signature.clone();
+        let replacement = if tampered.ends_with('a') { "b" } else { "a" };
+        tampered.pop();
+        tampered.push_str(replacement);
+        assert!(verify_slhdsa(
+            &verifying_key,
+            SLH_DSA_SIGNING_DOMAIN,
+            message.as_bytes(),
+            &tampered
+        )
+        .is_err());
+
+        let relabelled =
+            signature.replacen(SLH_DSA_SIGNATURE_SCHEME_LABEL, HYBRID_SIGNATURE_SCHEME_LABEL, 1);
+        assert!(verify_slhdsa(
+            &verifying_key,
+            SLH_DSA_SIGNING_DOMAIN,
+            message.as_bytes(),
+            &relabelled
+        )
+        .is_err());
+    }
 }

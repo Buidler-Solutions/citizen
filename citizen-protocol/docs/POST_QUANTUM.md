@@ -23,7 +23,8 @@ This document describes the post-quantum work that is implemented in this worksp
 | Admission manifest hybrid signatures in the dual-key transition window | Implemented | `crates/node` (`admission/manifest.rs`), `tools/validator-keygen` (`sign-manifest`) |
 | QUIC TLS with X25519MLKEM768 | Implemented (default) | `crates/network` (`pq-tls` feature, `aws-lc-rs` provider) |
 | Simulation harness signing-scheme injection and commit-proof weight baseline | Implemented | `crates/simulation`, `crates/types` (`SimulationConfig.signing_scheme`) |
-| SLH-DSA-128s checkpoint anchoring | Not implemented | late-phase item |
+| SLH-DSA-128s primitives (keygen, sign, verify over `citizen.checkpoint.v1`) | Implemented | `crates/pqsign`, `tools/validator-keygen` |
+| SLH-DSA-128s checkpoint anchoring (periodic anchor entries) | Not implemented | next slice, builds on the primitives |
 
 ## Formats
 
@@ -39,7 +40,7 @@ This document describes the post-quantum work that is implemented in this worksp
 - Preimage: `domain || 0x00 || "hybrid-ed25519-mldsa65" || 0x00 || message`. The scheme label is bound into what is signed, so a stripped PQ component cannot verify.
 - Wire: `hybrid-ed25519-mldsa65:<hex(ed25519_signature(64) || mldsa65_signature(3309))>`.
 - Public key: `ed25519(32) || mldsa65(1952)` bytes, used as `did:key:hybrid-ed25519-mldsa65:<hex>`.
-- Domains: `citizen.entry.v2` for ledger entries, `citizen.vote.v1` for governance votes, `citizen.prevote.v1` for consensus prevotes, `citizen.commit.v1` for commit proofs, `citizen.manifest.v1` for admission manifests, `citizen.sig.v1` for the fixed test vector.
+- Domains: `citizen.entry.v2` for ledger entries, `citizen.vote.v1` for governance votes, `citizen.prevote.v1` for consensus prevotes, `citizen.commit.v1` for commit proofs, `citizen.manifest.v1` for admission manifests, `citizen.handshake.v1` for admission handshakes, `citizen.checkpoint.v1` for SLH-DSA checkpoint anchors, `citizen.sig.v1` for the fixed test vector.
 - Rust signs with the deterministic FIPS 204 ML-DSA variant; noble signs with the hedged variant. Verification accepts both.
 
 ## Vectors and verification
@@ -55,6 +56,7 @@ This document describes the post-quantum work that is implemented in this worksp
 - `cargo run -p citizen-validator-keygen -- --validator-id <id> --scheme hybrid-ed25519-mldsa65` emits the Ed25519 and ML-DSA-65 seeds, both public keys, the hybrid public key, and the hybrid DID. See `docs/NODE_OPERATOR_KEYGEN_RUNBOOK.md` section 4B.
 - `citizen-wallet-cli generate-protocol-keypairs` emits reader X25519 and ML-KEM-768 key material, with the X25519 half now generated from independent entropy instead of being derived from the signing seed.
 - `sdk/typescript` `pqkem` and `pqsign` subpaths expose `generateReaderKeyring` and `generateHybridKeyring` for Node and browser hosts.
+- `cargo run -p citizen-validator-keygen -- --validator-id <anchor> --scheme slhdsa-128s` emits the 48-byte SLH-DSA-128s seed (`slhdsa_signing_key_hex`) and its 32-byte public key. Checkpoint anchors sign `checkpoint_anchor_message(height, block_hash)` under `citizen.checkpoint.v1`; signatures are 7,856 bytes and verification is deterministic.
 - `cargo run -p citizen-validator-keygen -- sign-manifest --payload <payload.json> [--scheme hybrid-ed25519-mldsa65] --signing-key-hex <seed> [--mldsa-signing-key-hex <seed>]` prints one manifest signature object, so a manifest can carry an Ed25519 and a hybrid signature in the same dual-signature window. See `docs/NETWORK_IDENTITY_CHANGE_RUNBOOK.md`.
 
 ## Security notes
@@ -100,4 +102,4 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
-- SLH-DSA-128s checkpoint anchoring is not implemented; the scheme label parses but verification fails closed.
+- SLH-DSA-128s anchors are not yet emitted by consensus or accepted by a namespace rule; only the primitives and key tooling exist.

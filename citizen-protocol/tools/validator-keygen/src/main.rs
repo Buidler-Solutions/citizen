@@ -1,4 +1,4 @@
-use citizen_pqsign::HybridSigningKey;
+use citizen_pqsign::{HybridSigningKey, SlhDsaSigningKey};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng as DalekOsRng;
 use std::{
@@ -11,6 +11,7 @@ use std::{
 enum Scheme {
     Ed25519,
     HybridEd25519MlDsa65,
+    SlhDsa128s,
 }
 
 impl Scheme {
@@ -18,6 +19,7 @@ impl Scheme {
         match self {
             Scheme::Ed25519 => "ed25519",
             Scheme::HybridEd25519MlDsa65 => "hybrid-ed25519-mldsa65",
+            Scheme::SlhDsa128s => "slhdsa-128s",
         }
     }
 
@@ -25,8 +27,9 @@ impl Scheme {
         match value {
             "ed25519" => Ok(Scheme::Ed25519),
             "hybrid-ed25519-mldsa65" => Ok(Scheme::HybridEd25519MlDsa65),
+            "slhdsa-128s" => Ok(Scheme::SlhDsa128s),
             other => Err(format!(
-                "unsupported scheme '{other}'; expected ed25519 or hybrid-ed25519-mldsa65\n\n{}",
+                "unsupported scheme '{other}'; expected ed25519, hybrid-ed25519-mldsa65, or slhdsa-128s\n\n{}",
                 usage_text()
             )),
         }
@@ -49,12 +52,19 @@ struct HybridKeys {
 }
 
 #[derive(Debug)]
+struct SlhDsaKeys {
+    signing_key_hex: String,
+    public_key_hex: String,
+}
+
+#[derive(Debug)]
 struct GeneratedKeys {
     validator_id: String,
     scheme: Scheme,
     public_key_hex: String,
     signing_key_hex: String,
     hybrid: Option<HybridKeys>,
+    slhdsa: Option<SlhDsaKeys>,
 }
 
 fn main() {
@@ -266,6 +276,12 @@ fn build_manifest_signature(options: &ManifestOptions) -> Result<serde_json::Val
                 ),
             })
         }
+        Scheme::SlhDsa128s => {
+            return Err(format!(
+                "slhdsa-128s signs checkpoint anchors, not admission manifests\n\n{}",
+                usage_text()
+            ));
+        }
     };
 
     Ok(signature)
@@ -283,6 +299,7 @@ fn generate_keys(validator_id: &str, scheme: Scheme) -> GeneratedKeys {
                 public_key_hex: hex::encode(verifying_key.to_bytes()),
                 signing_key_hex: hex::encode(signing_key.to_bytes()),
                 hybrid: None,
+                slhdsa: None,
             }
         }
         Scheme::HybridEd25519MlDsa65 => {
@@ -298,6 +315,22 @@ fn generate_keys(validator_id: &str, scheme: Scheme) -> GeneratedKeys {
                     mldsa_public_key_hex: verifying_key.mldsa_public_key_hex(),
                     hybrid_public_key_hex: verifying_key.public_key_hex(),
                     hybrid_did: verifying_key.to_did(),
+                }),
+                slhdsa: None,
+            }
+        }
+        Scheme::SlhDsa128s => {
+            let key = SlhDsaSigningKey::generate();
+            let verifying_key = key.verifying_key();
+            GeneratedKeys {
+                validator_id: validator_id.to_string(),
+                scheme,
+                public_key_hex: verifying_key.public_key_hex(),
+                signing_key_hex: key.seed_hex(),
+                hybrid: None,
+                slhdsa: Some(SlhDsaKeys {
+                    signing_key_hex: key.seed_hex(),
+                    public_key_hex: verifying_key.public_key_hex(),
                 }),
             }
         }
@@ -338,6 +371,16 @@ fn write_output_json(path: &Path, keys: &GeneratedKeys) -> Result<(), String> {
         payload.insert(
             "hybrid_did".to_string(),
             serde_json::Value::String(hybrid.hybrid_did.clone()),
+        );
+    }
+    if let Some(slhdsa) = &keys.slhdsa {
+        payload.insert(
+            "slhdsa_signing_key_hex".to_string(),
+            serde_json::Value::String(slhdsa.signing_key_hex.clone()),
+        );
+        payload.insert(
+            "slhdsa_public_key_hex".to_string(),
+            serde_json::Value::String(slhdsa.public_key_hex.clone()),
         );
     }
     let payload = serde_json::Value::Object(payload);
@@ -382,6 +425,10 @@ fn print_summary(keys: &GeneratedKeys) {
         println!("hybrid_public_key_hex={}", hybrid.hybrid_public_key_hex);
         println!("hybrid_did={}", hybrid.hybrid_did);
     }
+    if let Some(slhdsa) = &keys.slhdsa {
+        println!("slhdsa_signing_key_hex={}", slhdsa.signing_key_hex);
+        println!("slhdsa_public_key_hex={}", slhdsa.public_key_hex);
+    }
     println!();
     println!("Node config snippet:");
     println!("validator_id = \"{}\"", keys.validator_id);
@@ -407,7 +454,7 @@ Usage (manifest signing):\n\
 \n\
 Options:\n\
   --validator-id <ID>    Validator identifier to tag in output\n\
-  --scheme <SCHEME>      ed25519 (default) or hybrid-ed25519-mldsa65\n\
+  --scheme <SCHEME>      ed25519 (default), hybrid-ed25519-mldsa65, or slhdsa-128s (checkpoint anchors)\n\
   --output-json <PATH>   Optional JSON output file (written with 0600 permissions on Unix)\n\
   --payload <PATH>       Manifest payload JSON to sign (sign-manifest mode)\n\
   --signing-key-hex <HEX>\n\
@@ -484,6 +531,30 @@ mod tests {
         assert!(hybrid
             .hybrid_did
             .starts_with("did:key:hybrid-ed25519-mldsa65:"));
+    }
+
+    #[test]
+    fn parse_args_supports_slhdsa_scheme() {
+        let options = parse_args(vec![
+            "--validator-id".to_string(),
+            "anchor-1".to_string(),
+            "--scheme".to_string(),
+            "slhdsa-128s".to_string(),
+        ])
+        .expect("slhdsa scheme should parse");
+        assert_eq!(options.scheme, Scheme::SlhDsa128s);
+    }
+
+    #[test]
+    fn generates_slhdsa_checkpoint_anchor_keys() {
+        let keys = generate_keys("anchor-1", Scheme::SlhDsa128s);
+        assert_eq!(keys.scheme, Scheme::SlhDsa128s);
+        assert!(keys.hybrid.is_none());
+        assert_eq!(keys.public_key_hex.len(), 64);
+        assert_eq!(keys.signing_key_hex.len(), 96);
+        let slhdsa = keys.slhdsa.expect("slhdsa material");
+        assert_eq!(slhdsa.public_key_hex, keys.public_key_hex);
+        assert_eq!(slhdsa.signing_key_hex, keys.signing_key_hex);
     }
 
     #[test]
