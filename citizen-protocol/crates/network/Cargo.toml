@@ -15,6 +15,7 @@ pq-tls = [
 
 [dependencies]
 citizen-types = { path = "../types" }
+citizen-pqsign = { path = "../pqsign" }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

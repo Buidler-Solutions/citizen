@@ -1,5 +1,8 @@
 use async_trait::async_trait;
 use blake3::Hasher;
+use citizen_pqsign::{
+    sign_hybrid, verify_hybrid, HybridSigningKey, HybridVerifyingKey, HANDSHAKE_SIGNING_DOMAIN,
+};
 use citizen_types::{
     Block, BlockHeader, GovernanceProposal, GovernanceVote, LedgerEntry, ProtocolError,
     ValidatorId, ValidatorSetSnapshot,
@@ -171,6 +174,14 @@ pub struct PeerHandshake {
     pub nonce: u64,
     pub timestamp_ms: u64,
     pub psk_proof: Option<String>,
+    /// Hybrid public key the peer claims, present only for hybrid peers. The
+    /// Ed25519 half of it must equal `public_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_public_key: Option<String>,
+    /// Composite signature over the handshake payload, present only when
+    /// `hybrid_public_key` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_handshake_signature: Option<String>,
     pub handshake_signature: String,
 }
 
@@ -202,6 +213,23 @@ struct HandshakeSigningPayload<'a> {
     psk_proof: &'a Option<String>,
 }
 
+/// Payload variant used once a peer advertises a hybrid key. Keeping it
+/// separate leaves Ed25519-only handshake preimages byte-identical, so nodes
+/// that do not know about hybrid identities keep verifying them.
+#[derive(Serialize)]
+struct HandshakeSigningPayloadV2<'a> {
+    validator_id: &'a str,
+    public_key: &'a str,
+    key_epoch: u64,
+    network_id: &'a str,
+    genesis_hash: &'a str,
+    manifest_digest: &'a str,
+    nonce: u64,
+    timestamp_ms: u64,
+    psk_proof: &'a Option<String>,
+    hybrid_public_key: &'a str,
+}
+
 /// What a peer is allowed to do after a successful handshake. Observers hold a
 /// read-only copy of the chain: they may pull blocks but never vote, propose or
 /// write entries, and they carry no weight in quorum arithmetic.
@@ -214,6 +242,7 @@ pub enum PeerRole {
 #[derive(Clone)]
 pub struct AdmissionControl {
     allowed: Arc<RwLock<HashMap<ValidatorId, String>>>,
+    required_hybrid: Arc<RwLock<HashMap<ValidatorId, String>>>,
     observers: Arc<RwLock<HashMap<ValidatorId, String>>>,
     rotation_interval: StdDuration,
     current_epoch: Arc<RwLock<u64>>,
@@ -241,6 +270,7 @@ pub struct AdmissionMetricsSnapshot {
 pub enum AdmissionRejectionReason {
     UnknownValidator,
     PublicKeyMismatch,
+    HybridKeyMismatch,
     StaleKeyEpoch,
     NetworkIdentityMismatch,
     InvalidSystemTime,
@@ -262,7 +292,20 @@ impl AdmissionControl {
             .iter()
             .map(|(id, meta)| (id.clone(), meta.public_key.clone()))
             .collect();
-        Self::new_with_allowlist(allowed, rotation_interval, identity)
+        let required_hybrid = snapshot
+            .validators
+            .iter()
+            .filter_map(|(id, meta)| {
+                meta.hybrid_public_key
+                    .as_ref()
+                    .map(|key| (id.clone(), key.clone()))
+            })
+            .collect();
+        let control = Self::new_with_allowlist(allowed, rotation_interval, identity);
+        if let Ok(mut guard) = control.required_hybrid.try_write() {
+            *guard = required_hybrid;
+        }
+        control
     }
 
     pub fn new_with_allowlist(
@@ -272,6 +315,7 @@ impl AdmissionControl {
     ) -> Self {
         Self {
             allowed: Arc::new(RwLock::new(allowed)),
+            required_hybrid: Arc::new(RwLock::new(HashMap::new())),
             observers: Arc::new(RwLock::new(HashMap::new())),
             rotation_interval,
             current_epoch: Arc::new(RwLock::new(0)),
@@ -291,6 +335,15 @@ impl AdmissionControl {
                 .iter()
                 .map(|(id, meta)| (id.clone(), meta.public_key.clone())),
         );
+        drop(allowed);
+
+        let mut required_hybrid = self.required_hybrid.write().await;
+        required_hybrid.clear();
+        required_hybrid.extend(snapshot.validators.iter().filter_map(|(id, meta)| {
+            meta.hybrid_public_key
+                .as_ref()
+                .map(|key| (id.clone(), key.clone()))
+        }));
     }
 
     pub async fn allows(&self, handshake: &PeerHandshake) -> bool {
@@ -343,7 +396,25 @@ impl AdmissionControl {
         };
 
         self.check_identity_and_proof(handshake).await?;
+        self.check_required_hybrid_key(handshake).await?;
         Ok(role)
+    }
+
+    /// Validators that publish a hybrid key must present it, matching, in their
+    /// handshake. Otherwise an attacker could downgrade the peer identity back
+    /// to Ed25519 only.
+    async fn check_required_hybrid_key(
+        &self,
+        handshake: &PeerHandshake,
+    ) -> std::result::Result<(), AdmissionRejectionReason> {
+        let required_hybrid = self.required_hybrid.read().await;
+        let Some(required) = required_hybrid.get(&handshake.validator_id) else {
+            return Ok(());
+        };
+        match handshake.hybrid_public_key.as_deref() {
+            Some(actual) if actual.eq_ignore_ascii_case(required) => Ok(()),
+            _ => Err(self.reject(AdmissionRejectionReason::HybridKeyMismatch)),
+        }
     }
 
     pub async fn is_validator(&self, validator_id: &str) -> bool {
@@ -477,6 +548,7 @@ impl AdmissionRejectionReason {
         match self {
             AdmissionRejectionReason::UnknownValidator => "unknown_validator",
             AdmissionRejectionReason::PublicKeyMismatch => "public_key_mismatch",
+            AdmissionRejectionReason::HybridKeyMismatch => "hybrid_key_mismatch",
             AdmissionRejectionReason::StaleKeyEpoch => "stale_key_epoch",
             AdmissionRejectionReason::NetworkIdentityMismatch => "network_identity_mismatch",
             AdmissionRejectionReason::InvalidSystemTime => "invalid_system_time",
@@ -504,17 +576,31 @@ fn derive_psk_proof(secret: &str, handshake: &PeerHandshake) -> String {
 }
 
 fn handshake_signing_payload(handshake: &PeerHandshake) -> Vec<u8> {
-    bincode::serialize(&HandshakeSigningPayload {
-        validator_id: &handshake.validator_id,
-        public_key: &handshake.public_key,
-        key_epoch: handshake.key_epoch,
-        network_id: &handshake.network_id,
-        genesis_hash: &handshake.genesis_hash,
-        manifest_digest: &handshake.manifest_digest,
-        nonce: handshake.nonce,
-        timestamp_ms: handshake.timestamp_ms,
-        psk_proof: &handshake.psk_proof,
-    })
+    match handshake.hybrid_public_key.as_deref() {
+        Some(hybrid_public_key) => bincode::serialize(&HandshakeSigningPayloadV2 {
+            validator_id: &handshake.validator_id,
+            public_key: &handshake.public_key,
+            key_epoch: handshake.key_epoch,
+            network_id: &handshake.network_id,
+            genesis_hash: &handshake.genesis_hash,
+            manifest_digest: &handshake.manifest_digest,
+            nonce: handshake.nonce,
+            timestamp_ms: handshake.timestamp_ms,
+            psk_proof: &handshake.psk_proof,
+            hybrid_public_key,
+        }),
+        None => bincode::serialize(&HandshakeSigningPayload {
+            validator_id: &handshake.validator_id,
+            public_key: &handshake.public_key,
+            key_epoch: handshake.key_epoch,
+            network_id: &handshake.network_id,
+            genesis_hash: &handshake.genesis_hash,
+            manifest_digest: &handshake.manifest_digest,
+            nonce: handshake.nonce,
+            timestamp_ms: handshake.timestamp_ms,
+            psk_proof: &handshake.psk_proof,
+        }),
+    }
     .unwrap_or_default()
 }
 
@@ -522,6 +608,11 @@ fn sign_handshake(signing_key: &SigningKey, handshake: &PeerHandshake) -> String
     let payload = handshake_signing_payload(handshake);
     let signature = signing_key.sign(&payload);
     hex::encode(signature.to_bytes())
+}
+
+fn sign_handshake_hybrid(key: &HybridSigningKey, handshake: &PeerHandshake) -> String {
+    let payload = handshake_signing_payload(handshake);
+    sign_hybrid(key, HANDSHAKE_SIGNING_DOMAIN, &payload)
 }
 
 fn verify_handshake_signature(handshake: &PeerHandshake) -> bool {
@@ -544,7 +635,36 @@ fn verify_handshake_signature(handshake: &PeerHandshake) -> bool {
         Err(_) => return false,
     };
     let payload = handshake_signing_payload(handshake);
-    verifying_key.verify(&payload, &signature).is_ok()
+    if verifying_key.verify(&payload, &signature).is_err() {
+        return false;
+    }
+
+    match handshake.hybrid_public_key.as_deref() {
+        None => handshake.hybrid_handshake_signature.is_none(),
+        Some(hybrid_public_key) => {
+            let Some(hybrid_signature) = handshake.hybrid_handshake_signature.as_deref() else {
+                return false;
+            };
+            let Ok(hybrid_key) = HybridVerifyingKey::from_public_key_hex(hybrid_public_key) else {
+                return false;
+            };
+            // The hybrid key must belong to the same identity as the Ed25519
+            // key, otherwise a peer could attach somebody else's hybrid half.
+            if !hybrid_key
+                .ed25519_public_key_hex()
+                .eq_ignore_ascii_case(&handshake.public_key)
+            {
+                return false;
+            }
+            verify_hybrid(
+                &hybrid_key,
+                HANDSHAKE_SIGNING_DOMAIN,
+                &payload,
+                hybrid_signature,
+            )
+            .is_ok()
+        }
+    }
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -889,6 +1009,7 @@ pub struct QuicNetwork {
     local_validator_id: ValidatorId,
     local_public_key: String,
     local_signing_key: Option<Arc<SigningKey>>,
+    local_hybrid_signing_key: Option<Arc<HybridSigningKey>>,
     connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, quinn::Connection>>>,
     peer_health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
     peer_last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
@@ -902,6 +1023,7 @@ impl QuicNetwork {
         local_validator_id: ValidatorId,
         local_public_key: String,
         local_signing_key: Option<Arc<SigningKey>>,
+        local_hybrid_signing_key: Option<Arc<HybridSigningKey>>,
         tls_config: Option<QuicTlsConfig>,
     ) -> Result<Self> {
         install_crypto_provider();
@@ -965,6 +1087,7 @@ impl QuicNetwork {
             local_validator_id,
             local_public_key,
             local_signing_key,
+            local_hybrid_signing_key,
             connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             peer_health: Arc::new(RwLock::new(HashMap::new())),
             peer_last_inbound: Arc::new(RwLock::new(HashMap::new())),
@@ -1416,6 +1539,11 @@ impl Network for QuicNetwork {
                     nonce,
                     timestamp_ms,
                     psk_proof: None,
+                    hybrid_public_key: self
+                        .local_hybrid_signing_key
+                        .as_ref()
+                        .map(|key| key.verifying_key().public_key_hex()),
+                    hybrid_handshake_signature: None,
                     handshake_signature: String::new(),
                 };
                 if let Some(secret) = identity.startup_secret {
@@ -1423,6 +1551,10 @@ impl Network for QuicNetwork {
                 }
                 if let Some(signing_key) = &self.local_signing_key {
                     handshake.handshake_signature = sign_handshake(signing_key, &handshake);
+                }
+                if let Some(hybrid_key) = &self.local_hybrid_signing_key {
+                    handshake.hybrid_handshake_signature =
+                        Some(sign_handshake_hybrid(hybrid_key, &handshake));
                 }
                 handshake
             },
@@ -1512,6 +1644,148 @@ mod peer_health_tests {
         SigningKey::from_bytes(&[seed; 32])
     }
 
+    fn hybrid_test_key() -> HybridSigningKey {
+        HybridSigningKey::from_seeds(&"11".repeat(32), &"22".repeat(32)).expect("hybrid key")
+    }
+
+    fn ed25519_half(key: &HybridSigningKey) -> SigningKey {
+        let seed = hex::decode(key.ed25519_seed_hex()).expect("ed25519 seed hex");
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&seed);
+        SigningKey::from_bytes(&bytes)
+    }
+
+    fn hybrid_handshake(key: &HybridSigningKey) -> PeerHandshake {
+        let mut handshake = PeerHandshake {
+            validator_id: "self".to_string(),
+            public_key: key.verifying_key().ed25519_public_key_hex(),
+            key_epoch: 0,
+            network_id: "citizen-testnet".into(),
+            genesis_hash: "genesis-hash".into(),
+            manifest_digest: "manifest".into(),
+            nonce: 7,
+            timestamp_ms: 1_700_000_000_000,
+            psk_proof: None,
+            hybrid_public_key: Some(key.verifying_key().public_key_hex()),
+            hybrid_handshake_signature: None,
+            handshake_signature: String::new(),
+        };
+        let payload = handshake_signing_payload(&handshake);
+        handshake.handshake_signature = hex::encode(ed25519_half(key).sign(&payload).to_bytes());
+        handshake.hybrid_handshake_signature = Some(sign_handshake_hybrid(key, &handshake));
+        handshake
+    }
+
+    fn snapshot_requiring_hybrid_key(
+        key: &HybridSigningKey,
+    ) -> ValidatorSetSnapshot {
+        let mut snapshot = snapshot();
+        let metadata = snapshot
+            .validators
+            .get_mut("self")
+            .expect("self validator");
+        metadata.public_key = key.verifying_key().ed25519_public_key_hex();
+        metadata.hybrid_public_key = Some(key.verifying_key().public_key_hex());
+        snapshot
+    }
+
+    #[test]
+    fn hybrid_handshake_signature_is_accepted() {
+        let handshake = hybrid_handshake(&hybrid_test_key());
+        assert!(verify_handshake_signature(&handshake));
+    }
+
+    #[test]
+    fn hybrid_handshake_rejects_tampered_or_missing_signature() {
+        let key = hybrid_test_key();
+
+        let mut tampered = hybrid_handshake(&key);
+        let mut signature = tampered
+            .hybrid_handshake_signature
+            .clone()
+            .expect("hybrid signature");
+        let replacement = if signature.ends_with('a') { "b" } else { "a" };
+        signature.pop();
+        signature.push_str(replacement);
+        tampered.hybrid_handshake_signature = Some(signature);
+        assert!(!verify_handshake_signature(&tampered));
+
+        let mut missing = hybrid_handshake(&key);
+        missing.hybrid_handshake_signature = None;
+        assert!(!verify_handshake_signature(&missing));
+    }
+
+    #[test]
+    fn hybrid_handshake_rejects_a_key_from_another_identity() {
+        let key = hybrid_test_key();
+        let other = HybridSigningKey::from_seeds(&"33".repeat(32), &"44".repeat(32))
+            .expect("other hybrid key");
+
+        // Ed25519 half and signed payload belong to `key`, hybrid key belongs to
+        // `other`, so both components verify individually but the identity
+        // binding check must reject the pair.
+        let mut handshake = hybrid_handshake(&key);
+        handshake.hybrid_public_key = Some(other.verifying_key().public_key_hex());
+        let payload = handshake_signing_payload(&handshake);
+        handshake.handshake_signature = hex::encode(ed25519_half(&key).sign(&payload).to_bytes());
+        handshake.hybrid_handshake_signature = Some(sign_hybrid(
+            &other,
+            HANDSHAKE_SIGNING_DOMAIN,
+            &payload,
+        ));
+
+        assert!(!verify_handshake_signature(&handshake));
+    }
+
+    #[tokio::test]
+    async fn admission_requires_the_published_hybrid_key() {
+        let key = hybrid_test_key();
+        let admission = AdmissionControl::from_snapshot(
+            snapshot_requiring_hybrid_key(&key),
+            StdDuration::from_secs(3600),
+            test_identity(),
+        );
+
+        let ed25519_only = PeerHandshake {
+            validator_id: "self".to_string(),
+            public_key: key.verifying_key().ed25519_public_key_hex(),
+            key_epoch: 0,
+            network_id: "citizen-testnet".into(),
+            genesis_hash: "genesis-hash".into(),
+            manifest_digest: "manifest".into(),
+            nonce: 11,
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64,
+            psk_proof: None,
+            hybrid_public_key: None,
+            hybrid_handshake_signature: None,
+            handshake_signature: String::new(),
+        };
+        let mut ed25519_only = ed25519_only;
+        let payload = handshake_signing_payload(&ed25519_only);
+        ed25519_only.handshake_signature =
+            hex::encode(ed25519_half(&key).sign(&payload).to_bytes());
+
+        assert_eq!(
+            admission.check_handshake(&ed25519_only).await,
+            Err(AdmissionRejectionReason::HybridKeyMismatch)
+        );
+
+        let mut accepted = hybrid_handshake(&key);
+        accepted.nonce = 12;
+        accepted.timestamp_ms = ed25519_only.timestamp_ms;
+        let payload = handshake_signing_payload(&accepted);
+        accepted.handshake_signature = hex::encode(ed25519_half(&key).sign(&payload).to_bytes());
+        accepted.hybrid_handshake_signature = Some(sign_handshake_hybrid(&key, &accepted));
+
+        admission
+            .check_handshake(&accepted)
+            .await
+            .expect("matching hybrid handshake should be admitted");
+    }
+
     fn snapshot() -> ValidatorSetSnapshot {
         let mut validators = BTreeMap::new();
         for (id, seed) in [("self", 1u8), ("dead-peer", 2u8)] {
@@ -1573,6 +1847,7 @@ mod peer_health_tests {
             admission,
             "self".to_string(),
             hex::encode(signing_key(1).verifying_key().to_bytes()),
+            None,
             None,
             None,
         )

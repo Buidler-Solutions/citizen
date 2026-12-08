@@ -130,6 +130,8 @@ fn handshake_with_overrides(
         nonce,
         timestamp_ms,
         psk_proof,
+        hybrid_public_key: None,
+        hybrid_handshake_signature: None,
         handshake_signature: String::new(),
     };
     handshake.handshake_signature = handshake_signature(&handshake, signing_key);

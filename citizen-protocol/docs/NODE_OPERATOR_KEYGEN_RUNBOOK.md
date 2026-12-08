@@ -88,7 +88,7 @@ The command prints and writes the Ed25519 material as before plus:
 - `hybrid_public_key_hex` (concatenated Ed25519 plus ML-DSA-65 public key)
 - `hybrid_did` (`did:key:hybrid-ed25519-mldsa65:...`)
 
-Entries and namespaces that require hybrid signatures use the hybrid DID as the author and the composite signature format documented in `docs/PQ_WASM_MODULE.md` and the `citizen-pqsign` crate. Put `signing_scheme`, `signing_key_hex`, `mldsa_signing_key_hex`, and each peer's `hybrid_public_key` in the validator TOML so the node loads a hybrid keyring at startup and publishes it on `ValidatorMetadata`. Ed25519 keys generated without `--scheme` remain valid.
+Entries and namespaces that require hybrid signatures use the hybrid DID as the author and the composite signature format documented in `docs/PQ_WASM_MODULE.md` and the `citizen-pqsign` crate. Put `signing_scheme`, `signing_key_hex`, `mldsa_signing_key_hex`, and each peer's `hybrid_public_key` in the validator TOML so the node loads a hybrid keyring at startup and publishes it on `ValidatorMetadata`. A hybrid node also signs its admission handshake with the composite key and adds `hybrid_public_key` plus `hybrid_handshake_signature` to the handshake; peers that already hold its published hybrid key reject an Ed25519-only handshake from it. Ed25519 keys generated without `--scheme` remain valid.
 
 ---
 

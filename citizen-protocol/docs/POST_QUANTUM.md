@@ -71,6 +71,15 @@ Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_s
 
 `citizen-network` builds with the `pq-tls` feature by default, which compiles rustls with the `aws-lc-rs` provider and `prefer-post-quantum`. QUIC then negotiates `X25519MLKEM768` ahead of the classical groups, and the node logs `pq_tls=true` when a QUIC endpoint starts. `cargo build --no-default-features` keeps the *ring* provider for builds where the C toolchain is unavailable; `citizen_network::PQ_TLS_ENABLED` reports which provider a binary carries, and a unit test asserts the key-exchange list matches the feature. Release builds cross-compile `aws-lc-sys` for `aarch64-unknown-linux-gnu`, so `protocol-release.yml` passes the aarch64 `CC`/`CXX`/`AR` and the workflow installs `libclang-dev` for bindgen.
 
+### Peer handshake identity
+
+A validator configured with `signing_scheme = "hybrid-ed25519-mldsa65"` signs its admission handshake twice: the usual Ed25519 signature, plus a composite signature over `citizen.handshake.v1`. The handshake carries `hybrid_public_key` and `hybrid_handshake_signature`, both omitted when a peer is Ed25519 only.
+
+- The hybrid public key is part of the signed payload, so it cannot be swapped in transit.
+- The hybrid key must belong to the same identity as the Ed25519 key: the Ed25519 half of the published hybrid key has to equal `public_key`, otherwise the handshake is rejected.
+- A reviewer that has published a hybrid key for a validator (`ValidatorMetadata.hybrid_public_key`) rejects a handshake that omits it, with the `hybrid_key_mismatch` rejection reason, so the peer identity cannot be downgraded back to Ed25519.
+- Ed25519-only handshakes keep their exact preimage (the hybrid fields use a separate payload variant), so mixed networks stay compatible while peers migrate.
+
 ## Simulation baseline
 
 `SimulationConfig.signing_scheme` selects `ed25519` (default) or `hybrid-ed25519-mldsa65`; `cargo run -p citizen-simulation --bin run -- --scheme <label>` and the release matrix report both carry the scheme. The harness seeds a genesis block per node, so scenarios actually finalize blocks (before this, no node had height 0 and every height-1 proposal failed validation).
@@ -90,5 +99,5 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
-- TLS records are post-quantum for key exchange but the peer identity handshake still uses the Ed25519 admission signature; composite handshake identity is the remaining transport item.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
+- SLH-DSA-128s checkpoint anchoring is not implemented; the scheme label parses but verification fails closed.

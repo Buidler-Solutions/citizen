@@ -15,6 +15,7 @@ pub const HYBRID_SIGNATURE_DOMAIN: &str = "citizen.sig.v1";
 pub const PREVOTE_SIGNING_DOMAIN: &str = "citizen.prevote.v1";
 pub const COMMIT_PROOF_SIGNING_DOMAIN: &str = "citizen.commit.v1";
 pub const MANIFEST_SIGNING_DOMAIN: &str = "citizen.manifest.v1";
+pub const HANDSHAKE_SIGNING_DOMAIN: &str = "citizen.handshake.v1";
 pub const ED25519_SEED_BYTES: usize = 32;
 pub const MLDSA65_SEED_BYTES: usize = 32;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;

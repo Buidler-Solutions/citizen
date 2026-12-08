@@ -282,6 +282,7 @@ async fn main() -> anyhow::Result<()> {
                 config.validator_id.clone(),
                 verifying_key_hex,
                 Some(keypair.signing_key()),
+                config.load_hybrid_signing_key()?.map(std::sync::Arc::new),
                 config.quic_tls_config(),
             )?;
             tracing::info!(
@@ -387,6 +388,7 @@ async fn main() -> anyhow::Result<()> {
                 config.validator_id.clone(),
                 observer_public_key,
                 Some(observer_keypair.signing_key()),
+                config.load_hybrid_signing_key()?.map(std::sync::Arc::new),
                 config.quic_tls_config(),
             )?));
             let peer_ids: Vec<ValidatorId> = config

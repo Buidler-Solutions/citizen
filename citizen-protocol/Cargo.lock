@@ -847,6 +847,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
+ "citizen-pqsign",
  "citizen-types",
  "ed25519-dalek",
  "futures",
