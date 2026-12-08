@@ -72,6 +72,8 @@ interval_blocks = 100
 
 The emitter polls the chain tip, and when the tip has advanced at least `interval_blocks` past the last anchor in the namespace it builds an `ANCHOR_CHECKPOINT` entry, signs the anchor payload with SLH-DSA, signs the entry itself with the validator key (so `require_signature` also works), and submits it through the normal ledger and gossip path. Bad seeds and a zero interval fail at startup rather than at the first interval.
 
+The triolet localnet configs bootstrap `checkpoint.anchor` on all three validators with a shared dev anchor key, and only `validator-alpha` emits, every 20 blocks, so the path runs outside unit tests.
+
 ## Vectors and verification
 
 - `docs/test-vectors/pq/dek_wrap_hybrid.json`: one Rust-produced and one TypeScript-produced wrap. Every implementation unwraps every vector; Rust also re-derives the deterministic one.

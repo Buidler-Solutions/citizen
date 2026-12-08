@@ -2131,6 +2131,54 @@ mldsa_signing_key_hex = "{}"
     }
 
 
+
+    #[test]
+    fn triolet_configs_bootstrap_the_checkpoint_anchor_namespace() {
+        for name in ["alpha", "beta", "gamma"] {
+            let path = format!("../../config/triolet/validator-{name}-tn.toml");
+            let raw =
+                fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
+            let config: NodeConfig =
+                toml::from_str(&raw).unwrap_or_else(|err| panic!("parse {path}: {err}"));
+
+            let anchor_namespace = config
+                .namespaces
+                .iter()
+                .find(|ns| ns.descriptor.namespace == "checkpoint.anchor")
+                .unwrap_or_else(|| panic!("{name} must bootstrap checkpoint.anchor"));
+            assert!(
+                anchor_namespace
+                    .validators
+                    .iter()
+                    .any(|rule| rule.name == "checkpoint_anchor_policy"),
+                "{name} must apply checkpoint_anchor_policy"
+            );
+
+            match (&config.checkpoint_anchor, name) {
+                (Some(settings), "alpha") => {
+                    assert_eq!(settings.namespace, "checkpoint.anchor");
+                    assert_eq!(settings.interval_blocks, 20);
+                    let key = citizen_pqsign::SlhDsaSigningKey::from_seed_hex(
+                        &settings.signing_key_hex,
+                    )
+                    .expect("dev anchor seed parses");
+                    let allowed = anchor_namespace.validators[0]
+                        .config
+                        .get("allowed_anchor_keys")
+                        .and_then(serde_json::Value::as_array)
+                        .expect("allowed_anchor_keys");
+                    assert_eq!(
+                        allowed[0].as_str(),
+                        Some(key.verifying_key().public_key_hex().as_str()),
+                        "alpha anchor key must match the allowlisted key"
+                    );
+                }
+                (None, "beta") | (None, "gamma") => {}
+                _ => panic!("{name} has an unexpected checkpoint_anchor configuration"),
+            }
+        }
+    }
+
     #[test]
     fn checkpoint_anchor_config_parses_and_rejects_bad_seeds() {
         let config: NodeConfig = toml::from_str(

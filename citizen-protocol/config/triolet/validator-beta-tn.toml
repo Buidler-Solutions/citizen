@@ -352,3 +352,13 @@ config = {}
 [[namespaces.validators]]
 name = "allowed_actions"
 config.actions = ["PROPOSE", "VOTE", "APPROVED", "REJECTED"]
+
+[[namespaces]]
+descriptor.namespace = "checkpoint.anchor"
+descriptor.version = 1
+descriptor.rules_hash = "sha256:checkpoint-anchor-triolet-tn-v1"
+descriptor.governed_by = "governance.vote"
+writers = []
+[[namespaces.validators]]
+name = "checkpoint_anchor_policy"
+config = { allowed_anchor_keys = ["c3ff493de8f068fcdc104e2dc6bf447124ae12aa3628815c34d8dbe003f23e55"] }
