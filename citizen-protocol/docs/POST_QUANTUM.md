@@ -99,7 +99,7 @@ The triolet localnet configs bootstrap `checkpoint.anchor` on all three validato
 - HNDL guidance: encrypt-then-commit flows should adopt hybrid wraps for new data; existing legacy wraps remain readable and can be re-wrapped on the next write.
 - Enforcement is per namespace through `require_signature_scheme`; `docs/POST_QUANTUM_ENFORCEMENT_RUNBOOK.md` covers the rule shape, rollout, verification steps, and rollback.
 
-Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
+Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Commit proofs are aggregated per scheme, so a validator set must be uniformly hybrid or uniformly Ed25519: the node refuses to start when its own scheme and a configured validator's `hybrid_public_key` disagree, instead of stalling at the first block. Migrating a network means switching every validator in one coordinated rollout. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
 
 ### Transport (X25519MLKEM768)
 

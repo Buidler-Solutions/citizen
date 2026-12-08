@@ -98,6 +98,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    config
+        .validate_signing_scheme_consistency()
+        .map_err(|err| anyhow::anyhow!("validator signing scheme check failed: {err}"))?;
+
     let admission_settings = config.admission_settings();
     let admission_context = run_preflight(&admission_settings, storage.as_ref())
         .map_err(|err| anyhow::anyhow!("admission preflight failed: {err}"))?;
@@ -544,6 +548,33 @@ struct CheckpointAnchorSettings {
 }
 
 impl NodeConfig {
+    /// Commit proofs are aggregated per scheme: hybrid validators sign the
+    /// commit domain and classical validators sign the raw block hash. A mixed
+    /// validator set cannot assemble either proof, so refuse to start before a
+    /// deployment stalls instead of discovering it at the first block.
+    fn validate_signing_scheme_consistency(&self) -> Result<(), ProtocolError> {
+        let self_hybrid = self.signing_scheme.as_deref() == Some("hybrid-ed25519-mldsa65");
+        let mut offenders = Vec::new();
+        for validator in &self.validators {
+            let peer_hybrid = validator.hybrid_public_key.is_some();
+            if peer_hybrid != self_hybrid {
+                offenders.push(format!(
+                    "{} is {} but this node is {}",
+                    validator.validator_id,
+                    if peer_hybrid { "hybrid" } else { "ed25519" },
+                    if self_hybrid { "hybrid" } else { "ed25519" }
+                ));
+            }
+        }
+        if offenders.is_empty() {
+            return Ok(());
+        }
+        Err(ProtocolError::ConsensusViolation(format!(
+            "validator signing schemes must match until mixed quorums are supported: {}",
+            offenders.join(", ")
+        )))
+    }
+
     fn checkpoint_anchor_settings(&self) -> Result<Option<CheckpointAnchorSettings>, ProtocolError> {
         let Some(config) = &self.checkpoint_anchor else {
             return Ok(None);
@@ -2321,6 +2352,38 @@ config = { scheme = "hybrid-ed25519-mldsa65" }
                 _ => panic!("{name} has an unexpected checkpoint_anchor configuration"),
             }
         }
+    }
+
+
+    #[test]
+    fn rejects_mixed_validator_signing_schemes() {
+        let mut config = NodeConfig::default();
+        config.validators = vec![ConfigValidator {
+            validator_id: "validator-beta".to_string(),
+            public_key: "ab".repeat(32),
+            hybrid_public_key: None,
+            anchors: vec!["anchor-beta".to_string()],
+        }];
+        config
+            .validate_signing_scheme_consistency()
+            .expect("uniform ed25519 set is accepted");
+
+        config.validators[0].hybrid_public_key = Some("cd".repeat(1984));
+        let err = config
+            .validate_signing_scheme_consistency()
+            .expect_err("ed25519 node in a hybrid set must fail");
+        assert!(err.to_string().contains("must match"));
+
+        config.signing_scheme = Some("hybrid-ed25519-mldsa65".to_string());
+        config
+            .validate_signing_scheme_consistency()
+            .expect("uniform hybrid set is accepted");
+
+        config.validators[0].hybrid_public_key = None;
+        let err = config
+            .validate_signing_scheme_consistency()
+            .expect_err("hybrid node in a classical set must fail");
+        assert!(err.to_string().contains("must match"));
     }
 
     #[test]

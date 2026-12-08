@@ -45,6 +45,10 @@ flutter test integration_test/pq_wrap_test.dart -d <device-id>
 cargo test -p citizen-node pq_enforcement_requires_readiness_signoff
 ```
 
+## Validator rollout is atomic
+
+Hybrid commit proofs and Ed25519 commit proofs are assembled differently, so a mixed validator set cannot finalize a block. The node rejects such a configuration at startup (`validate_signing_scheme_consistency`). A network migrates to hybrid validators in one coordinated rollout, not validator by validator, until mixed quorum aggregation exists.
+
 ## Staged flip
 
 1. Pick one low-risk namespace and confirm every writer already emits hybrid entries over `citizen.entry.v2`.
