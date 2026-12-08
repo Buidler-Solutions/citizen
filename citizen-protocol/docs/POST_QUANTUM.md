@@ -18,8 +18,8 @@ This document describes the post-quantum work that is implemented in this worksp
 | Wallet ledger-verifiable signing (Ed25519 and hybrid) | Implemented | `crates/wallet` |
 | Zero-import WASM wrap module for mobile | Implemented and verified | `crates/pq-wasm`, `docs/PQ_WASM_MODULE.md` |
 | Mobile Dart host for the WASM module | Not implemented | needs a device-validated runtime |
-| Consensus prevotes and commit proofs with composite keys | Not implemented | blocked on uncommitted consensus/node work |
-| `CommitProof.proof_scheme` and validator `signing_scheme` config | Not implemented | needs the same consensus/node work |
+| Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
+| `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
 | TLS provider flip to `aws-lc-rs` (X25519MLKEM768) | Deferred | adds a C/CMake toolchain to cross-builds |
 | SLH-DSA-128s checkpoint anchoring | Not implemented | late-phase item |
 
@@ -61,10 +61,11 @@ This document describes the post-quantum work that is implemented in this worksp
 - The hybrid wrap binds the wrap context (entry id or context id plus reader DID) and the ML-KEM ciphertext into the key derivation, so wraps for the same reader in different entries share no key.
 - HNDL guidance: encrypt-then-commit flows should adopt hybrid wraps for new data; existing legacy wraps remain readable and can be re-wrapped on the next write.
 
+Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
+
 ## Open gaps
 
-- Consensus and node integration (composite validator keys, prevote and commit-proof scheme fields, `signing_scheme` config) is prepared by the message builders and keygen but not wired, because the relevant crates carry uncommitted cross-continental sync work.
-- Hybrid governance votes need hybrid validator key material in `ValidatorMetadata`.
+- Hybrid governance votes can use `ValidatorMetadata.hybrid_public_key` once vote verification is switched onto that field.
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - TLS hybrid key exchange waits on the `aws-lc-rs` provider flip.

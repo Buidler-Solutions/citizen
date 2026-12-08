@@ -3,6 +3,11 @@ use citizen_crypto::{
     aggregate_signatures, hash_block_header, parse_verifying_key, quorum_threshold, sign_message,
     verify_signature, ValidatorKeypair,
 };
+use citizen_pqsign::{
+    commit_proof_signing_message, prevote_signing_message, sign_hybrid, verify_hybrid,
+    HybridSigningKey, HybridVerifyingKey, COMMIT_PROOF_SIGNING_DOMAIN, HYBRID_SIGNATURE_SCHEME_LABEL,
+    PREVOTE_SIGNING_DOMAIN,
+};
 use citizen_ledger::Ledger;
 use citizen_network::{BlockProposal, ConsensusMessage, Network};
 use citizen_storage::LedgerStorage;
@@ -72,7 +77,8 @@ struct LivenessMonitor {
 #[derive(Clone)]
 struct SignedPreVote {
     hash: String,
-    signature: Signature,
+    signature: String,
+    commit_signature: Option<String>,
 }
 
 pub struct ConsensusEngine<N, S>
@@ -86,6 +92,7 @@ where
     ledger: Arc<Ledger<S>>,
     validator_set: RwLock<ValidatorSetSnapshot>,
     signer: ValidatorKeypair,
+    hybrid_signer: Option<HybridSigningKey>,
     rounds: RwLock<HashMap<u64, PendingRound>>,
     committed: RwLock<HashSet<u64>>,
     included_entries: RwLock<HashSet<String>>,
@@ -115,6 +122,7 @@ where
             ledger,
             validator_set: RwLock::new(validator_set),
             signer,
+            hybrid_signer: None,
             rounds: RwLock::new(HashMap::new()),
             committed: RwLock::new(HashSet::new()),
             included_entries: RwLock::new(HashSet::new()),
@@ -122,6 +130,11 @@ where
             pending_proposals: RwLock::new(HashMap::new()),
             liveness: RwLock::new(LivenessMonitor::default()),
         })
+    }
+
+    pub fn with_hybrid_signer(mut self, signer: HybridSigningKey) -> Self {
+        self.hybrid_signer = Some(signer);
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -348,8 +361,9 @@ where
                 validator,
                 hash: _hash,
                 signature,
+                commit_signature,
             } => {
-                self.handle_prevote(height, validator, _hash, signature)
+                self.handle_prevote(height, validator, _hash, signature, commit_signature)
                     .await
             }
             ConsensusMessage::Commit { height, block } => self.handle_commit(height, block).await,
@@ -374,6 +388,7 @@ where
                                         uptime_bps: 0,
                                         missed_prevotes: 0,
                                     },
+                                    hybrid_public_key: None,
                                 },
                             );
                             self.ledger.update_validator_set(snapshot.clone())?;
@@ -494,23 +509,24 @@ where
                 _ => {}
             }
         }
-        let signature = sign_message(&self.signer, hash.as_bytes());
+        let (signature, commit_signature) = self.sign_consensus_votes(height, &hash);
         self.record_prevote(
             height,
             self.validator_id.clone(),
             hash.clone(),
             signature.clone(),
+            commit_signature.clone(),
         )?;
         let network = Arc::clone(&self.network);
         let vid = self.validator_id.clone();
-        let sig_hex = hex::encode(signature.to_bytes());
         tokio::spawn(async move {
             let _ = network
                 .broadcast(ConsensusMessage::PreVote {
                     height,
                     validator: vid,
                     hash,
-                    signature: sig_hex,
+                    signature,
+                    commit_signature,
                 })
                 .await;
         });
@@ -539,16 +555,22 @@ where
         validator: ValidatorId,
         hash: String,
         signature_hex: String,
+        commit_signature: Option<String>,
     ) -> Result<()> {
         if self.committed.read().contains(&height) {
             return Ok(());
         }
-        let signature = signature_from_hex(&signature_hex)?;
-        if !self.validate_prevote(height, &validator, &hash, &signature)? {
+        if !self.validate_prevote(height, &validator, &hash, &signature_hex)? {
             warn!(height, validator = %validator, "rejecting invalid prevote");
             return Ok(());
         }
-        self.record_prevote(height, validator.clone(), hash.clone(), signature.clone())?;
+        self.record_prevote(
+            height,
+            validator.clone(),
+            hash.clone(),
+            signature_hex,
+            commit_signature,
+        )?;
         let should_commit = self.has_quorum(height)?;
         if should_commit {
             if let Some(proposal) = self.get_proposal(height) {
@@ -581,7 +603,8 @@ where
         height: u64,
         validator: ValidatorId,
         hash: String,
-        signature: Signature,
+        signature: String,
+        commit_signature: Option<String>,
     ) -> Result<()> {
         let mut rounds = self.rounds.write();
         let entry = rounds.entry(height).or_insert_with(PendingRound::new);
@@ -593,9 +616,14 @@ where
             }
             return Ok(());
         }
-        entry
-            .prevotes
-            .insert(validator, SignedPreVote { hash, signature });
+        entry.prevotes.insert(
+            validator,
+            SignedPreVote {
+                hash,
+                signature,
+                commit_signature,
+            },
+        );
         Ok(())
     }
 
@@ -639,14 +667,30 @@ where
             .proposal_hash
             .clone()
             .ok_or_else(|| ProtocolError::ConsensusViolation("missing proposal hash".into()))?;
-        let quorum_votes: BTreeMap<ValidatorId, Signature> = state
-            .prevotes
-            .iter()
-            .filter_map(|(validator, vote)| {
-                (vote.hash == proposal_hash).then_some((validator.clone(), vote.signature))
-            })
-            .collect();
-        let proof = aggregate_signatures(&quorum_votes, quorum)?;
+        let proof = if self.hybrid_signer.is_some() {
+            let quorum_votes: BTreeMap<ValidatorId, String> = state
+                .prevotes
+                .iter()
+                .filter_map(|(validator, vote)| {
+                    if vote.hash != proposal_hash {
+                        return None;
+                    }
+                    vote.commit_signature
+                        .clone()
+                        .map(|signature| (validator.clone(), signature))
+                })
+                .collect();
+            aggregate_hybrid_commit_proof(&quorum_votes, quorum)?
+        } else {
+            let mut quorum_votes: BTreeMap<ValidatorId, Signature> = BTreeMap::new();
+            for (validator, vote) in &state.prevotes {
+                if vote.hash != proposal_hash {
+                    continue;
+                }
+                quorum_votes.insert(validator.clone(), signature_from_hex(&vote.signature)?);
+            }
+            aggregate_signatures(&quorum_votes, quorum)?
+        };
         let mut header = proposal.header;
         header.commit_proof = proof;
         let block = Block {
@@ -718,10 +762,10 @@ where
 
     fn validate_prevote(
         &self,
-        _height: u64,
+        height: u64,
         validator: &ValidatorId,
         hash: &str,
-        signature: &Signature,
+        signature: &str,
     ) -> Result<bool> {
         let snapshot = self.validator_set.read();
         let Some(meta) = snapshot.validators.get(validator) else {
@@ -730,12 +774,47 @@ where
         if meta.status != ValidatorStatus::Active {
             return Ok(false);
         }
+        if let Some(hybrid_public_key) = &meta.hybrid_public_key {
+            let key = HybridVerifyingKey::from_public_key_hex(hybrid_public_key).map_err(|err| {
+                ProtocolError::crypto(format!(
+                    "invalid hybrid public key for {validator}: {err}"
+                ))
+            })?;
+            let message = prevote_signing_message(height, hash, validator);
+            drop(snapshot);
+            return Ok(verify_hybrid(
+                &key,
+                PREVOTE_SIGNING_DOMAIN,
+                message.as_bytes(),
+                signature,
+            )
+            .is_ok());
+        }
         let key = parse_verifying_key(&meta.public_key)?;
-        if !verify_signature(&key, hash.as_bytes(), signature) {
+        let parsed = signature_from_hex(signature)?;
+        if !verify_signature(&key, hash.as_bytes(), &parsed) {
             return Ok(false);
         }
         drop(snapshot);
         Ok(true)
+    }
+
+    fn sign_consensus_votes(&self, height: u64, hash: &str) -> (String, Option<String>) {
+        if let Some(hybrid) = &self.hybrid_signer {
+            let prevote_message = prevote_signing_message(height, hash, &self.validator_id);
+            let prevote_signature =
+                sign_hybrid(hybrid, PREVOTE_SIGNING_DOMAIN, prevote_message.as_bytes());
+            let commit_message = commit_proof_signing_message(height, hash);
+            let commit_signature = sign_hybrid(
+                hybrid,
+                COMMIT_PROOF_SIGNING_DOMAIN,
+                commit_message.as_bytes(),
+            );
+            (prevote_signature, Some(commit_signature))
+        } else {
+            let signature = sign_message(&self.signer, hash.as_bytes());
+            (hex::encode(signature.to_bytes()), None)
+        }
     }
 
     async fn finalize_block(&self, height: u64, block: Block) -> Result<()> {
@@ -1260,6 +1339,24 @@ fn compute_entry_root(entries: &[LedgerEntry]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn aggregate_hybrid_commit_proof(
+    signatures: &BTreeMap<ValidatorId, String>,
+    quorum: usize,
+) -> Result<CommitProof> {
+    if signatures.len() < quorum {
+        return Err(ProtocolError::crypto("insufficient signatures for quorum"));
+    }
+    Ok(CommitProof {
+        aggregated_signature: signatures
+            .iter()
+            .map(|(validator_id, signature)| format!("{validator_id}:{signature}"))
+            .collect::<Vec<_>>()
+            .join("|"),
+        participant_ids: signatures.keys().cloned().collect(),
+        proof_scheme: Some(HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+    })
+}
+
 fn signature_from_hex(hex_signature: &str) -> Result<Signature> {
     let bytes = hex::decode(hex_signature)
         .map_err(|err| ProtocolError::crypto(format!("invalid signature hex: {err}")))?;
@@ -1280,7 +1377,7 @@ mod tests {
         EpochState,
     };
     use serde_json::json;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn make_test_ledger(kp: &ValidatorKeypair) -> Arc<Ledger<MemoryStorage>> {
         let storage = Arc::new(MemoryStorage::new());
@@ -1373,6 +1470,7 @@ mod tests {
                         uptime_bps: 10000,
                         missed_prevotes: 0,
                     },
+                    hybrid_public_key: None,
                 },
             );
         }
@@ -1587,10 +1685,16 @@ mod tests {
             let round = rounds.entry(height).or_insert_with(PendingRound::new);
             round.proposal_hash = Some(hash.clone());
         }
-        let signature = Signature::from_bytes(&[7u8; 64]);
+        let signature = hex::encode([7u8; 64]);
 
         engine
-            .record_prevote(height, "validator-alpha".into(), hash.clone(), signature)
+            .record_prevote(
+                height,
+                "validator-alpha".into(),
+                hash.clone(),
+                signature.clone(),
+                None,
+            )
             .expect("first prevote recorded");
         assert!(
             !engine.has_quorum(height).expect("quorum check"),
@@ -1598,7 +1702,13 @@ mod tests {
         );
 
         engine
-            .record_prevote(height, "validator-beta".into(), hash.clone(), signature)
+            .record_prevote(
+                height,
+                "validator-beta".into(),
+                hash.clone(),
+                signature,
+                None,
+            )
             .expect("second prevote recorded");
         assert!(
             engine.has_quorum(height).expect("quorum check"),
@@ -1621,7 +1731,8 @@ mod tests {
                 height,
                 "validator-alpha".into(),
                 hash,
-                Signature::from_bytes(&[3u8; 64]),
+                hex::encode([3u8; 64]),
+                None,
             )
             .expect("prevote recorded");
         assert!(engine.has_quorum(height).expect("quorum check"));
@@ -1784,16 +1895,22 @@ mod tests {
             let round = rounds.entry(height).or_insert_with(PendingRound::new);
             round.proposal_hash = Some(hash.clone());
         }
-        let signature = Signature::from_bytes(&[5u8; 64]);
+        let signature = hex::encode([5u8; 64]);
         engine
-            .record_prevote(height, "validator-alpha".into(), hash.clone(), signature)
+            .record_prevote(
+                height,
+                "validator-alpha".into(),
+                hash.clone(),
+                signature.clone(),
+                None,
+            )
             .expect("prevote recorded");
         assert!(
             !engine.has_quorum(height).expect("quorum check"),
             "one of two active validators must not be enough"
         );
         engine
-            .record_prevote(height, "validator-beta".into(), hash, signature)
+            .record_prevote(height, "validator-beta".into(), hash, signature, None)
             .expect("prevote recorded");
         assert!(engine.has_quorum(height).expect("quorum check"));
     }
@@ -1810,5 +1927,165 @@ mod tests {
         assert!(engine.check_sync_needed(10));
         assert!(!engine.check_sync_needed(1));
         assert!(!engine.check_sync_needed(0));
+    }
+
+    #[test]
+    fn hybrid_prevotes_verify_and_commit_proofs_carry_scheme() {
+        let key_a = HybridSigningKey::from_seeds(&"a1".repeat(32), &"a2".repeat(32))
+            .expect("validator-a hybrid key");
+        let key_a_engine = HybridSigningKey::from_seeds(&"a1".repeat(32), &"a2".repeat(32))
+            .expect("validator-a engine key");
+        let key_b = HybridSigningKey::from_seeds(&"b1".repeat(32), &"b2".repeat(32))
+            .expect("validator-b hybrid key");
+
+        let storage = Arc::new(MemoryStorage::new());
+        let ledger = Arc::new(Ledger::new(storage, KeyRegistry::new()));
+        ledger
+            .storage()
+            .store_block(make_genesis_block())
+            .expect("genesis should store");
+
+        let mut validators = BTreeMap::new();
+        for (validator_id, key) in [
+            ("validator-a".to_string(), &key_a),
+            ("validator-b".to_string(), &key_b),
+        ] {
+            validators.insert(
+                validator_id.clone(),
+                ValidatorMetadata {
+                    validator_id: validator_id.clone(),
+                    public_key: key.verifying_key().ed25519_public_key_hex(),
+                    hybrid_public_key: Some(key.verifying_key().public_key_hex()),
+                    anchors: vec![format!("org:{validator_id}")],
+                    joined_at: chrono::Utc::now(),
+                    status: ValidatorStatus::Active,
+                    performance: ValidatorPerformance {
+                        uptime_bps: 10_000,
+                        missed_prevotes: 0,
+                    },
+                },
+            );
+        }
+        let snapshot = ValidatorSetSnapshot {
+            height: 0,
+            validators,
+            quorum_bps: 6667,
+            epoch_state: EpochState {
+                epoch: 0,
+                epoch_length_blocks: 0,
+                pending_replacements: vec![],
+                manifest_digest: String::new(),
+                last_seed: String::new(),
+            },
+        };
+        let network = Arc::new(MockNetwork::new(NetworkLatency {
+            min_ms: 0,
+            max_ms: 0,
+            jitter_ms: 0,
+            packet_loss: 0.0,
+        }));
+        let config = ConsensusConfig {
+            block_time_millis: 1000,
+            max_entries_per_block: 100,
+            max_pending_gossiped_entries: 10_000,
+            quorum_bps: 6667,
+            epoch_length_blocks: 0,
+            heartbeat_interval_millis: 3000,
+            liveness_missed_prevote_threshold: 10,
+        };
+        let engine = ConsensusEngine::new(
+            "validator-a".to_string(),
+            ValidatorKeypair::generate("validator-a".to_string()),
+            config,
+            network,
+            ledger.clone(),
+            snapshot,
+        )
+        .expect("hybrid engine starts")
+        .with_hybrid_signer(key_a_engine);
+
+        let header = BlockHeader {
+            height: 1,
+            prev_hash: hash_block_header(&make_genesis_block().header),
+            entry_root: "EMPTY".to_string(),
+            proposer: "validator-a".to_string(),
+            timestamp: 1_736_500_001,
+            commit_proof: CommitProof {
+                aggregated_signature: String::new(),
+                participant_ids: BTreeSet::new(),
+                proof_scheme: None,
+            },
+        };
+        let hash = hash_block_header(&header);
+        let prevote_a = sign_hybrid(
+            &key_a,
+            PREVOTE_SIGNING_DOMAIN,
+            prevote_signing_message(1, &hash, "validator-a").as_bytes(),
+        );
+        assert!(engine
+            .validate_prevote(1, &"validator-a".to_string(), &hash, &prevote_a)
+            .expect("hybrid prevote validates"));
+        let commit_as_prevote = sign_hybrid(
+            &key_a,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            commit_proof_signing_message(1, &hash).as_bytes(),
+        );
+        assert!(!engine
+            .validate_prevote(1, &"validator-a".to_string(), &hash, &commit_as_prevote)
+            .expect("commit-domain signature must not count as a prevote"));
+
+        {
+            let mut rounds = engine.rounds.write();
+            let round = rounds.entry(1).or_insert_with(PendingRound::new);
+            round.proposal = Some(BlockProposal {
+                header: header.clone(),
+                entries: vec![],
+                round: 0,
+            });
+            round.proposal_hash = Some(hash.clone());
+        }
+
+        let commit_a = sign_hybrid(
+            &key_a,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            commit_proof_signing_message(1, &hash).as_bytes(),
+        );
+        let prevote_b = sign_hybrid(
+            &key_b,
+            PREVOTE_SIGNING_DOMAIN,
+            prevote_signing_message(1, &hash, "validator-b").as_bytes(),
+        );
+        let commit_b = sign_hybrid(
+            &key_b,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            commit_proof_signing_message(1, &hash).as_bytes(),
+        );
+        engine
+            .record_prevote(
+                1,
+                "validator-a".into(),
+                hash.clone(),
+                prevote_a,
+                Some(commit_a),
+            )
+            .expect("validator-a prevote recorded");
+        engine
+            .record_prevote(1, "validator-b".into(), hash, prevote_b, Some(commit_b))
+            .expect("validator-b prevote recorded");
+
+        let proposal = engine.get_proposal(1).expect("proposal present");
+        let block = engine
+            .create_block_with_commit(proposal, 1)
+            .expect("hybrid commit proof assembles");
+        assert_eq!(
+            block.header.commit_proof.proof_scheme.as_deref(),
+            Some(HYBRID_SIGNATURE_SCHEME_LABEL)
+        );
+        citizen_crypto::verify_commit_proof(
+            ledger.key_registry(),
+            &block.header,
+            &block.header.commit_proof,
+        )
+        .expect("hybrid commit proof verifies");
     }
 }

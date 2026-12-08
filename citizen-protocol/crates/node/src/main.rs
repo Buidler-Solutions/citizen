@@ -243,9 +243,17 @@ async fn main() -> anyhow::Result<()> {
 
     let consensus_task = if config.node_role == NodeRole::Validator {
         let keypair = config.load_or_generate_keypair()?;
+        let hybrid_signer = config.load_hybrid_signing_key()?;
+        let hybrid_public_key = hybrid_signer
+            .as_ref()
+            .map(|key| key.verifying_key().public_key_hex());
         let verifying_key_hex = verifying_key_to_string(keypair.verifying_key());
         tracing::info!("verifying_key" = %verifying_key_hex, "note" = "share this key for validator admission");
-        let snapshot = config.build_admission_snapshot(&verifying_key_hex, &admission_context)?;
+        let snapshot = config.build_admission_snapshot(
+            &verifying_key_hex,
+            hybrid_public_key.as_deref(),
+            &admission_context,
+        )?;
         let rotation = Duration::from_secs(config.network_key_rotation_secs);
         let admission_identity = config.handshake_identity(&admission_context);
         let admission = Arc::new(AdmissionControl::from_snapshot(
@@ -310,7 +318,7 @@ async fn main() -> anyhow::Result<()> {
             })))
         };
 
-        let consensus = Arc::new(ConsensusEngine::new(
+        let mut consensus = ConsensusEngine::new(
             config.validator_id.clone(),
             keypair,
             ConsensusConfig {
@@ -325,7 +333,11 @@ async fn main() -> anyhow::Result<()> {
             network,
             ledger,
             snapshot,
-        )?);
+        )?;
+        if let Some(hybrid_signer) = hybrid_signer {
+            consensus = consensus.with_hybrid_signer(hybrid_signer);
+        }
+        let consensus = Arc::new(consensus);
 
         Some(tokio::spawn(async move {
             if let Err(err) = consensus.run().await {
@@ -508,6 +520,18 @@ fn prime_key_registry(ledger: &Ledger<RocksDbStorage>, config: &NodeConfig) {
                 ?err,
                 "offline sync: ignoring unusable configured validator key"
             );
+        }
+        if let Some(hybrid_public_key) = &validator.hybrid_public_key {
+            if let Err(err) = ledger.register_hybrid_validator_key(
+                validator.validator_id.clone(),
+                hybrid_public_key,
+            ) {
+                tracing::warn!(
+                    validator_id = %validator.validator_id,
+                    ?err,
+                    "offline sync: ignoring unusable configured hybrid validator key"
+                );
+            }
         }
     }
     match ledger.storage().latest_validator_set() {
@@ -775,6 +799,10 @@ struct NodeConfig {
     liveness_missed_prevote_threshold: u64,
     #[serde(default)]
     signing_key_hex: Option<String>,
+    #[serde(default)]
+    signing_scheme: Option<String>,
+    #[serde(default)]
+    mldsa_signing_key_hex: Option<String>,
     #[serde(default = "default_api_port")]
     api_port: u16,
     #[serde(default)]
@@ -845,6 +873,8 @@ struct NodeConfig {
 struct ConfigValidator {
     validator_id: ValidatorId,
     public_key: String,
+    #[serde(default)]
+    hybrid_public_key: Option<String>,
     #[serde(default)]
     anchors: Vec<String>,
 }
@@ -1023,7 +1053,36 @@ impl NodeConfig {
         Ok(keypair)
     }
 
-    fn build_validator_set(&self, self_public_key: &str) -> ValidatorSetSnapshot {
+    fn load_hybrid_signing_key(&self) -> Result<Option<citizen_pqsign::HybridSigningKey>, ProtocolError> {
+        let scheme = self.signing_scheme.as_deref().unwrap_or("ed25519");
+        if scheme == "ed25519" {
+            return Ok(None);
+        }
+        if scheme != citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL {
+            return Err(ProtocolError::crypto(format!(
+                "unsupported signing_scheme '{scheme}'"
+            )));
+        }
+        let ed25519_seed = self.signing_key_hex.as_deref().ok_or_else(|| {
+            ProtocolError::crypto(
+                "hybrid signing_scheme requires signing_key_hex".to_string(),
+            )
+        })?;
+        let mldsa_seed = self.mldsa_signing_key_hex.as_deref().ok_or_else(|| {
+            ProtocolError::crypto(
+                "hybrid signing_scheme requires mldsa_signing_key_hex".to_string(),
+            )
+        })?;
+        citizen_pqsign::HybridSigningKey::from_seeds(ed25519_seed, mldsa_seed)
+            .map(Some)
+            .map_err(|err| ProtocolError::crypto(format!("invalid hybrid signing key: {err}")))
+    }
+
+    fn build_validator_set(
+        &self,
+        self_public_key: &str,
+        self_hybrid_public_key: Option<&str>,
+    ) -> ValidatorSetSnapshot {
         let mut validators: BTreeMap<ValidatorId, ValidatorMetadata> = BTreeMap::new();
         for config in &self.validators {
             validators.insert(
@@ -1038,6 +1097,7 @@ impl NodeConfig {
                         uptime_bps: 10_000,
                         missed_prevotes: 0,
                     },
+                    hybrid_public_key: config.hybrid_public_key.clone(),
                 },
             );
         }
@@ -1053,6 +1113,7 @@ impl NodeConfig {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: self_hybrid_public_key.map(str::to_string),
             },
         );
         for metadata in validators.values_mut() {
@@ -1075,10 +1136,11 @@ impl NodeConfig {
     fn build_admission_snapshot(
         &self,
         self_public_key: &str,
+        self_hybrid_public_key: Option<&str>,
         admission_context: &AdmissionContext,
     ) -> anyhow::Result<ValidatorSetSnapshot> {
         if admission_context.validator_allowlist.is_empty() {
-            return Ok(self.build_validator_set(self_public_key));
+            return Ok(self.build_validator_set(self_public_key, self_hybrid_public_key));
         }
 
         let Some(allowlisted_public_key) = admission_context
@@ -1097,7 +1159,7 @@ impl NodeConfig {
             );
         }
 
-        let validators: BTreeMap<_, _> = admission_context
+        let mut validators: BTreeMap<_, _> = admission_context
             .validator_allowlist
             .iter()
             .map(|(validator_id, public_key)| {
@@ -1113,10 +1175,23 @@ impl NodeConfig {
                             uptime_bps: 10_000,
                             missed_prevotes: 0,
                         },
+                        hybrid_public_key: None,
                     },
                 )
             })
             .collect();
+        if let Some(hybrid_public_key) = self_hybrid_public_key {
+            if let Some(metadata) = validators.get_mut(&self.validator_id) {
+                metadata.hybrid_public_key = Some(hybrid_public_key.to_string());
+            }
+        }
+        for config in &self.validators {
+            if let Some(metadata) = validators.get_mut(&config.validator_id) {
+                if metadata.hybrid_public_key.is_none() {
+                    metadata.hybrid_public_key = config.hybrid_public_key.clone();
+                }
+            }
+        }
 
         Ok(ValidatorSetSnapshot {
             height: 0,
@@ -1144,6 +1219,8 @@ impl Default for NodeConfig {
             heartbeat_interval_millis: default_heartbeat_interval(),
             liveness_missed_prevote_threshold: default_liveness_threshold(),
             signing_key_hex: None,
+            signing_scheme: None,
+            mldsa_signing_key_hex: None,
             api_port: default_api_port(),
             api_auth_required: false,
             api_require_builder_credit_for_all_writes: false,
@@ -1772,7 +1849,7 @@ public_key = "bb"
         };
 
         let snapshot = config
-            .build_admission_snapshot("alpha-pubkey", &context)
+            .build_admission_snapshot("alpha-pubkey", None, &context)
             .expect("manifest allowlist should be used");
         assert_eq!(snapshot.validators.len(), 2);
         assert_eq!(
@@ -1801,7 +1878,7 @@ public_key = "bb"
             validator_allowlist: allowlist,
         };
 
-        let result = config.build_admission_snapshot("different-pubkey", &context);
+        let result = config.build_admission_snapshot("different-pubkey", None, &context);
         assert!(result.is_err());
     }
 
@@ -1832,6 +1909,42 @@ api_port = 9001"#,
         .expect("config should deserialize");
 
         assert!(!config.namespaces.is_empty());
+    }
+
+    #[test]
+    fn hybrid_signing_scheme_loads_into_validator_metadata() {
+        let key = citizen_pqsign::HybridSigningKey::from_seeds(&"11".repeat(32), &"22".repeat(32))
+            .expect("hybrid key");
+        let config: NodeConfig = toml::from_str(&format!(
+            r#"validator_id = "validator-alpha"
+signing_scheme = "hybrid-ed25519-mldsa65"
+signing_key_hex = "{}"
+mldsa_signing_key_hex = "{}"
+"#,
+            key.ed25519_seed_hex(),
+            key.mldsa_seed_hex()
+        ))
+        .expect("hybrid config deserializes");
+        let hybrid_public_key = config
+            .load_hybrid_signing_key()
+            .expect("hybrid key loads")
+            .expect("hybrid key present")
+            .verifying_key()
+            .public_key_hex();
+        assert_eq!(hybrid_public_key, key.verifying_key().public_key_hex());
+        let snapshot = config.build_validator_set(
+            &key.verifying_key().ed25519_public_key_hex(),
+            Some(hybrid_public_key.as_str()),
+        );
+        assert_eq!(
+            snapshot
+                .validators
+                .get("validator-alpha")
+                .expect("self validator")
+                .hybrid_public_key
+                .as_deref(),
+            Some(hybrid_public_key.as_str())
+        );
     }
 
     #[test]

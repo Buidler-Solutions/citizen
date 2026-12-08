@@ -90,6 +90,24 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         Ok(())
     }
 
+    pub fn register_hybrid_validator_key(
+        &self,
+        validator_id: ValidatorId,
+        hybrid_public_key: &str,
+    ) -> Result<()> {
+        let hybrid_key = HybridVerifyingKey::from_public_key_hex(hybrid_public_key).map_err(|err| {
+            ProtocolError::ValidationFailed(format!(
+                "invalid hybrid validator public key for {validator_id}: {err}"
+            ))
+        })?;
+        self.key_registry.insert_hybrid(validator_id, hybrid_key);
+        Ok(())
+    }
+
+    pub fn key_registry(&self) -> &KeyRegistry {
+        &self.key_registry
+    }
+
     pub fn apply_block(&self, block: Block) -> Result<()> {
         self.validate_block(&block)?;
         for entry in &block.entries {
@@ -2823,6 +2841,18 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         for (validator_id, meta) in &snapshot.validators {
             let key = parse_verifying_key(&meta.public_key)?;
             self.key_registry.insert(validator_id.clone(), key);
+            if let Some(hybrid_public_key) = &meta.hybrid_public_key {
+                let hybrid_key = citizen_pqsign::HybridVerifyingKey::from_public_key_hex(
+                    hybrid_public_key,
+                )
+                .map_err(|err| {
+                    ProtocolError::ValidationFailed(format!(
+                        "invalid hybrid validator public key for {validator_id}: {err}"
+                    ))
+                })?;
+                self.key_registry
+                    .insert_hybrid(validator_id.clone(), hybrid_key);
+            }
         }
         self.storage.store_validator_set(snapshot)
     }
@@ -3305,11 +3335,13 @@ mod tests {
     use citizen_execution::WasmHost;
     use citizen_storage::{LedgerStorage, MemoryStorage};
     use citizen_types::{
-        CommitProof, LedgerEntry, NamespaceDescriptor, NamespaceRule, NamespaceRuleset, PrivacyMode,
+        BlockHeader, CommitProof, EpochState, LedgerEntry, NamespaceDescriptor, NamespaceRule,
+        NamespaceRuleset, PrivacyMode, ValidatorMetadata, ValidatorPerformance,
+        ValidatorSetSnapshot, ValidatorStatus,
     };
     use citizen_wallet::{sign_entry, EntryDraft, WalletKeypair};
     use serde_json::json;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -4872,6 +4904,91 @@ mod tests {
         assert!(err
             .to_string()
             .contains("unsupported signature scheme label"));
+    }
+
+    #[test]
+    fn update_validator_set_registers_hybrid_keys_for_commit_proofs() {
+        use citizen_pqsign::{
+            sign_hybrid, HybridSigningKey, COMMIT_PROOF_SIGNING_DOMAIN,
+            HYBRID_SIGNATURE_SCHEME_LABEL,
+        };
+
+        let ledger = Ledger::in_memory();
+        let key_a = HybridSigningKey::from_seeds(&"a1".repeat(32), &"a2".repeat(32))
+            .expect("validator-a hybrid key");
+        let key_b = HybridSigningKey::from_seeds(&"b1".repeat(32), &"b2".repeat(32))
+            .expect("validator-b hybrid key");
+
+        let mut validators = BTreeMap::new();
+        for (validator_id, key) in [
+            ("validator-a".to_string(), &key_a),
+            ("validator-b".to_string(), &key_b),
+        ] {
+            validators.insert(
+                validator_id.clone(),
+                ValidatorMetadata {
+                    validator_id: validator_id.clone(),
+                    public_key: key.verifying_key().ed25519_public_key_hex(),
+                    hybrid_public_key: Some(key.verifying_key().public_key_hex()),
+                    anchors: vec!["test".into()],
+                    joined_at: chrono::Utc::now(),
+                    status: ValidatorStatus::Active,
+                    performance: ValidatorPerformance {
+                        uptime_bps: 10_000,
+                        missed_prevotes: 0,
+                    },
+                },
+            );
+        }
+        let snapshot = ValidatorSetSnapshot {
+            height: 5,
+            validators,
+            quorum_bps: 6_667,
+            epoch_state: EpochState {
+                epoch: 0,
+                epoch_length_blocks: 100,
+                pending_replacements: Vec::new(),
+                manifest_digest: "manifest".into(),
+                last_seed: "genesis".into(),
+            },
+        };
+        ledger
+            .update_validator_set(snapshot)
+            .expect("validator set with hybrid keys registers");
+
+        let header = BlockHeader {
+            height: 6,
+            prev_hash: "sha256:prev".to_string(),
+            entry_root: "sha256:root".to_string(),
+            proposer: "validator-a".to_string(),
+            timestamp: 1_736_500_500,
+            commit_proof: CommitProof {
+                aggregated_signature: String::new(),
+                participant_ids: BTreeSet::new(),
+                proof_scheme: None,
+            },
+        };
+        let message = citizen_pqsign::commit_proof_signing_message(
+            header.height,
+            &citizen_crypto::hash_block_header(&header),
+        );
+        let mut segments = Vec::new();
+        let mut participants = BTreeSet::new();
+        for (validator_id, key) in [("validator-a", &key_a), ("validator-b", &key_b)] {
+            let signature =
+                sign_hybrid(key, COMMIT_PROOF_SIGNING_DOMAIN, message.as_bytes());
+            segments.push(format!("{validator_id}:{signature}"));
+            participants.insert(validator_id.to_string());
+        }
+
+        let registry = ledger.key_registry();
+        let proof = CommitProof {
+            aggregated_signature: segments.join("|"),
+            participant_ids: participants,
+            proof_scheme: Some(HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+        };
+        citizen_crypto::verify_commit_proof(&registry, &header, &proof)
+            .expect("hybrid commit proof verifies with keys registered from the snapshot");
     }
 
     #[test]

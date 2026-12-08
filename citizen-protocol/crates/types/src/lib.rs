@@ -126,6 +126,8 @@ pub struct NamespaceDescriptor {
 pub struct ValidatorMetadata {
     pub validator_id: ValidatorId,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_public_key: Option<String>,
     pub anchors: Vec<String>,
     pub joined_at: DateTime<Utc>,
     pub status: ValidatorStatus,

@@ -243,6 +243,7 @@ fn build_validator_set(count: usize) -> (Vec<(String, ValidatorKeypair)>, Valida
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
         validators.push((id, keypair));

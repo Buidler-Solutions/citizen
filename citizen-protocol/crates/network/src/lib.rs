@@ -543,6 +543,8 @@ pub enum ConsensusMessage {
         validator: ValidatorId,
         hash: String,
         signature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_signature: Option<String>,
     },
     Commit {
         height: u64,
@@ -1477,6 +1479,7 @@ mod peer_health_tests {
                         uptime_bps: 10_000,
                         missed_prevotes: 0,
                     },
+                    hybrid_public_key: None,
                 },
             );
         }
@@ -1582,6 +1585,7 @@ mod peer_health_tests {
             validator: "observer".to_string(),
             hash: "h".to_string(),
             signature: "s".to_string(),
+            commit_signature: None,
         }));
     }
 

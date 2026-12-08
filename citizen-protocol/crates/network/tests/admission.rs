@@ -57,6 +57,7 @@ fn build_snapshot(keys: &HashMap<String, SigningKey>) -> ValidatorSetSnapshot {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
     }

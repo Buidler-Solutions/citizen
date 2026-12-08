@@ -307,6 +307,7 @@ mod tests {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
         validators.insert(
@@ -321,6 +322,7 @@ mod tests {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
         ValidatorSetSnapshot {
@@ -353,6 +355,7 @@ mod tests {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
         validators.insert(
@@ -367,6 +370,7 @@ mod tests {
                     uptime_bps: 10_000,
                     missed_prevotes: 0,
                 },
+                hybrid_public_key: None,
             },
         );
         (
