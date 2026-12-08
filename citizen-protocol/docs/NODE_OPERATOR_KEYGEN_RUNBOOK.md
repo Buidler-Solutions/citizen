@@ -119,6 +119,46 @@ echo "$VALIDATOR_PUB_HEX"  | rg '^[0-9a-f]{64}$'
 echo "$VALIDATOR_PRIV_HEX" | rg '^[0-9a-f]{64}$'
 ```
 
+### 4C) Sign an admission manifest, including hybrid signatures
+
+`sign-manifest` prints one manifest signature object instead of generating keys. It signs the canonical payload bytes over the `citizen.manifest.v1` domain:
+
+```bash
+cargo run -p citizen-validator-keygen -- sign-manifest \
+  --payload ./manifest-payload.json \
+  --scheme ed25519 \
+  --signing-key-hex "$MANIFEST_SIGNER_SEED_HEX"
+```
+
+Output:
+
+```json
+{"algorithm":"ed25519","key_id":"<64-hex public key>","signature":"<128-hex>"}
+```
+
+For a hybrid signature, pass the hybrid key material from section 4B and the algorithm label the node expects:
+
+```bash
+cargo run -p citizen-validator-keygen -- sign-manifest \
+  --payload ./manifest-payload.json \
+  --scheme hybrid-ed25519-mldsa65 \
+  --signing-key-hex "$ED25519_SEED_HEX" \
+  --mldsa-signing-key-hex "$MLDSA65_SEED_HEX"
+```
+
+The hybrid object carries the concatenated hybrid public key as `key_id` (3968 hex chars) and a `hybrid-ed25519-mldsa65:<hex>` signature, and the node verifies it with the same active, transition, and revoked key allowlists. During a dual-signature window, assemble one manifest with both objects:
+
+```bash
+python3 - <<'PY'
+import json
+payload = json.load(open('manifest-payload.json'))
+signatures = [json.load(open('sig-active.json')), json.load(open('sig-hybrid.json'))]
+json.dump({"payload": payload, "signatures": signatures}, open('signed-manifest.json', 'w'), indent=2)
+PY
+```
+
+The Ed25519 signer goes in the active key set and the hybrid key in `CITIZEN_MANIFEST_TRANSITION_KEYS`, which makes `verify_signatures_at` require both until the transition cutoff passes.
+
 ---
 
 ## 5) Put validator keys into node + manifest inputs

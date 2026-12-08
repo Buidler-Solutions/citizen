@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+citizen-crypto = { path = "../../crates/crypto" }
 citizen-pqsign = { path = "../../crates/pqsign" }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }

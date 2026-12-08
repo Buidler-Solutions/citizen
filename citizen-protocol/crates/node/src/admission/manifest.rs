@@ -4,6 +4,9 @@ use super::runtime_identity::{
 };
 use super::AdmissionError;
 use citizen_crypto::{parse_verifying_key, verify_signature};
+use citizen_pqsign::{
+    verify_hybrid, HybridVerifyingKey, HYBRID_SIGNATURE_SCHEME_LABEL, MANIFEST_SIGNING_DOMAIN,
+};
 use ed25519_dalek::Signature;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -28,11 +31,33 @@ pub struct ManifestValidator {
     pub public_key: String,
 }
 
+/// One manifest signature. `key_id` is the Ed25519 public key hex when
+/// `algorithm` is `ed25519` and the concatenated hybrid public key hex when it
+/// is `hybrid-ed25519-mldsa65`, so the active, transition, and revoked key
+/// allowlists work the same way for both schemes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManifestSignature {
     pub key_id: String,
     pub algorithm: String,
     pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestSignatureAlgorithm {
+    Ed25519,
+    Hybrid,
+}
+
+impl ManifestSignatureAlgorithm {
+    fn parse(algorithm: &str) -> Result<Self, AdmissionError> {
+        match algorithm {
+            "ed25519" => Ok(Self::Ed25519),
+            HYBRID_SIGNATURE_SCHEME_LABEL => Ok(Self::Hybrid),
+            other => Err(AdmissionError::UnsupportedManifestAlgorithm(
+                other.to_string(),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,11 +203,7 @@ impl SignedManifest {
         let mut valid_transition = 0usize;
 
         for signature in &self.signatures {
-            if signature.algorithm != "ed25519" {
-                return Err(AdmissionError::UnsupportedManifestAlgorithm(
-                    signature.algorithm.clone(),
-                ));
-            }
+            let algorithm = ManifestSignatureAlgorithm::parse(&signature.algorithm)?;
 
             if policy.revoked.contains(signature.key_id.as_str()) {
                 return Err(AdmissionError::UntrustedManifestKey(
@@ -199,14 +220,31 @@ impl SignedManifest {
                 ));
             }
 
-            let verifying_key = parse_verifying_key(&signature.key_id)
-                .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
-            let signature_bytes = hex::decode(&signature.signature)
-                .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
-            let parsed_sig = Signature::from_slice(&signature_bytes)
-                .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
+            let signature_valid = match algorithm {
+                ManifestSignatureAlgorithm::Ed25519 => {
+                    let verifying_key = parse_verifying_key(&signature.key_id)
+                        .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
+                    let signature_bytes = hex::decode(&signature.signature)
+                        .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
+                    let parsed_sig = Signature::from_slice(&signature_bytes)
+                        .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
+                    verify_signature(&verifying_key, &payload, &parsed_sig)
+                }
+                ManifestSignatureAlgorithm::Hybrid => {
+                    let verifying_key =
+                        HybridVerifyingKey::from_public_key_hex(&signature.key_id)
+                            .map_err(|e| AdmissionError::InvalidManifestSignature(e.to_string()))?;
+                    verify_hybrid(
+                        &verifying_key,
+                        MANIFEST_SIGNING_DOMAIN,
+                        &payload,
+                        &signature.signature,
+                    )
+                    .is_ok()
+                }
+            };
 
-            if verify_signature(&verifying_key, &payload, &parsed_sig) {
+            if signature_valid {
                 valid += 1;
                 if policy.active.contains(signature.key_id.as_str()) {
                     valid_active += 1;
@@ -266,6 +304,7 @@ fn requires_transition_signature(policy: &ManifestKeyPolicy<'_>, now_unix_secs: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use citizen_pqsign::{sign_hybrid, HybridSigningKey};
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
@@ -319,6 +358,82 @@ mod tests {
         assert!(matches!(
             result,
             Err(AdmissionError::UnsupportedManifestAlgorithm(algorithm)) if algorithm == "rsa-pss"
+        ));
+    }
+
+    #[test]
+    fn accepts_hybrid_manifest_signature() {
+        let key = hybrid_test_key("hybrid");
+        let manifest = hybrid_signed_manifest(&key, test_payload());
+
+        manifest
+            .verify_signatures_at(100)
+            .expect("hybrid manifest signature should be accepted");
+    }
+
+    #[test]
+    fn rejects_tampered_hybrid_manifest_signature() {
+        let key = hybrid_test_key("hybrid");
+        let mut manifest = hybrid_signed_manifest(&key, test_payload());
+        manifest.payload.version = 2;
+
+        let result = manifest.verify_signatures_at(100);
+        assert!(matches!(
+            result,
+            Err(AdmissionError::InvalidManifestSignature(message))
+                if message.contains("no valid signatures")
+        ));
+    }
+
+    #[test]
+    fn rejects_hybrid_signature_whose_key_id_is_not_a_hybrid_key() {
+        let key = hybrid_test_key("hybrid");
+        let mut manifest = hybrid_signed_manifest(&key, test_payload());
+        manifest.signatures[0].key_id = "ab".repeat(32);
+
+        let result = manifest.verify_signatures_at(100);
+        assert!(matches!(
+            result,
+            Err(AdmissionError::InvalidManifestSignature(_))
+        ));
+    }
+
+    #[test]
+    fn dual_signature_window_accepts_ed25519_and_hybrid_pair() {
+        let (active_signer, active_key_id) = test_keypair("active");
+        let hybrid = hybrid_test_key("transition");
+        let hybrid_key_id = hybrid.verifying_key().public_key_hex();
+        let payload = test_payload();
+        let payload_bytes = canonical_payload_bytes(&payload);
+        let manifest = SignedManifest {
+            payload,
+            signatures: vec![
+                ManifestSignature {
+                    key_id: active_key_id.clone(),
+                    algorithm: "ed25519".into(),
+                    signature: hex::encode(active_signer.sign(&payload_bytes).to_bytes()),
+                },
+                ManifestSignature {
+                    key_id: hybrid_key_id.clone(),
+                    algorithm: HYBRID_SIGNATURE_SCHEME_LABEL.into(),
+                    signature: sign_hybrid(&hybrid, MANIFEST_SIGNING_DOMAIN, &payload_bytes),
+                },
+            ],
+        };
+        let policy = policy(vec![&active_key_id], vec![&hybrid_key_id], i64::MAX);
+
+        manifest
+            .verify_signatures_with_policy(&policy, 100)
+            .expect("active ed25519 plus transition hybrid should satisfy dual signing");
+
+        let hybrid_only = SignedManifest {
+            payload: manifest.payload.clone(),
+            signatures: vec![manifest.signatures[1].clone()],
+        };
+        assert!(matches!(
+            hybrid_only.verify_signatures_with_policy(&policy, 100),
+            Err(AdmissionError::InvalidManifestSignature(message))
+                if message.contains("missing a valid active-key signature")
         ));
     }
 
@@ -474,19 +589,8 @@ mod tests {
     }
 
     fn signed_manifest(signers: Vec<(SigningKey, String)>) -> SignedManifest {
-        let payload = ManifestPayload {
-            network_id: "citizen-localnet".into(),
-            genesis_hash: "genesis".into(),
-            boot_nodes: vec![],
-            validator_allowlist: vec![],
-            issued_at: 100,
-            version: 1,
-            manifest_id: "manifest".into(),
-        };
-        let payload_bytes = {
-            let value = serde_json::to_value(&payload).expect("payload value");
-            citizen_crypto::canonical_json(&value).into_bytes()
-        };
+        let payload = test_payload();
+        let payload_bytes = canonical_payload_bytes(&payload);
         let signatures = signers
             .into_iter()
             .map(|(signer, key_id)| ManifestSignature {
@@ -499,6 +603,53 @@ mod tests {
         SignedManifest {
             payload,
             signatures,
+        }
+    }
+
+    fn test_payload() -> ManifestPayload {
+        ManifestPayload {
+            network_id: "citizen-localnet".into(),
+            genesis_hash: "genesis".into(),
+            boot_nodes: vec![],
+            validator_allowlist: vec![],
+            issued_at: 100,
+            version: 1,
+            manifest_id: "manifest".into(),
+        }
+    }
+
+    fn canonical_payload_bytes(payload: &ManifestPayload) -> Vec<u8> {
+        let value = serde_json::to_value(payload).expect("payload value");
+        citizen_crypto::canonical_json(&value).into_bytes()
+    }
+
+    fn hybrid_test_key(seed: &str) -> HybridSigningKey {
+        let ed25519_seed = blake3::hash(seed.as_bytes()).to_hex().to_string();
+        let mldsa_seed = blake3::hash(format!("{seed}-mldsa").as_bytes())
+            .to_hex()
+            .to_string();
+        HybridSigningKey::from_seeds(&ed25519_seed, &mldsa_seed).expect("hybrid test key")
+    }
+
+    fn hybrid_manifest_signature(
+        key: &HybridSigningKey,
+        payload: &ManifestPayload,
+    ) -> ManifestSignature {
+        ManifestSignature {
+            key_id: key.verifying_key().public_key_hex(),
+            algorithm: HYBRID_SIGNATURE_SCHEME_LABEL.into(),
+            signature: sign_hybrid(key, MANIFEST_SIGNING_DOMAIN, &canonical_payload_bytes(payload)),
+        }
+    }
+
+    fn hybrid_signed_manifest(
+        key: &HybridSigningKey,
+        payload: ManifestPayload,
+    ) -> SignedManifest {
+        let signature = hybrid_manifest_signature(key, &payload);
+        SignedManifest {
+            payload,
+            signatures: vec![signature],
         }
     }
 

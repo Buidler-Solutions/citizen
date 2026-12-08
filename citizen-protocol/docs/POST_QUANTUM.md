@@ -14,12 +14,13 @@ This document describes the post-quantum work that is implemented in this worksp
 | Hybrid DEK wrapping in election admin and landing page backend | Implemented | `election-admin`, `landing-page/backend` |
 | Hybrid Ed25519 plus ML-DSA-65 composite signatures (Rust and TypeScript) | Implemented | `crates/pqsign`, `sdk/typescript` (`/pqsign`), `wallet/browser` |
 | Ledger hybrid submission verification and `require_signature_scheme` namespace rule | Implemented | `crates/ledger` |
-| Governance vote signature verification | Implemented (Ed25519); hybrid votes need hybrid validator keys | `crates/governance` |
+| Governance vote signature verification | Implemented (Ed25519 and hybrid) | `crates/governance` |
 | Wallet ledger-verifiable signing (Ed25519 and hybrid) | Implemented | `crates/wallet` |
 | Zero-import WASM wrap module for mobile | Implemented and verified | `crates/pq-wasm`, `docs/PQ_WASM_MODULE.md` |
 | Mobile Dart host for the WASM module | Not implemented | needs a device-validated runtime |
 | Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
 | `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
+| Admission manifest hybrid signatures in the dual-key transition window | Implemented | `crates/node` (`admission/manifest.rs`), `tools/validator-keygen` (`sign-manifest`) |
 | QUIC TLS with X25519MLKEM768 | Implemented (default) | `crates/network` (`pq-tls` feature, `aws-lc-rs` provider) |
 | Simulation harness signing-scheme injection and commit-proof weight baseline | Implemented | `crates/simulation`, `crates/types` (`SimulationConfig.signing_scheme`) |
 | SLH-DSA-128s checkpoint anchoring | Not implemented | late-phase item |
@@ -38,7 +39,7 @@ This document describes the post-quantum work that is implemented in this worksp
 - Preimage: `domain || 0x00 || "hybrid-ed25519-mldsa65" || 0x00 || message`. The scheme label is bound into what is signed, so a stripped PQ component cannot verify.
 - Wire: `hybrid-ed25519-mldsa65:<hex(ed25519_signature(64) || mldsa65_signature(3309))>`.
 - Public key: `ed25519(32) || mldsa65(1952)` bytes, used as `did:key:hybrid-ed25519-mldsa65:<hex>`.
-- Domains: `citizen.entry.v2` for ledger entries, `citizen.vote.v1` for governance votes, `citizen.prevote.v1` for consensus prevotes, `citizen.commit.v1` for commit proofs, `citizen.sig.v1` for the fixed test vector.
+- Domains: `citizen.entry.v2` for ledger entries, `citizen.vote.v1` for governance votes, `citizen.prevote.v1` for consensus prevotes, `citizen.commit.v1` for commit proofs, `citizen.manifest.v1` for admission manifests, `citizen.sig.v1` for the fixed test vector.
 - Rust signs with the deterministic FIPS 204 ML-DSA variant; noble signs with the hedged variant. Verification accepts both.
 
 ## Vectors and verification
@@ -54,6 +55,7 @@ This document describes the post-quantum work that is implemented in this worksp
 - `cargo run -p citizen-validator-keygen -- --validator-id <id> --scheme hybrid-ed25519-mldsa65` emits the Ed25519 and ML-DSA-65 seeds, both public keys, the hybrid public key, and the hybrid DID. See `docs/NODE_OPERATOR_KEYGEN_RUNBOOK.md` section 4B.
 - `citizen-wallet-cli generate-protocol-keypairs` emits reader X25519 and ML-KEM-768 key material, with the X25519 half now generated from independent entropy instead of being derived from the signing seed.
 - `sdk/typescript` `pqkem` and `pqsign` subpaths expose `generateReaderKeyring` and `generateHybridKeyring` for Node and browser hosts.
+- `cargo run -p citizen-validator-keygen -- sign-manifest --payload <payload.json> [--scheme hybrid-ed25519-mldsa65] --signing-key-hex <seed> [--mldsa-signing-key-hex <seed>]` prints one manifest signature object, so a manifest can carry an Ed25519 and a hybrid signature in the same dual-signature window. See `docs/NETWORK_IDENTITY_CHANGE_RUNBOOK.md`.
 
 ## Security notes
 
@@ -85,7 +87,7 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
-- Hybrid governance votes can use `ValidatorMetadata.hybrid_public_key` once vote verification is switched onto that field.
 - Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - TLS records are post-quantum for key exchange but the peer identity handshake still uses the Ed25519 admission signature; composite handshake identity is the remaining transport item.
+- The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.

@@ -2,11 +2,12 @@ use citizen_crypto::quorum_threshold;
 use citizen_storage::LedgerStorage;
 use citizen_crypto::{
     governance_vote_message, parse_signature_for_scheme, parse_verifying_key,
-    split_signature_scheme, verify_signature, SignatureScheme,
+    split_signature_scheme, verify_signature, SignatureScheme, VOTE_SIGNING_DOMAIN_V2,
 };
+use citizen_pqsign::{verify_hybrid, HybridVerifyingKey};
 use citizen_types::{
     GovernanceProposal, GovernanceVote, NamespaceDescriptor, NamespaceRuleset, ProtocolError,
-    ValidatorSetSnapshot, VoteChoice,
+    ValidatorMetadata, ValidatorSetSnapshot, VoteChoice,
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +65,7 @@ pub struct GovernanceEngine<S: LedgerStorage + 'static> {
     votes: RwLock<BTreeMap<String, BTreeMap<String, VoteChoice>>>,
 }
 
-fn verify_vote_signature(vote: &GovernanceVote, validator_public_key: &str) -> Result<()> {
+fn verify_vote_signature(vote: &GovernanceVote, validator: &ValidatorMetadata) -> Result<()> {
     let (scheme, signature_payload) =
         split_signature_scheme(&vote.signature).map_err(|err| {
             ProtocolError::GovernanceError(format!(
@@ -72,9 +73,10 @@ fn verify_vote_signature(vote: &GovernanceVote, validator_public_key: &str) -> R
                 vote.validator
             ))
         })?;
+    let message = governance_vote_message(vote);
     match scheme {
         SignatureScheme::Ed25519 => {
-            let verifying_key = parse_verifying_key(validator_public_key).map_err(|err| {
+            let verifying_key = parse_verifying_key(&validator.public_key).map_err(|err| {
                 ProtocolError::GovernanceError(format!(
                     "invalid validator public key for {}: {err}",
                     vote.validator
@@ -89,7 +91,6 @@ fn verify_vote_signature(vote: &GovernanceVote, validator_public_key: &str) -> R
                         ))
                     },
                 )?;
-            let message = governance_vote_message(vote);
             if !verify_signature(&verifying_key, message.as_bytes(), &signature) {
                 return Err(ProtocolError::GovernanceError(format!(
                     "vote signature verification failed for {}",
@@ -97,9 +98,37 @@ fn verify_vote_signature(vote: &GovernanceVote, validator_public_key: &str) -> R
                 )));
             }
         }
-        SignatureScheme::HybridEd25519MlDsa65 | SignatureScheme::SlhDsa128s => {
+        SignatureScheme::HybridEd25519MlDsa65 => {
+            let hybrid_public_key = validator.hybrid_public_key.as_deref().ok_or_else(|| {
+                ProtocolError::GovernanceError(format!(
+                    "vote signature scheme {} requires a hybrid public key for {}",
+                    scheme.as_label(),
+                    vote.validator
+                ))
+            })?;
+            let verifying_key = HybridVerifyingKey::from_public_key_hex(hybrid_public_key)
+                .map_err(|err| {
+                    ProtocolError::GovernanceError(format!(
+                        "invalid hybrid validator public key for {}: {err}",
+                        vote.validator
+                    ))
+                })?;
+            verify_hybrid(
+                &verifying_key,
+                VOTE_SIGNING_DOMAIN_V2,
+                message.as_bytes(),
+                &vote.signature,
+            )
+            .map_err(|err| {
+                ProtocolError::GovernanceError(format!(
+                    "vote signature verification failed for {}: {err}",
+                    vote.validator
+                ))
+            })?;
+        }
+        SignatureScheme::SlhDsa128s => {
             return Err(ProtocolError::GovernanceError(format!(
-                "vote signature scheme {} requires hybrid validator keys, which the validator set does not carry yet",
+                "vote signature scheme {} is not supported for governance votes",
                 scheme.as_label()
             )));
         }
@@ -137,7 +166,7 @@ impl<S: LedgerStorage + 'static> GovernanceEngine<S> {
                 "vote signature must not be empty".into(),
             ));
         }
-        verify_vote_signature(&vote, &validator_metadata.public_key)?;
+        verify_vote_signature(&vote, validator_metadata)?;
         {
             let mut guard = self.votes.write();
             guard
@@ -257,7 +286,9 @@ mod tests {
     use super::{GovernanceEngine, NamespaceDecision, NamespaceReadiness, NamespaceTestReport};
     use citizen_crypto::{
         governance_vote_message, sign_message, verifying_key_to_string, ValidatorKeypair,
+        VOTE_SIGNING_DOMAIN_V2,
     };
+    use citizen_pqsign::{sign_hybrid, HybridSigningKey, PREVOTE_SIGNING_DOMAIN};
     use citizen_storage::MemoryStorage;
     use citizen_types::{
         EpochState, GovernanceVote, NamespaceDescriptor, NamespaceRule, NamespaceRuleset,
@@ -407,6 +438,20 @@ mod tests {
         vote.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
     }
 
+    fn snapshot_with_hybrid_key() -> (ValidatorSetSnapshot, HybridSigningKey) {
+        let (mut snapshot, _, _) = snapshot_with_signing_keys();
+        let hybrid = HybridSigningKey::generate();
+        if let Some(metadata) = snapshot.validators.get_mut("validator-a") {
+            metadata.hybrid_public_key = Some(hybrid.verifying_key().public_key_hex());
+        }
+        (snapshot, hybrid)
+    }
+
+    fn sign_vote_hybrid(vote: &mut GovernanceVote, key: &HybridSigningKey) {
+        let message = governance_vote_message(vote);
+        vote.signature = sign_hybrid(key, VOTE_SIGNING_DOMAIN_V2, message.as_bytes());
+    }
+
     #[test]
     fn cast_vote_accepts_valid_ed25519_signature() {
         let (snapshot, keypair_a, _) = snapshot_with_signing_keys();
@@ -448,6 +493,47 @@ mod tests {
     }
 
     #[test]
+    fn cast_vote_accepts_hybrid_signature_when_validator_carries_hybrid_key() {
+        let (snapshot, hybrid) = snapshot_with_hybrid_key();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        sign_vote_hybrid(&mut vote, &hybrid);
+
+        engine()
+            .cast_vote(&snapshot, vote)
+            .expect("hybrid vote signature should be accepted");
+    }
+
+    #[test]
+    fn cast_vote_rejects_tampered_hybrid_vote() {
+        let (snapshot, hybrid) = snapshot_with_hybrid_key();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        sign_vote_hybrid(&mut vote, &hybrid);
+        vote.vote = VoteChoice::No;
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("tampered hybrid vote must be rejected");
+        assert!(err
+            .to_string()
+            .contains("vote signature verification failed"));
+    }
+
+    #[test]
+    fn cast_vote_rejects_hybrid_vote_signed_for_another_domain() {
+        let (snapshot, hybrid) = snapshot_with_hybrid_key();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        let message = governance_vote_message(&vote);
+        vote.signature = sign_hybrid(&hybrid, PREVOTE_SIGNING_DOMAIN, message.as_bytes());
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("a prevote-domain signature must not verify as a vote");
+        assert!(err
+            .to_string()
+            .contains("vote signature verification failed"));
+    }
+
+    #[test]
     fn cast_vote_rejects_hybrid_signature_without_hybrid_validator_keys() {
         let (snapshot, _, _) = snapshot_with_signing_keys();
         let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
@@ -455,8 +541,8 @@ mod tests {
 
         let err = engine()
             .cast_vote(&snapshot, vote)
-            .expect_err("hybrid votes need hybrid validator keys");
-        assert!(err.to_string().contains("hybrid validator keys"));
+            .expect_err("hybrid votes need a hybrid validator key");
+        assert!(err.to_string().contains("requires a hybrid public key"));
     }
 
     #[test]

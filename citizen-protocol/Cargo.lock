@@ -804,6 +804,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "citizen-crypto",
+ "citizen-pqsign",
  "citizen-storage",
  "citizen-types",
  "hex",
@@ -989,6 +990,7 @@ dependencies = [
 name = "citizen-validator-keygen"
 version = "0.1.0"
 dependencies = [
+ "citizen-crypto",
  "citizen-pqsign",
  "ed25519-dalek",
  "hex",

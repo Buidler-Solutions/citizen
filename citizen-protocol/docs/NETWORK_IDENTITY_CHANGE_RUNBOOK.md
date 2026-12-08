@@ -21,6 +21,17 @@ Unplanned emergency responses should start with `NETWORK_ADMISSION_TROUBLESHOOTI
    - zero signatures from `REVOKED_KEYS`.
 4. Record proposal ID, signer key IDs, and cutoff policy in the rollout record.
 
+## Hybrid (post-quantum) signer transition
+
+Manifest signatures accept `algorithm = "hybrid-ed25519-mldsa65"` alongside `ed25519`. A hybrid signature's `key_id` is the concatenated Ed25519 plus ML-DSA-65 public key hex, verified over the `citizen.manifest.v1` domain, so the same active, transition, and revoked allowlists apply without a format change. Use the existing dual-signature window as the cutover:
+
+1. Generate the hybrid manifest signer with `cargo run -p citizen-validator-keygen -- --validator-id manifest-signer --scheme hybrid-ed25519-mldsa65`.
+2. Put its `hybrid_public_key_hex` in `CITIZEN_MANIFEST_TRANSITION_KEYS` and keep the Ed25519 signer in `CITIZEN_MANIFEST_ACTIVE_KEYS`.
+3. Publish manifests carrying both signatures (`sign-manifest` twice, assembled per `NODE_OPERATOR_KEYGEN_RUNBOOK.md` section 4C). `REQUIRE_DUAL_SIGNATURE_DURING_TRANSITION` then rejects a manifest that carries only the Ed25519 signature.
+4. After every validator accepts dual-signed manifests, move the hybrid key into the active set, retire the Ed25519 signer, and record the rotation in the rollout record.
+
+`TRANSITION_DUAL_SIGNATURE_UNTIL_UNIX_SECS` bounds the window; after the cutoff an old-only manifest fails with `ManifestOldSignatureAfterCutoff`.
+
 ## Rollout Sequence
 
 1. **Plan and freeze**
