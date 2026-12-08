@@ -37,7 +37,8 @@
     "api:check": "npm run build && node scripts/generate_api_report.mjs --check",
     "example:build": "tsc -p tsconfig.examples.json",
     "changelog:generate": "node scripts/generate_changelog.mjs",
-    "changelog:check": "node scripts/generate_changelog.mjs --check"
+    "changelog:check": "node scripts/generate_changelog.mjs --check",
+    "interop:pqkem": "npm run build && node scripts/pqkem_interop_e2e.mjs"
   },
   "license": "Apache-2.0",
   "types": "dist/esm/index.d.ts",

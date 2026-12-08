@@ -154,3 +154,23 @@ jobs:
           # injects the missing header into every C++ translation unit.
           CXXFLAGS: "-include cstdint"
         run: node sdk/typescript/scripts/live_node_smoke.mjs
+
+  pqkem-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "citizen-protocol"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - name: Install SDK dependencies
+        working-directory: sdk/typescript
+        run: npm ci
+      - name: Build SDK and run hybrid wrap interop e2e
+        working-directory: sdk/typescript
+        run: npm run interop:pqkem

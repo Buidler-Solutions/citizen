@@ -159,6 +159,10 @@ const submission = await client.submitTransaction({
 `Ed25519Signer.sign` returns the signature as `ed25519:<hex>`: the signature scheme label followed by the hex-encoded Ed25519 signature bytes. Nodes accept this scheme-prefixed form as well as legacy bare-hex signatures.
 
 
+## Cross-implementation hybrid wrap check
+
+`npm run interop:pqkem` builds the SDK and then drives the Rust wallet interop binary in both directions: TypeScript wraps a DEK that Rust unwraps, and Rust wraps a DEK that TypeScript unwraps. It needs a Rust toolchain and runs in the `pqkem-interop` CI job.
+
 ## Live smoke script modes
 
 The release-gate smoke script supports both externally managed nodes and self-started local runs.
