@@ -780,6 +780,7 @@ dependencies = [
  "citizen-crypto",
  "citizen-storage",
  "citizen-types",
+ "hex",
  "parking_lot",
  "serde",
  "serde_json",

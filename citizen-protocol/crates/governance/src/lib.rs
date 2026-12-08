@@ -1,5 +1,9 @@
 use citizen_crypto::quorum_threshold;
 use citizen_storage::LedgerStorage;
+use citizen_crypto::{
+    governance_vote_message, parse_signature_for_scheme, parse_verifying_key,
+    split_signature_scheme, verify_signature, SignatureScheme,
+};
 use citizen_types::{
     GovernanceProposal, GovernanceVote, NamespaceDescriptor, NamespaceRuleset, ProtocolError,
     ValidatorSetSnapshot, VoteChoice,
@@ -60,6 +64,49 @@ pub struct GovernanceEngine<S: LedgerStorage + 'static> {
     votes: RwLock<BTreeMap<String, BTreeMap<String, VoteChoice>>>,
 }
 
+fn verify_vote_signature(vote: &GovernanceVote, validator_public_key: &str) -> Result<()> {
+    let (scheme, signature_payload) =
+        split_signature_scheme(&vote.signature).map_err(|err| {
+            ProtocolError::GovernanceError(format!(
+                "invalid vote signature encoding for {}: {err}",
+                vote.validator
+            ))
+        })?;
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let verifying_key = parse_verifying_key(validator_public_key).map_err(|err| {
+                ProtocolError::GovernanceError(format!(
+                    "invalid validator public key for {}: {err}",
+                    vote.validator
+                ))
+            })?;
+            let signature =
+                parse_signature_for_scheme(SignatureScheme::Ed25519, signature_payload).map_err(
+                    |err| {
+                        ProtocolError::GovernanceError(format!(
+                            "invalid vote signature for {}: {err}",
+                            vote.validator
+                        ))
+                    },
+                )?;
+            let message = governance_vote_message(vote);
+            if !verify_signature(&verifying_key, message.as_bytes(), &signature) {
+                return Err(ProtocolError::GovernanceError(format!(
+                    "vote signature verification failed for {}",
+                    vote.validator
+                )));
+            }
+        }
+        SignatureScheme::HybridEd25519MlDsa65 | SignatureScheme::SlhDsa128s => {
+            return Err(ProtocolError::GovernanceError(format!(
+                "vote signature scheme {} requires hybrid validator keys, which the validator set does not carry yet",
+                scheme.as_label()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<S: LedgerStorage + 'static> GovernanceEngine<S> {
     pub fn new(storage: Arc<S>, quorum_bps: u32) -> Self {
         Self {
@@ -79,17 +126,18 @@ impl<S: LedgerStorage + 'static> GovernanceEngine<S> {
         validator_set: &ValidatorSetSnapshot,
         vote: GovernanceVote,
     ) -> Result<GovernanceDecision> {
-        if !validator_set.validators.contains_key(&vote.validator) {
-            return Err(ProtocolError::GovernanceError(format!(
+        let validator_metadata = validator_set.validators.get(&vote.validator).ok_or_else(|| {
+            ProtocolError::GovernanceError(format!(
                 "validator {} not in active set",
                 vote.validator
-            )));
-        }
+            ))
+        })?;
         if vote.signature.is_empty() {
             return Err(ProtocolError::GovernanceError(
                 "vote signature must not be empty".into(),
             ));
         }
+        verify_vote_signature(&vote, &validator_metadata.public_key)?;
         {
             let mut guard = self.votes.write();
             guard
@@ -207,10 +255,14 @@ impl<S: LedgerStorage + 'static> GovernanceEngine<S> {
 #[cfg(test)]
 mod tests {
     use super::{GovernanceEngine, NamespaceDecision, NamespaceReadiness, NamespaceTestReport};
+    use citizen_crypto::{
+        governance_vote_message, sign_message, verifying_key_to_string, ValidatorKeypair,
+    };
     use citizen_storage::MemoryStorage;
     use citizen_types::{
-        EpochState, NamespaceDescriptor, NamespaceRule, NamespaceRuleset, ValidatorMetadata,
-        ValidatorPerformance, ValidatorSetSnapshot, ValidatorStatus,
+        EpochState, GovernanceVote, NamespaceDescriptor, NamespaceRule, NamespaceRuleset,
+        ValidatorMetadata, ValidatorPerformance, ValidatorSetSnapshot, ValidatorStatus,
+        VoteChoice,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -283,6 +335,138 @@ mod tests {
                 last_seed: "genesis".into(),
             },
         }
+    }
+
+    fn snapshot_with_signing_keys() -> (ValidatorSetSnapshot, ValidatorKeypair, ValidatorKeypair) {
+        let keypair_a = ValidatorKeypair::generate("validator-a".into());
+        let keypair_b = ValidatorKeypair::generate("validator-b".into());
+        let mut validators = BTreeMap::new();
+        validators.insert(
+            "validator-a".into(),
+            ValidatorMetadata {
+                validator_id: "validator-a".into(),
+                public_key: verifying_key_to_string(keypair_a.verifying_key()),
+                anchors: vec!["anchor-a".into()],
+                joined_at: chrono::Utc::now(),
+                status: ValidatorStatus::Active,
+                performance: ValidatorPerformance {
+                    uptime_bps: 10_000,
+                    missed_prevotes: 0,
+                },
+            },
+        );
+        validators.insert(
+            "validator-b".into(),
+            ValidatorMetadata {
+                validator_id: "validator-b".into(),
+                public_key: verifying_key_to_string(keypair_b.verifying_key()),
+                anchors: vec!["anchor-b".into()],
+                joined_at: chrono::Utc::now(),
+                status: ValidatorStatus::Active,
+                performance: ValidatorPerformance {
+                    uptime_bps: 10_000,
+                    missed_prevotes: 0,
+                },
+            },
+        );
+        (
+            ValidatorSetSnapshot {
+                height: 10,
+                validators,
+                quorum_bps: 6_667,
+                epoch_state: EpochState {
+                    epoch: 0,
+                    epoch_length_blocks: 100,
+                    pending_replacements: Vec::new(),
+                    manifest_digest: "manifest-digest".into(),
+                    last_seed: "genesis".into(),
+                },
+            },
+            keypair_a,
+            keypair_b,
+        )
+    }
+
+    fn vote_for(proposal_id: &str, validator: &str, choice: VoteChoice) -> GovernanceVote {
+        GovernanceVote {
+            proposal_id: proposal_id.to_string(),
+            validator: validator.to_string(),
+            vote: choice,
+            signature: String::new(),
+            cast_at: chrono::Utc::now(),
+        }
+    }
+
+    fn sign_vote(vote: &mut GovernanceVote, keypair: &ValidatorKeypair) {
+        let message = governance_vote_message(vote);
+        let signature = sign_message(keypair, message.as_bytes());
+        vote.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
+    }
+
+    #[test]
+    fn cast_vote_accepts_valid_ed25519_signature() {
+        let (snapshot, keypair_a, _) = snapshot_with_signing_keys();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        sign_vote(&mut vote, &keypair_a);
+
+        engine()
+            .cast_vote(&snapshot, vote)
+            .expect("valid vote signature should be accepted");
+    }
+
+    #[test]
+    fn cast_vote_rejects_tampered_vote() {
+        let (snapshot, keypair_a, _) = snapshot_with_signing_keys();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        sign_vote(&mut vote, &keypair_a);
+        vote.vote = VoteChoice::No;
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("tampered vote must be rejected");
+        assert!(err
+            .to_string()
+            .contains("vote signature verification failed"));
+    }
+
+    #[test]
+    fn cast_vote_rejects_signature_from_another_validator() {
+        let (snapshot, keypair_a, keypair_b) = snapshot_with_signing_keys();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Abstain);
+        sign_vote(&mut vote, &keypair_b);
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("vote signed by another validator must be rejected");
+        assert!(err
+            .to_string()
+            .contains("vote signature verification failed"));
+    }
+
+    #[test]
+    fn cast_vote_rejects_hybrid_signature_without_hybrid_validator_keys() {
+        let (snapshot, _, _) = snapshot_with_signing_keys();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        vote.signature = format!("hybrid-ed25519-mldsa65:{}", "00".repeat(3373));
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("hybrid votes need hybrid validator keys");
+        assert!(err.to_string().contains("hybrid validator keys"));
+    }
+
+    #[test]
+    fn cast_vote_rejects_unknown_signature_scheme() {
+        let (snapshot, _, _) = snapshot_with_signing_keys();
+        let mut vote = vote_for("proposal-1", "validator-a", VoteChoice::Yes);
+        vote.signature = format!("rsa-3072:{}", "00".repeat(64));
+
+        let err = engine()
+            .cast_vote(&snapshot, vote)
+            .expect_err("unknown scheme labels must fail closed");
+        assert!(err
+            .to_string()
+            .contains("unsupported signature scheme label"));
     }
 
     #[test]

@@ -1,4 +1,6 @@
-use citizen_types::{Block, BlockHeader, CommitProof, LedgerEntry, ProtocolError, ValidatorId};
+use citizen_types::{
+    Block, BlockHeader, CommitProof, GovernanceVote, LedgerEntry, ProtocolError, ValidatorId,
+};
 use ed25519_dalek::{
     Signature, Signer, SigningKey, VerifyingKey, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH,
 };
@@ -229,6 +231,17 @@ pub fn entry_signing_message(entry: &LedgerEntry) -> String {
         "payload": entry.payload,
         "author": entry.author,
         "timestamp": entry.timestamp,
+    }))
+}
+
+pub const VOTE_SIGNING_DOMAIN_V2: &str = "citizen.vote.v1";
+
+pub fn governance_vote_message(vote: &GovernanceVote) -> String {
+    canonical_json(&serde_json::json!({
+        "proposal_id": vote.proposal_id,
+        "validator": vote.validator,
+        "vote": vote.vote,
+        "cast_at": vote.cast_at,
     }))
 }
 
@@ -637,5 +650,22 @@ mod tests {
             entry_signing_message(&entry),
             "entry signing message must be deterministic"
         );
+    }
+
+    #[test]
+    fn governance_vote_message_is_canonical() {
+        let vote: GovernanceVote = serde_json::from_value(serde_json::json!({
+            "proposal_id": "proposal-1",
+            "validator": "validator-alpha",
+            "vote": "Yes",
+            "signature": "ed25519:ff",
+            "cast_at": "2025-01-15T12:00:00Z"
+        }))
+        .expect("vote fixture");
+        let message = governance_vote_message(&vote);
+        assert!(message.contains("\"proposal_id\":\"proposal-1\""));
+        assert!(message.contains("\"validator\":\"validator-alpha\""));
+        assert!(message.contains("\"vote\":\"Yes\""));
+        assert_eq!(message, governance_vote_message(&vote));
     }
 }
