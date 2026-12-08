@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 pub const HYBRID_SIGNATURE_SCHEME_LABEL: &str = "hybrid-ed25519-mldsa65";
 pub const HYBRID_SIGNATURE_DOMAIN: &str = "citizen.sig.v1";
+pub const PREVOTE_SIGNING_DOMAIN: &str = "citizen.prevote.v1";
+pub const COMMIT_PROOF_SIGNING_DOMAIN: &str = "citizen.commit.v1";
 pub const ED25519_SEED_BYTES: usize = 32;
 pub const MLDSA65_SEED_BYTES: usize = 32;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
@@ -193,6 +195,23 @@ impl HybridVerifyingKey {
         })?;
         Self::from_public_key_hex(encoded)
     }
+}
+
+pub fn prevote_signing_message(height: u64, block_hash: &str, validator_id: &str) -> String {
+    serde_json::json!({
+        "block_hash": block_hash,
+        "height": height,
+        "validator_id": validator_id,
+    })
+    .to_string()
+}
+
+pub fn commit_proof_signing_message(height: u64, block_hash: &str) -> String {
+    serde_json::json!({
+        "block_hash": block_hash,
+        "height": height,
+    })
+    .to_string()
 }
 
 pub fn hybrid_signing_preimage(domain: &str, message: &[u8]) -> Vec<u8> {
@@ -392,6 +411,55 @@ mod tests {
             &signature
         )
         .is_err());
+    }
+
+    #[test]
+    fn consensus_message_builders_are_canonical() {
+        assert_eq!(
+            prevote_signing_message(42, "sha256:abc", "validator-alpha"),
+            "{\"block_hash\":\"sha256:abc\",\"height\":42,\"validator_id\":\"validator-alpha\"}"
+        );
+        assert_eq!(
+            commit_proof_signing_message(42, "sha256:abc"),
+            "{\"block_hash\":\"sha256:abc\",\"height\":42}"
+        );
+    }
+
+    #[test]
+    fn hybrid_signatures_cover_consensus_domains() {
+        let key = fixed_key();
+        let verifying_key = key.verifying_key();
+
+        let prevote = prevote_signing_message(7, "sha256:block", "validator-a");
+        let prevote_signature = sign_hybrid(&key, PREVOTE_SIGNING_DOMAIN, prevote.as_bytes());
+        verify_hybrid(
+            &verifying_key,
+            PREVOTE_SIGNING_DOMAIN,
+            prevote.as_bytes(),
+            &prevote_signature,
+        )
+        .expect("prevote signature verifies");
+        assert!(
+            verify_hybrid(
+                &verifying_key,
+                COMMIT_PROOF_SIGNING_DOMAIN,
+                prevote.as_bytes(),
+                &prevote_signature
+            )
+            .is_err(),
+            "prevote signatures must not verify as commit proofs"
+        );
+
+        let commit = commit_proof_signing_message(7, "sha256:block");
+        let commit_signature =
+            sign_hybrid(&key, COMMIT_PROOF_SIGNING_DOMAIN, commit.as_bytes());
+        verify_hybrid(
+            &verifying_key,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            commit.as_bytes(),
+            &commit_signature,
+        )
+        .expect("commit proof signature verifies");
     }
 
     #[test]

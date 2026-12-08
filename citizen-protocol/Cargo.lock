@@ -960,6 +960,7 @@ dependencies = [
 name = "citizen-validator-keygen"
 version = "0.1.0"
 dependencies = [
+ "citizen-pqsign",
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",

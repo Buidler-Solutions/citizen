@@ -71,6 +71,25 @@ And optionally writes JSON at `--output-json` (owner-only permissions on Unix).
 
 > Keep `signing_key_hex` secret and never commit generated key files.
 
+### 4B) Generate hybrid Ed25519 plus ML-DSA-65 validator key material
+
+Pass `--scheme hybrid-ed25519-mldsa65` to generate composite validator keys:
+
+```bash
+cargo run -p citizen-validator-keygen -- --validator-id validator-alpha \
+  --scheme hybrid-ed25519-mldsa65 --output-json ./validator-alpha-keys.json
+```
+
+The command prints and writes the Ed25519 material as before plus:
+
+- `signing_scheme` (`hybrid-ed25519-mldsa65`)
+- `mldsa_signing_key_hex` (32-byte ML-DSA-65 seed, keep secret)
+- `mldsa_public_key_hex` (1952-byte public key)
+- `hybrid_public_key_hex` (concatenated Ed25519 plus ML-DSA-65 public key)
+- `hybrid_did` (`did:key:hybrid-ed25519-mldsa65:...`)
+
+Entries and namespaces that require hybrid signatures use the hybrid DID as the author and the composite signature format documented in `docs/PQ_WASM_MODULE.md` and the `citizen-pqsign` crate. The node does not yet consume `signing_scheme` or `mldsa_signing_key_hex` at startup; validator-side hybrid signing lands with the consensus wiring, so keep the generated material in your secure store until that ships. Ed25519 keys generated without `--scheme` remain valid.
+
 ---
 
 Generate a validator private key PEM:
