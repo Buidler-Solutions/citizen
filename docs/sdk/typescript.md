@@ -1,17 +1,17 @@
 # TypeScript SDK
 
-The Citizen TypeScript SDK (`@greenarmor/citizen-sdk`) provides builder-facing integration for applications interacting with the Citizen protocol.
+The Citizen TypeScript SDK (`@citizen-protocol/typescript-sdk`) provides builder-facing integration for applications interacting with the Citizen protocol.
 
 ## Installation
 
 ```bash
-npm install @greenarmor/citizen-sdk
+npm install @citizen-protocol/typescript-sdk
 ```
 
 ## Quick Start
 
 ```typescript
-import { CitizenClient } from '@greenarmor/citizen-sdk';
+import { CitizenClient } from '@citizen-protocol/typescript-sdk';
 
 const client = new CitizenClient({
   network: 'testnet',
@@ -108,7 +108,7 @@ import type {
   NamespaceConfig,
   Proposal,
   NetworkId,
-} from '@greenarmor/citizen-sdk';
+} from '@citizen-protocol/typescript-sdk';
 ```
 
 ## Build

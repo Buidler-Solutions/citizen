@@ -4,13 +4,13 @@ The Citizen project maintains formal security policies covering backup, disaster
 
 ## Policy Documents
 
-### [Backup Policy](https://github.com/greenarmor/citizen/blob/main/security/backup-policy.md)
+### [Backup Policy](https://github.com/Buidler-Solutions/citizen/blob/main/security/backup-policy.md)
 Defines backup procedures, frequency, verification, and retention for protocol data and wallet backups.
 
-### [Disaster Recovery](https://github.com/greenarmor/citizen/blob/main/security/disaster-recovery.md)
+### [Disaster Recovery](https://github.com/Buidler-Solutions/citizen/blob/main/security/disaster-recovery.md)
 Outlines recovery procedures for validator failures, storage corruption, network partitions, and complete network restart scenarios.
 
-### [Encryption Standard](https://github.com/greenarmor/citizen/blob/main/security/encryption-standard.md)
+### [Encryption Standard](https://github.com/Buidler-Solutions/citizen/blob/main/security/encryption-standard.md)
 Specifies the cryptographic algorithms, key sizes, and protocols used throughout the system:
 
 | Use Case | Algorithm |
@@ -32,7 +32,7 @@ Key management follows these principles:
 - **Wallet mnemonics** - stored in platform secure storage, never in plaintext
 - **Backup vault keys** - derived from user password via PBKDF2, never stored
 
-### [Incident Response](https://github.com/greenarmor/citizen/blob/main/security/incident-response.md)
+### [Incident Response](https://github.com/Buidler-Solutions/citizen/blob/main/security/incident-response.md)
 Defines the incident response process for security events including:
 
 - Vulnerability disclosure procedures

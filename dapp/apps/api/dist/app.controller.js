@@ -46,6 +46,12 @@ let AppController = class AppController {
     submitArticle(body) {
         return this.appService.submitSignedArticle(body.challengeId, body.signature);
     }
+    createAuthChallenge(body) {
+        return this.appService.createWalletAuthChallenge(body.wallet, body.domain, body.uri, body.network);
+    }
+    verifyAuthChallenge(body) {
+        return this.appService.verifyWalletAuthChallenge(body.challengeId, body.wallet, body.signature);
+    }
 };
 exports.AppController = AppController;
 __decorate([
@@ -98,6 +104,20 @@ __decorate([
     __metadata("design:paramtypes", [Object]),
     __metadata("design:returntype", void 0)
 ], AppController.prototype, "submitArticle", null);
+__decorate([
+    (0, common_1.Post)("/auth/challenge"),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], AppController.prototype, "createAuthChallenge", null);
+__decorate([
+    (0, common_1.Post)("/auth/verify"),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], AppController.prototype, "verifyAuthChallenge", null);
 exports.AppController = AppController = __decorate([
     (0, common_1.Controller)(),
     __metadata("design:paramtypes", [app_service_1.AppService])

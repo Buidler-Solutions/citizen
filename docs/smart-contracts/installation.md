@@ -30,7 +30,7 @@ rustup target list --installed | grep wasm32
 You need a running Citizen node to deploy and test contracts. See the [Node Operators guide](../node-operators/running-a-node.md) for full instructions, or use the local stack:
 
 ```bash
-git clone https://github.com/greenarmor/citizen.git
+git clone https://github.com/Buidler-Solutions/citizen.git
 cd citizen
 bash scripts/start-local-stack.sh
 ```

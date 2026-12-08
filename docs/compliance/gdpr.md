@@ -10,12 +10,12 @@ The project uses the **GESF (Governance Evidence & Security Framework)** for aut
 
 | Document | Purpose |
 |----------|---------|
-| [Data Inventory](https://github.com/greenarmor/citizen/blob/main/compliance/data-inventory.md) | Categories of personal data processed |
-| [Processing Records (ROPA)](https://github.com/greenarmor/citizen/blob/main/compliance/processing-records.md) | Article 30 records of processing activities |
-| [Privacy Impact Assessment](https://github.com/greenarmor/citizen/blob/main/compliance/privacy-impact-assessment.md) | DPIA for data protection risk assessment |
-| [Risk Register](https://github.com/greenarmor/citizen/blob/main/compliance/risk-register.md) | Identified risks and mitigation measures |
-| [Retention Policy](https://github.com/greenarmor/citizen/blob/main/compliance/retention-policy.md) | Data retention periods per category |
-| [Access Control Matrix](https://github.com/greenarmor/citizen/blob/main/compliance/access-control-matrix.md) | Role-based access controls |
+| [Data Inventory](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/data-inventory.md) | Categories of personal data processed |
+| [Processing Records (ROPA)](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/processing-records.md) | Article 30 records of processing activities |
+| [Privacy Impact Assessment](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/privacy-impact-assessment.md) | DPIA for data protection risk assessment |
+| [Risk Register](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/risk-register.md) | Identified risks and mitigation measures |
+| [Retention Policy](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/retention-policy.md) | Data retention periods per category |
+| [Access Control Matrix](https://github.com/Buidler-Solutions/citizen/blob/main/compliance/access-control-matrix.md) | Role-based access controls |
 
 ## Privacy by Design
 

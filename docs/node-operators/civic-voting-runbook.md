@@ -1,6 +1,6 @@
 # Civic Voting Operator Runbook
 
-This page covers the operational essentials for running elections on Citizen Protocol. For the full detailed runbook with curl examples, troubleshooting, and audit procedures, see **[CIVIC_VOTING_OPERATOR_RUNBOOK.md](https://github.com/greenarmor/citizen/blob/main/citizen-protocol/docs/CIVIC_VOTING_OPERATOR_RUNBOOK.md)** in the protocol repository.
+This page covers the operational essentials for running elections on Citizen Protocol. For the full detailed runbook with curl examples, troubleshooting, and audit procedures, see **[CIVIC_VOTING_OPERATOR_RUNBOOK.md](https://github.com/Buidler-Solutions/citizen/blob/main/citizen-protocol/docs/CIVIC_VOTING_OPERATOR_RUNBOOK.md)** in the protocol repository.
 
 ## Quick Reference
 

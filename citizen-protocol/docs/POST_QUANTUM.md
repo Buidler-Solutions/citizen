@@ -131,7 +131,6 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
-- Hybrid multisig co-signatures in the API envelope path verify Ed25519 only; single-signer envelopes already reach hybrid ledger verification.
 - The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
 - Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.

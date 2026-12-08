@@ -79,7 +79,7 @@ Open `http://localhost:5173` to browse blocks, entries, and receipts.
 ## Using the TypeScript SDK
 
 ```typescript
-import { CitizenClient } from '@greenarmor/citizen-sdk';
+import { CitizenClient } from '@citizen-protocol/typescript-sdk';
 
 const client = new CitizenClient({
   network: 'localnet',

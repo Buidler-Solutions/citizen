@@ -116,11 +116,11 @@ class WalletConnectService {
       metadata: const PairingMetadata(
         name: 'Citizen Wallet',
         description: 'Citizen Protocol mobile wallet',
-        url: 'https://greenarmor.github.io/citizen/',
-        icons: ['https://greenarmor.github.io/citizen/icons/icon-192.png'],
+        url: 'https://Buidler-Solutions.github.io/citizen/',
+        icons: ['https://Buidler-Solutions.github.io/citizen/icons/icon-192.png'],
         redirect: Redirect(
           native: 'citizenwallet://',
-          universal: 'https://greenarmor.github.io/citizen/',
+          universal: 'https://Buidler-Solutions.github.io/citizen/',
         ),
       ),
     );
