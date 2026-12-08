@@ -15,6 +15,11 @@
       "types": "./dist/esm/pqkem.d.ts",
       "import": "./dist/esm/pqkem.js",
       "default": "./dist/esm/pqkem.js"
+    },
+    "./pqsign": {
+      "types": "./dist/esm/pqsign.d.ts",
+      "import": "./dist/esm/pqsign.js",
+      "default": "./dist/esm/pqsign.js"
     }
   },
   "engines": {
@@ -38,7 +43,8 @@
     "example:build": "tsc -p tsconfig.examples.json",
     "changelog:generate": "node scripts/generate_changelog.mjs",
     "changelog:check": "node scripts/generate_changelog.mjs --check",
-    "interop:pqkem": "npm run build && node scripts/pqkem_interop_e2e.mjs"
+    "interop:pqkem": "npm run build && node scripts/pqkem_interop_e2e.mjs",
+    "interop:pqsign": "npm run build && node scripts/pqsign_interop_e2e.mjs"
   },
   "license": "Apache-2.0",
   "types": "dist/esm/index.d.ts",

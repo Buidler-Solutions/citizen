@@ -15,6 +15,7 @@ citizen-types = { path = "../types", optional = true }
 ml-dsa = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
+serde_json = { workspace = true }
 rand = { workspace = true, optional = true }
 zeroize = { workspace = true }
 

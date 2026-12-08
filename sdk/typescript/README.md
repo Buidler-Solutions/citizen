@@ -159,6 +159,10 @@ const submission = await client.submitTransaction({
 `Ed25519Signer.sign` returns the signature as `ed25519:<hex>`: the signature scheme label followed by the hex-encoded Ed25519 signature bytes. Nodes accept this scheme-prefixed form as well as legacy bare-hex signatures.
 
 
+## Hybrid signatures (`/pqsign` subpath)
+
+`@citizen-protocol/typescript-sdk/pqsign` provides the composite Ed25519 plus ML-DSA-65 signatures from the protocol: `signHybrid`, `verifyHybrid`, `hybridKeyringFromSeeds`, and `hybridPublicKeys` (including `did:key:hybrid-ed25519-mldsa65` identifiers). The signed preimage binds the caller domain and the scheme label, the wire format is `hybrid-ed25519-mldsa65:<hex>`, and signatures interoperate with the Rust implementation in both directions. ML-DSA signing here uses the hedged FIPS 204 variant, so signatures are randomized; verification accepts hedged and deterministic signatures. The subpath is ESM-only and excluded from the CommonJS build.
+
 ## Cross-implementation hybrid wrap check
 
 `npm run interop:pqkem` builds the SDK and then drives the Rust wallet interop binary in both directions: TypeScript wraps a DEK that Rust unwraps, and Rust wraps a DEK that TypeScript unwraps. It needs a Rust toolchain and runs in the `pqkem-interop` CI job.
