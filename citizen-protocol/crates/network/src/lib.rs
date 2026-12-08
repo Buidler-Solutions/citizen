@@ -29,18 +29,108 @@ use libp2p::{
 };
 use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, ServerConfig};
 use rcgen::generate_simple_self_signed;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::fs;
 use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
+
+/// Used only when `quic_tls` is not configured. Every node generates its own
+/// self-signed certificate at startup, so certificate pinning cannot work
+/// without a shared CA. Peer identity is still authenticated cryptographically
+/// by the admission handshake, which is the real gate.
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicTlsConfig {
     pub cert_chain_path: PathBuf,
     pub private_key_path: PathBuf,
     pub ca_cert_path: PathBuf,
+}
+
+/// Per-peer delivery health. Prevents paying a full connection timeout for peers
+/// that are unreachable (WAN flap, host down, network partition).
+#[derive(Clone, Debug, Default)]
+struct PeerStatus {
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerHealthSnapshot {
+    pub validator_id: ValidatorId,
+    pub consecutive_failures: u32,
+    pub in_backoff: bool,
+    pub backoff_remaining_ms: u64,
+    pub last_error: Option<String>,
+}
+
+/// Upper bound on how long a single peer may hold up one broadcast.
+const BROADCAST_PEER_TIMEOUT: StdDuration = StdDuration::from_millis(1_500);
+
+/// A peer we have not heard from for this long is treated as restarted or dead,
+/// so any cached outbound QUIC connection to it is dropped and redialled. QUIC
+/// otherwise keeps writing into a zombie connection until its idle timeout.
+const PEER_SILENCE_TIMEOUT: StdDuration = StdDuration::from_secs(3);
+const PEER_BACKOFF_BASE: StdDuration = StdDuration::from_secs(2);
+const PEER_BACKOFF_MAX: StdDuration = StdDuration::from_secs(10);
+
+fn peer_backoff(failures: u32) -> StdDuration {
+    let shift = failures.saturating_sub(1).min(4);
+    PEER_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(PEER_BACKOFF_MAX)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,9 +175,19 @@ struct HandshakeSigningPayload<'a> {
     psk_proof: &'a Option<String>,
 }
 
+/// What a peer is allowed to do after a successful handshake. Observers hold a
+/// read-only copy of the chain: they may pull blocks but never vote, propose or
+/// write entries, and they carry no weight in quorum arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerRole {
+    Validator,
+    Observer,
+}
+
 #[derive(Clone)]
 pub struct AdmissionControl {
     allowed: Arc<RwLock<HashMap<ValidatorId, String>>>,
+    observers: Arc<RwLock<HashMap<ValidatorId, String>>>,
     rotation_interval: StdDuration,
     current_epoch: Arc<RwLock<u64>>,
     last_rotation: Arc<RwLock<Instant>>,
@@ -145,6 +245,7 @@ impl AdmissionControl {
     ) -> Self {
         Self {
             allowed: Arc::new(RwLock::new(allowed)),
+            observers: Arc::new(RwLock::new(HashMap::new())),
             rotation_interval,
             current_epoch: Arc::new(RwLock::new(0)),
             last_rotation: Arc::new(RwLock::new(Instant::now())),
@@ -173,14 +274,65 @@ impl AdmissionControl {
         &self,
         handshake: &PeerHandshake,
     ) -> std::result::Result<(), AdmissionRejectionReason> {
-        let allowed = self.allowed.read().await;
-        let Some(expected_key) = allowed.get(&handshake.validator_id) else {
-            return Err(self.reject(AdmissionRejectionReason::UnknownValidator));
-        };
-        if expected_key != &handshake.public_key {
-            return Err(self.reject(AdmissionRejectionReason::PublicKeyMismatch));
-        }
+        self.check_handshake_role(handshake).await.map(|_| ())
+    }
 
+    /// Resolve the peer role from the receiver's own allowlists, then run the
+    /// shared identity checks. The role is never taken from the sender, so a
+    /// peer cannot claim validator rights.
+    pub async fn check_handshake_role(
+        &self,
+        handshake: &PeerHandshake,
+    ) -> std::result::Result<PeerRole, AdmissionRejectionReason> {
+        let role = {
+            let allowed = self.allowed.read().await;
+            match allowed.get(&handshake.validator_id) {
+                Some(expected_key) => {
+                    if expected_key != &handshake.public_key {
+                        return Err(self.reject(AdmissionRejectionReason::PublicKeyMismatch));
+                    }
+                    PeerRole::Validator
+                }
+                None => {
+                    drop(allowed);
+                    let observers = self.observers.read().await;
+                    match observers.get(&handshake.validator_id) {
+                        Some(expected_key) => {
+                            if expected_key != &handshake.public_key {
+                                return Err(
+                                    self.reject(AdmissionRejectionReason::PublicKeyMismatch)
+                                );
+                            }
+                            PeerRole::Observer
+                        }
+                        None => {
+                            return Err(
+                                self.reject(AdmissionRejectionReason::UnknownValidator)
+                            )
+                        }
+                    }
+                }
+            }
+        };
+
+        self.check_identity_and_proof(handshake).await?;
+        Ok(role)
+    }
+
+    pub async fn is_validator(&self, validator_id: &str) -> bool {
+        self.allowed.read().await.contains_key(validator_id)
+    }
+
+    pub async fn update_observers(&self, observers: HashMap<ValidatorId, String>) {
+        let mut guard = self.observers.write().await;
+        guard.clear();
+        guard.extend(observers);
+    }
+
+    async fn check_identity_and_proof(
+        &self,
+        handshake: &PeerHandshake,
+    ) -> std::result::Result<(), AdmissionRejectionReason> {
         let epoch = self.current_epoch.read().await;
         if handshake.key_epoch < *epoch {
             return Err(self.reject(AdmissionRejectionReason::StaleKeyEpoch));
@@ -709,6 +861,8 @@ pub struct QuicNetwork {
     local_public_key: String,
     local_signing_key: Option<Arc<SigningKey>>,
     connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, quinn::Connection>>>,
+    peer_health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
+    peer_last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
 }
 
 impl QuicNetwork {
@@ -721,6 +875,7 @@ impl QuicNetwork {
         local_signing_key: Option<Arc<SigningKey>>,
         tls_config: Option<QuicTlsConfig>,
     ) -> Result<Self> {
+        let tls_config_configured = tls_config.is_some();
         let (certificate_chain, private_key, root_certs) = if let Some(config) = tls_config {
             let certificate_chain = vec![load_certificate(&config.cert_chain_path)?];
             let private_key = load_private_key(&config.private_key_path)?;
@@ -754,10 +909,20 @@ impl QuicNetwork {
         server_config.transport_config(Arc::clone(&transport));
         let endpoint =
             Endpoint::server(server_config, bind_addr).map_err(ProtocolError::storage)?;
-        let mut roots = RootCertStore::empty();
-        let _ = roots.add_parsable_certificates(root_certs);
-        let mut client_cfg =
-            ClientConfig::with_root_certificates(roots.into()).map_err(ProtocolError::storage)?;
+        let mut client_cfg = if tls_config_configured {
+            let mut roots = RootCertStore::empty();
+            let _ = roots.add_parsable_certificates(root_certs);
+            ClientConfig::with_root_certificates(roots.into()).map_err(ProtocolError::storage)?
+        } else {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let rustls_client = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+                .with_no_client_auth();
+            let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_client)
+                .map_err(ProtocolError::storage)?;
+            ClientConfig::new(Arc::new(quic_crypto))
+        };
         client_cfg.transport_config(Arc::clone(&transport));
 
         let (tx, _) = broadcast::channel(1024);
@@ -771,13 +936,22 @@ impl QuicNetwork {
             local_public_key,
             local_signing_key,
             connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            peer_health: Arc::new(RwLock::new(HashMap::new())),
+            peer_last_inbound: Arc::new(RwLock::new(HashMap::new())),
         };
         network.spawn_accept_loop();
+        network.spawn_silent_peer_reaper();
         Ok(network)
     }
 
     pub async fn update_validator_snapshot(&self, snapshot: ValidatorSetSnapshot) {
         self.admission.update_snapshot(snapshot).await;
+    }
+
+    /// Register read-only observers. They are intentionally kept out of the
+    /// validator set, so they never affect quorum.
+    pub async fn update_observer_allowlist(&self, observers: HashMap<ValidatorId, String>) {
+        self.admission.update_observers(observers).await;
     }
 
     pub async fn update_peers(&self, peer_map: HashMap<ValidatorId, SocketAddr>) {
@@ -788,6 +962,65 @@ impl QuicNetwork {
 
     pub async fn add_peer(&self, validator_id: ValidatorId, addr: SocketAddr) {
         self.peers.write().await.insert(validator_id, addr);
+    }
+
+    pub async fn peer_health_snapshot(&self) -> Vec<PeerHealthSnapshot> {
+        let now = Instant::now();
+        let health = self.peer_health.read().await;
+        let mut snapshot: Vec<PeerHealthSnapshot> = health
+            .iter()
+            .map(|(validator_id, status)| {
+                let remaining = status
+                    .backoff_until
+                    .map(|until| until.saturating_duration_since(now))
+                    .unwrap_or_default();
+                PeerHealthSnapshot {
+                    validator_id: validator_id.clone(),
+                    consecutive_failures: status.consecutive_failures,
+                    in_backoff: !remaining.is_zero(),
+                    backoff_remaining_ms: remaining.as_millis() as u64,
+                    last_error: status.last_error.clone(),
+                }
+            })
+            .collect();
+        snapshot.sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
+        snapshot
+    }
+
+    async fn record_peer_success(&self, validator: &ValidatorId) {
+        let mut health = self.peer_health.write().await;
+        match health.get_mut(validator) {
+            Some(status) if status.consecutive_failures > 0 => {
+                status.consecutive_failures = 0;
+                status.backoff_until = None;
+                status.last_error = None;
+                drop(health);
+                tracing::info!(validator = %validator, "peer reachable again, backoff cleared");
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+
+    async fn record_peer_failure(&self, validator: &ValidatorId, error: String) {
+        let (failures, backoff) = {
+            let mut health = self.peer_health.write().await;
+            let status = health.entry(validator.clone()).or_default();
+            status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+            let backoff = peer_backoff(status.consecutive_failures);
+            status.backoff_until = Some(Instant::now() + backoff);
+            status.last_error = Some(error.clone());
+            (status.consecutive_failures, backoff)
+        };
+        if failures == 1 || failures % 10 == 0 {
+            warn!(
+                validator = %validator,
+                failures,
+                backoff_ms = backoff.as_millis() as u64,
+                error = %error,
+                "peer unreachable, backing off"
+            );
+        }
     }
 
     pub async fn discover_bootstrap(&self, bootstrap_addrs: &[SocketAddr]) {
@@ -804,22 +1037,72 @@ impl QuicNetwork {
         }
     }
 
+    /// Validators exchange heartbeats continuously, so a validator that goes
+    /// quiet for `PEER_SILENCE_TIMEOUT` has almost certainly restarted or died.
+    /// Closing the cached connection makes the next send dial a fresh one
+    /// instead of writing into a zombie QUIC connection.
+    fn spawn_silent_peer_reaper(&self) {
+        let connections = Arc::clone(&self.connections);
+        let last_inbound = Arc::clone(&self.peer_last_inbound);
+        let admission = self.admission.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PEER_SILENCE_TIMEOUT / 3);
+            loop {
+                ticker.tick().await;
+                let now = Instant::now();
+                let silent: Vec<ValidatorId> = {
+                    let seen = last_inbound.read().await;
+                    seen.iter()
+                        .filter(|(_, at)| now.duration_since(**at) > PEER_SILENCE_TIMEOUT)
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                };
+                if silent.is_empty() {
+                    continue;
+                }
+                let mut conns = connections.lock().await;
+                for validator in silent {
+                    if !admission.is_validator(&validator).await {
+                        continue;
+                    }
+                    if let Some(conn) = conns.remove(&validator) {
+                        conn.close(0u32.into(), b"peer-silent");
+                        warn!(peer = %validator, "closing connection to silent validator");
+                    }
+                }
+            }
+        });
+    }
+
     fn spawn_accept_loop(&self) {
         let endpoint = self.endpoint.clone();
         let tx = self.subscribers.clone();
         let admission = self.admission.clone();
+        let health = Arc::clone(&self.peer_health);
+        let connections = Arc::clone(&self.connections);
+        let last_inbound = Arc::clone(&self.peer_last_inbound);
         tokio::spawn(async move {
             const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
             while let Some(connecting) = endpoint.accept().await {
                 let tx = tx.clone();
                 let admission = admission.clone();
+                let health = Arc::clone(&health);
+                let connections = Arc::clone(&connections);
+                let last_inbound = Arc::clone(&last_inbound);
                 tokio::spawn(async move {
                     match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                         Ok(Ok(conn)) => {
                             loop {
                                 match conn.accept_bi().await {
                                     Ok((send, recv)) => {
-                                        QuicNetwork::spawn_reader(tx.clone(), admission.clone(), recv);
+                                        QuicNetwork::spawn_reader(
+                                            tx.clone(),
+                                            admission.clone(),
+                                            recv,
+                                            Arc::clone(&health),
+                                            Arc::clone(&connections),
+                                            Arc::clone(&last_inbound),
+                                        );
                                         drop(send);
                                     }
                                     Err(_) => break,
@@ -840,6 +1123,9 @@ impl QuicNetwork {
         tx: broadcast::Sender<ConsensusMessage>,
         admission: Arc<AdmissionControl>,
         mut recv: RecvStream,
+        health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
+        connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, quinn::Connection>>>,
+        last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
     ) {
         tokio::spawn(async move {
             loop {
@@ -865,8 +1151,56 @@ impl QuicNetwork {
                                     ConsensusMessage::SyncResponse { .. } => "SyncResponse",
                                 };
                                 tracing::trace!(%msg_type, from = %wire.handshake.validator_id, bytes = data.len(), "quic recv");
-                                match admission.check_handshake(&wire.handshake).await {
-                                    Ok(()) => {
+                                match admission.check_handshake_role(&wire.handshake).await {
+                                    Ok(role) => {
+                                        // An authenticated inbound message proves the peer
+                                        // is reachable, so clear any outbound backoff.
+                                        let was_unreachable = {
+                                            let mut health = health.write().await;
+                                            match health.get_mut(&wire.handshake.validator_id) {
+                                                Some(status) if status.consecutive_failures > 0 => {
+                                                    status.consecutive_failures = 0;
+                                                    status.backoff_until = None;
+                                                    status.last_error = None;
+                                                    true
+                                                }
+                                                _ => false,
+                                            }
+                                        };
+                                        let was_silent = {
+                                            let mut seen = last_inbound.write().await;
+                                            let previous = seen
+                                                .insert(wire.handshake.validator_id.clone(), Instant::now());
+                                            previous
+                                                .map(|at| at.elapsed() > PEER_SILENCE_TIMEOUT)
+                                                .unwrap_or(false)
+                                        };
+                                        if was_unreachable || was_silent {
+                                            // The peer came back from an outage, so any cached
+                                            // outbound connection is stale (it usually survives
+                                            // as a zombie until the QUIC idle timeout). Drop it
+                                            // so the next send dials fresh.
+                                            if let Some(conn) = connections
+                                                .lock()
+                                                .await
+                                                .remove(&wire.handshake.validator_id)
+                                            {
+                                                conn.close(
+                                                    0u32.into(),
+                                                    b"peer-restarted",
+                                                );
+                                            }
+                                        }
+                                        if role == PeerRole::Observer
+                                            && !observer_may_send(&wire.message)
+                                        {
+                                            warn!(
+                                                validator = %wire.handshake.validator_id,
+                                                msg = msg_type,
+                                                "dropping message a read-only observer may not send"
+                                            );
+                                            continue;
+                                        }
                                         let _ = tx.send(wire.message);
                                     }
                                     Err(reason) => {
@@ -905,13 +1239,18 @@ impl QuicNetwork {
         // out of the map so we DON'T hold the mutex during open_bi/await.
         {
             let conns = self.connections.lock().await;
-            if let Some(conn) = conns.get(target).cloned() {
-                drop(conns);
-                match tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi()).await {
-                    Ok(Ok((send, recv))) => return Ok((send, recv)),
-                    Ok(Err(_)) | Err(_) => {
-                        let mut conns = self.connections.lock().await;
-                        conns.remove(target);
+            let cached = conns.get(target).cloned();
+            drop(conns);
+            if let Some(conn) = cached {
+                if conn.close_reason().is_some() {
+                    self.connections.lock().await.remove(target);
+                } else {
+                    match tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi()).await {
+                        Ok(Ok((send, recv))) => return Ok((send, recv)),
+                        Ok(Err(_)) | Err(_) => {
+                            let mut conns = self.connections.lock().await;
+                            conns.remove(target);
+                        }
                     }
                 }
             }
@@ -956,22 +1295,67 @@ fn load_private_key(path: &PathBuf) -> Result<PrivateKeyDer<'static>> {
     Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes)))
 }
 
+/// Observers are read-only replicas: they may request history, nothing else.
+fn observer_may_send(message: &ConsensusMessage) -> bool {
+    matches!(message, ConsensusMessage::SyncRequest { .. })
+}
+
 #[async_trait]
 impl Network for QuicNetwork {
     async fn broadcast(&self, message: ConsensusMessage) -> Result<()> {
         let peers = self.peers.read().await.clone();
-        let handles: Vec<_> = peers
+
+        let mut targets: Vec<ValidatorId> = Vec::with_capacity(peers.len());
+        let mut skipped = 0usize;
+        {
+            let health = self.peer_health.read().await;
+            let now = Instant::now();
+            for validator in peers.keys() {
+                let backing_off = health
+                    .get(validator)
+                    .and_then(|status| status.backoff_until)
+                    .is_some_and(|until| until > now);
+                if backing_off {
+                    skipped += 1;
+                } else {
+                    targets.push(validator.clone());
+                }
+            }
+        }
+        if skipped > 0 {
+            tracing::debug!(
+                skipped,
+                delivered = targets.len(),
+                "broadcast skipping peers in backoff"
+            );
+        }
+
+        let handles: Vec<_> = targets
             .iter()
-            .map(|(validator, _)| {
+            .map(|validator| {
                 let msg = message.clone();
                 let validator = validator.clone();
                 async move {
-                    if let Err(err) = self.unicast(&validator, msg).await {
-                        tracing::warn!(
-                            validator = %validator,
-                            error = %err,
-                            "broadcast unicast failed, continuing"
-                        );
+                    match tokio::time::timeout(
+                        BROADCAST_PEER_TIMEOUT,
+                        self.unicast(&validator, msg),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => self.record_peer_success(&validator).await,
+                        Ok(Err(err)) => {
+                            self.record_peer_failure(&validator, err.to_string()).await;
+                        }
+                        Err(_) => {
+                            self.record_peer_failure(
+                                &validator,
+                                format!(
+                                    "broadcast timed out after {} ms",
+                                    BROADCAST_PEER_TIMEOUT.as_millis()
+                                ),
+                            )
+                            .await;
+                        }
                     }
                 }
             })
@@ -1018,11 +1402,23 @@ impl Network for QuicNetwork {
         if let ConsensusMessage::NewEntry(e) = &wire.message {
             tracing::info!(to = %target, entry_id = %e.entry_id, bytes = data.len(), "quic send NewEntry");
         }
+        let msg_label = match &wire.message {
+            ConsensusMessage::Propose(_) => "Propose",
+            ConsensusMessage::PreVote { .. } => "PreVote",
+            ConsensusMessage::Commit { .. } => "Commit",
+            ConsensusMessage::Heartbeat { .. } => "Heartbeat",
+            ConsensusMessage::SyncRequest { .. } => "SyncRequest",
+            ConsensusMessage::SyncResponse { .. } => "SyncResponse",
+            ConsensusMessage::NewEntry(_) => "NewEntry",
+            _ => "other",
+        };
         let write_result = tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&data)).await;
         write_result
             .map_err(|_| ProtocolError::timeout(format!("QUIC write to {target} timed out")))?
             .map_err(ProtocolError::storage)?;
-        send.finish().map_err(ProtocolError::storage)
+        send.finish().map_err(ProtocolError::storage)?;
+        tracing::trace!(to = %target, msg = msg_label, bytes = data.len(), "quic sent");
+        Ok(())
     }
 
     async fn subscribe(&self) -> Result<mpsc::Receiver<ConsensusMessage>> {
@@ -1049,5 +1445,153 @@ impl Network for QuicNetwork {
 
     async fn update_validator_set(&self, snapshot: ValidatorSetSnapshot) {
         self.admission.update_snapshot(snapshot).await;
+    }
+}
+
+#[cfg(test)]
+mod peer_health_tests {
+    use super::*;
+    use chrono::Utc;
+    use citizen_types::{
+        EpochState, ValidatorMetadata, ValidatorPerformance, ValidatorStatus,
+    };
+    use std::collections::BTreeMap;
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn snapshot() -> ValidatorSetSnapshot {
+        let mut validators = BTreeMap::new();
+        for (id, seed) in [("self", 1u8), ("dead-peer", 2u8)] {
+            let key = signing_key(seed);
+            validators.insert(
+                id.to_string(),
+                ValidatorMetadata {
+                    validator_id: id.to_string(),
+                    public_key: hex::encode(key.verifying_key().to_bytes()),
+                    anchors: vec!["test".into()],
+                    joined_at: Utc::now(),
+                    status: ValidatorStatus::Active,
+                    performance: ValidatorPerformance {
+                        uptime_bps: 10_000,
+                        missed_prevotes: 0,
+                    },
+                },
+            );
+        }
+        ValidatorSetSnapshot {
+            height: 1,
+            validators,
+            quorum_bps: 6667,
+            epoch_state: EpochState {
+                epoch: 0,
+                epoch_length_blocks: 100,
+                pending_replacements: Vec::new(),
+                manifest_digest: "manifest".into(),
+                last_seed: "genesis".into(),
+            },
+        }
+    }
+
+    fn test_identity() -> HandshakeIdentity {
+        HandshakeIdentity {
+            network_id: "citizen-testnet".into(),
+            genesis_hash: "genesis-hash".into(),
+            manifest_digest: "manifest".into(),
+            startup_secret: None,
+            max_clock_skew: StdDuration::from_secs(30),
+        }
+    }
+
+    fn network_with_unreachable_peer() -> QuicNetwork {
+        let admission = Arc::new(AdmissionControl::from_snapshot(
+            snapshot(),
+            StdDuration::from_secs(3600),
+            test_identity(),
+        ));
+        let mut peers = HashMap::new();
+        peers.insert(
+            "dead-peer".to_string(),
+            "127.0.0.1:1".parse().expect("valid address"),
+        );
+        QuicNetwork::new(
+            "127.0.0.1:0".parse().expect("valid bind address"),
+            peers,
+            admission,
+            "self".to_string(),
+            hex::encode(signing_key(1).verifying_key().to_bytes()),
+            None,
+            None,
+        )
+        .expect("network should start")
+    }
+
+    #[tokio::test]
+    async fn broadcast_records_failure_and_backs_off() {
+        let network = network_with_unreachable_peer();
+
+        network
+            .broadcast(ConsensusMessage::Heartbeat {
+                validator: "self".to_string(),
+                observed_height: 0,
+            })
+            .await
+            .expect("broadcast should not fail");
+
+        let health = network.peer_health_snapshot().await;
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].validator_id, "dead-peer");
+        assert_eq!(health[0].consecutive_failures, 1);
+        assert!(health[0].in_backoff);
+        assert!(health[0].last_error.is_some());
+
+        // The peer is now in backoff, so the next broadcast skips it entirely
+        // instead of paying another connection timeout.
+        let started = Instant::now();
+        network
+            .broadcast(ConsensusMessage::Heartbeat {
+                validator: "self".to_string(),
+                observed_height: 1,
+            })
+            .await
+            .expect("broadcast should not fail");
+        assert!(
+            started.elapsed() < BROADCAST_PEER_TIMEOUT,
+            "broadcast waited for a peer that is in backoff"
+        );
+        assert_eq!(
+            network.peer_health_snapshot().await[0].consecutive_failures,
+            1
+        );
+    }
+
+    #[test]
+    fn observers_may_only_request_blocks() {
+        assert!(observer_may_send(&ConsensusMessage::SyncRequest {
+            requester: "observer".to_string(),
+            from_height: 1,
+            to_height: 10,
+        }));
+        assert!(!observer_may_send(&ConsensusMessage::Heartbeat {
+            validator: "observer".to_string(),
+            observed_height: 3,
+        }));
+        assert!(!observer_may_send(&ConsensusMessage::PreVote {
+            height: 1,
+            validator: "observer".to_string(),
+            hash: "h".to_string(),
+            signature: "s".to_string(),
+        }));
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(peer_backoff(1), StdDuration::from_secs(2));
+        assert_eq!(peer_backoff(2), StdDuration::from_secs(4));
+        assert_eq!(peer_backoff(3), StdDuration::from_secs(8));
+        assert_eq!(peer_backoff(4), PEER_BACKOFF_MAX);
+        assert_eq!(peer_backoff(50), PEER_BACKOFF_MAX);
+        assert!(PEER_BACKOFF_MAX <= StdDuration::from_secs(10));
     }
 }

@@ -22,6 +22,13 @@ struct HandshakeSigningPayload<'a> {
     psk_proof: &'a Option<String>,
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+}
+
 fn validator_signing_keys() -> HashMap<String, SigningKey> {
     let mut validators = HashMap::new();
     validators.insert(
@@ -718,4 +725,104 @@ async fn identity_transition_rejects_pre_transition_handshake_tuple() {
             .get("network_identity_mismatch"),
         Some(&1)
     );
+}
+
+#[tokio::test]
+async fn observer_handshake_resolves_to_read_only_role() {
+    let keys = validator_signing_keys();
+    let admission = AdmissionControl::from_snapshot(
+        build_snapshot(&keys),
+        Duration::from_secs(1),
+        test_identity(None),
+    );
+
+    let observer_key = SigningKey::from_bytes(&[9u8; 32]);
+    let observer_public_key = hex::encode(observer_key.verifying_key().to_bytes());
+    admission
+        .update_observers(HashMap::from([(
+            "observer.a".to_string(),
+            observer_public_key.clone(),
+        )]))
+        .await;
+
+    let handshake = handshake_with_overrides(
+        "observer.a",
+        &observer_public_key,
+        &observer_key,
+        "citizen-localnet",
+        "genesis-hash",
+        "manifest-digest",
+        7,
+        now_ms(),
+        None,
+    );
+
+    let role = admission
+        .check_handshake_role(&handshake)
+        .await
+        .expect("observer handshake should be accepted");
+    assert_eq!(role, citizen_network::PeerRole::Observer);
+
+    // Replaying the same handshake is rejected even for observers.
+    assert!(!admission.allows(&handshake).await);
+}
+
+#[tokio::test]
+async fn validator_handshake_resolves_to_validator_role() {
+    let keys = validator_signing_keys();
+    let admission = AdmissionControl::from_snapshot(
+        build_snapshot(&keys),
+        Duration::from_secs(1),
+        test_identity(None),
+    );
+    let key = keys.get("validator.a").expect("key");
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    let handshake = handshake_with_overrides(
+        "validator.a",
+        &public_key,
+        key,
+        "citizen-localnet",
+        "genesis-hash",
+        "manifest-digest",
+        11,
+        now_ms(),
+        None,
+    );
+
+    let role = admission
+        .check_handshake_role(&handshake)
+        .await
+        .expect("validator handshake should be accepted");
+    assert_eq!(role, citizen_network::PeerRole::Validator);
+}
+
+#[tokio::test]
+async fn unlisted_observer_key_is_rejected() {
+    let keys = validator_signing_keys();
+    let admission = AdmissionControl::from_snapshot(
+        build_snapshot(&keys),
+        Duration::from_secs(1),
+        test_identity(None),
+    );
+    let observer_key = SigningKey::from_bytes(&[9u8; 32]);
+    admission
+        .update_observers(HashMap::from([(
+            "observer.a".to_string(),
+            hex::encode(SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes()),
+        )]))
+        .await;
+
+    let handshake = handshake_with_overrides(
+        "observer.a",
+        &hex::encode(observer_key.verifying_key().to_bytes()),
+        &observer_key,
+        "citizen-localnet",
+        "genesis-hash",
+        "manifest-digest",
+        13,
+        now_ms(),
+        None,
+    );
+
+    assert!(!admission.allows(&handshake).await);
 }

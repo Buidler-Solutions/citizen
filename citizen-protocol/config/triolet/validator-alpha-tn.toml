@@ -7,6 +7,7 @@ api_port = 8091
 data_dir = "data/triolet-tn-alpha"
 bind_addr = "127.0.0.1:9210"
 network_key_rotation_secs = 3600
+api_offchain_encrypted_files_v1_enabled = true
 
 [namespace_rate_limits]
 "onboarding.interest" = 30
@@ -183,12 +184,49 @@ config = {}
 [[namespaces]]
 descriptor.namespace = "consent.receipt"
 descriptor.version = 1
-descriptor.rules_hash = "sha256:consent-localnet-v1"
+descriptor.rules_hash = "sha256:consent-receipt-v1"
 descriptor.governed_by = "governance.vote"
-writers = ["consent.receipt"]
+writers = []
 [[namespaces.validators]]
 name = "require_signature"
 config = {}
+[[namespaces.validators]]
+name = "allowed_actions"
+config.actions = ["CONSENT_GRANTED", "CONSENT_REVOKED"]
+
+[[namespaces]]
+descriptor.namespace = "treasure.files"
+descriptor.version = 1
+descriptor.rules_hash = "sha256:treasure-files-v1"
+descriptor.governed_by = "governance.vote"
+writers = []
+[[namespaces.validators]]
+name = "require_signature"
+config = {}
+[[namespaces.validators]]
+name = "offchain_encrypted_file_policy"
+config.enabled = true
+config.max_file_size_bytes = 1048576
+config.allowed_mime_types = ["application/octet-stream", "text/plain", "application/json"]
+config.allowed_encryption_modes = ["aes-gcm-256"]
+config.allowed_actions = ["ENCRYPTED_FILE_COMMIT", "ENCRYPTED_FILE_REVOKE"]
+
+[[namespaces]]
+descriptor.namespace = "certificates.files"
+descriptor.version = 1
+descriptor.rules_hash = "sha256:certificates-files-v1"
+descriptor.governed_by = "governance.vote"
+writers = []
+[[namespaces.validators]]
+name = "require_signature"
+config = {}
+[[namespaces.validators]]
+name = "offchain_encrypted_file_policy"
+config.enabled = true
+config.max_file_size_bytes = 10485760
+config.allowed_mime_types = ["application/octet-stream", "application/pdf"]
+config.allowed_encryption_modes = ["aes-gcm-256"]
+config.allowed_actions = ["ENCRYPTED_FILE_COMMIT", "ENCRYPTED_FILE_REVOKE"]
 
 [[namespaces]]
 descriptor.namespace = "civic.proposal"

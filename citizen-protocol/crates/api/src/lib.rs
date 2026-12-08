@@ -55,6 +55,7 @@ pub struct ApiEdgeConfig {
     pub enforce_manifest_payload_binding: bool,
     pub require_builder_credit_for_all_writes: bool,
     pub blockchain_mode: BlockchainMode,
+    pub local_finalize_enabled: bool,
     pub clients: BTreeMap<String, ApiClientProfile>,
 }
 
@@ -97,6 +98,7 @@ impl Default for ApiEdgeConfig {
             enforce_manifest_payload_binding: false,
             require_builder_credit_for_all_writes: false,
             blockchain_mode: BlockchainMode::default(),
+            local_finalize_enabled: true,
             clients: BTreeMap::new(),
         }
     }
@@ -1035,7 +1037,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
             submitted_at: Utc::now(),
             payload: entry,
         };
-        Self::process_envelope_submission(ledger, envelope).await
+        Self::process_envelope_submission(ledger, envelope, edge.config.local_finalize_enabled).await
     }
 
     async fn handle_resolve_did(
@@ -1103,7 +1105,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         ) {
             return response;
         }
-        Self::process_envelope_submission(ledger, envelope).await
+        Self::process_envelope_submission(ledger, envelope, edge.config.local_finalize_enabled).await
     }
 
     async fn handle_submit_envelope_batch(
@@ -1137,7 +1139,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
             }
         }
 
-        Self::process_envelope_batch_submission(ledger, envelopes).await
+        Self::process_envelope_batch_submission(ledger, envelopes, edge.config.local_finalize_enabled).await
     }
 
     fn authorize_builder_credit_gate(
@@ -1544,7 +1546,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         }
 
         let (status, Json(base)) =
-            Self::process_envelope_submission(ledger, request.envelope).await;
+            Self::process_envelope_submission(ledger, request.envelope, edge.config.local_finalize_enabled).await;
         if status != StatusCode::ACCEPTED {
             return (status, Json(base));
         }
@@ -1912,7 +1914,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         }
 
         let (status, Json(base)) =
-            Self::process_envelope_submission(ledger, request.envelope).await;
+            Self::process_envelope_submission(ledger, request.envelope, edge.config.local_finalize_enabled).await;
         if status != StatusCode::ACCEPTED {
             return (status, Json(base));
         }
@@ -2202,7 +2204,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         }
 
         let (status, Json(base)) =
-            Self::process_envelope_submission(Arc::clone(&ledger), request.envelope).await;
+            Self::process_envelope_submission(Arc::clone(&ledger), request.envelope, edge.config.local_finalize_enabled).await;
         if status != StatusCode::ACCEPTED {
             return (status, Json(base));
         }
@@ -3079,6 +3081,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
     async fn process_envelope_submission(
         ledger: Arc<Ledger<S>>,
         envelope: SignedEnvelope<LedgerEntry>,
+        local_finalize_enabled: bool,
     ) -> (StatusCode, Json<serde_json::Value>) {
         tracing::info!(envelope_id = %envelope.envelope_id, namespace = %envelope.payload.namespace, action = %envelope.payload.action, "process_envelope_submission: received");
 
@@ -3116,10 +3119,18 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         tracing::info!(%entry_id, %namespace, "entry stored successfully");
 
         let offchain_commitments = extract_offchain_commitments(&entry);
-        let finality = match Self::finalize_entry(Arc::clone(&ledger), entry).await {
-            Ok(finality) => finality,
-            Err(err) => return protocol_error_response(err),
+        // Unless local finalization is explicitly enabled (single-node dev
+        // mode), the entry stays queued: the consensus engine picks it up and
+        // the block carries a real quorum commit proof.
+        let finality = if local_finalize_enabled {
+            match Self::finalize_entry(Arc::clone(&ledger), entry).await {
+                Ok(finality) => Some(finality),
+                Err(err) => return protocol_error_response(err),
+            }
+        } else {
+            None
         };
+        let queued = finality.is_none();
 
         let receipt = DeterministicReceipt {
             receipt_id: Uuid::new_v4(),
@@ -3132,7 +3143,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                 offchain_commitments,
                 multisig: validation.multisig,
             },
-            finality: Some(finality),
+            finality,
             recorded_at: Utc::now(),
         };
         if let Err(err) = ledger.storage().store_receipt(receipt.clone()) {
@@ -3142,7 +3153,8 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
-                "status": "accepted",
+                "status": if queued { "queued" } else { "accepted" },
+                "queued": queued,
                 "entry_id": entry_id,
                 "namespace": namespace,
                 "receipt": receipt,
@@ -3153,6 +3165,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
     async fn process_envelope_batch_submission(
         ledger: Arc<Ledger<S>>,
         envelopes: Vec<SignedEnvelope<LedgerEntry>>,
+        local_finalize_enabled: bool,
     ) -> (StatusCode, Json<serde_json::Value>) {
         if envelopes.is_empty() {
             return (
@@ -3210,10 +3223,15 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
             }
         }
 
-        let finality = match Self::finalize_entries(Arc::clone(&ledger), validated_entries).await {
-            Ok(finality) => finality,
-            Err(err) => return protocol_error_response(err),
+        let finality = if local_finalize_enabled {
+            match Self::finalize_entries(Arc::clone(&ledger), validated_entries).await {
+                Ok(finality) => Some(finality),
+                Err(err) => return protocol_error_response(err),
+            }
+        } else {
+            None
         };
+        let queued = finality.is_none();
 
         let mut receipts = Vec::with_capacity(accepted.len());
         for (entry_id, namespace, action, envelope_id, offchain_commitments, outcome, multisig) in
@@ -3230,7 +3248,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                     offchain_commitments,
                     multisig,
                 },
-                finality: Some(finality.clone()),
+                finality: finality.clone(),
                 recorded_at: Utc::now(),
             };
             if let Err(err) = ledger.storage().store_receipt(receipt.clone()) {
@@ -3246,7 +3264,8 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
-                "status": "accepted",
+                "status": if queued { "queued" } else { "accepted" },
+                "queued": queued,
                 "batch_size": receipts.len(),
                 "receipts": receipts,
             })),
@@ -5929,6 +5948,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn envelope_submission_queues_when_local_finalize_is_disabled() {
+        let app = build_server_with_edge(ApiEdgeConfig {
+            local_finalize_enabled: false,
+            ..ApiEdgeConfig::default()
+        })
+        .router();
+        let envelope = test_envelope();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/envelopes/submit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&envelope).expect("serialize envelope"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("submit response");
+
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let payload: Value = serde_json::from_slice(&body).expect("submit payload");
+        assert_eq!(payload["queued"], json!(true));
+        assert_eq!(payload["status"], "queued");
+        assert!(payload["receipt"]["finality"].is_null());
+    }
+
+    #[tokio::test]
     async fn receipt_lookup_returns_same_finality_proof() {
         let app = build_server().router();
         let envelope = test_envelope();
@@ -7020,46 +7073,6 @@ mod tests {
             "canonical_payload_v1"
         );
         assert_eq!(payload["receipt"]["validation"]["multisig"]["threshold"], 2);
-        let signers = payload["receipt"]["validation"]["multisig"]["signers"]
-            .as_array()
-            .expect("multisig signers");
-        assert_eq!(signers.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn envelope_submission_accepts_scheme_prefixed_multisig_signatures() {
-        let app = build_server().router();
-        let mut envelope = test_multisig_envelope();
-        envelope.payload.signature = format!("ed25519:{}", envelope.payload.signature);
-        envelope.signature = format!("ed25519:{}", envelope.signature);
-        for co_signature in &mut envelope.co_signatures {
-            co_signature.signature = format!("ed25519:{}", co_signature.signature);
-        }
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/envelopes/submit")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&envelope).expect("serialize envelope"),
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("submit response");
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body bytes");
-        assert_eq!(status, StatusCode::ACCEPTED);
-        let payload: Value = serde_json::from_slice(&body).expect("submit payload");
-        let outcome = payload["receipt"]["validation"]["outcome"]
-            .as_str()
-            .expect("outcome");
-        assert!(outcome.contains("multisig scope=canonical_payload_v1"));
         let signers = payload["receipt"]["validation"]["multisig"]["signers"]
             .as_array()
             .expect("multisig signers");

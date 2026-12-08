@@ -290,20 +290,35 @@ fn encode_signatures(signatures: &BTreeMap<ValidatorId, Signature>) -> String {
 }
 
 pub fn verify_commit_proof(
-    _registry: &KeyRegistry,
-    _header: &BlockHeader,
+    registry: &KeyRegistry,
+    header: &BlockHeader,
     proof: &CommitProof,
 ) -> Result<()> {
-    if proof.aggregated_signature == "local-dev-finality" {
+    // The genesis block is created unilaterally by the node that initialises the
+    // chain, so there is no validator set to sign it. Every other block must be
+    // backed by real signatures from admitted validators; there is no shortcut.
+    if header.height == 0 {
         return Ok(());
     }
-    let message = hash_block_header(_header);
+    if proof.aggregated_signature.trim().is_empty() || proof.participant_ids.is_empty() {
+        return Err(ProtocolError::ConsensusViolation(format!(
+            "block at height {} carries no commit proof",
+            header.height
+        )));
+    }
+    let message = hash_block_header(header);
     let signature_pairs = decode_signatures(&proof.aggregated_signature)?;
+    if signature_pairs.is_empty() {
+        return Err(ProtocolError::ConsensusViolation(format!(
+            "block at height {} carries an empty commit proof",
+            header.height
+        )));
+    }
     if signature_pairs.len() != proof.participant_ids.len() {
         return Err(ProtocolError::crypto("signature participant set mismatch"));
     }
     for (validator_id, signature) in signature_pairs {
-        let key = _registry
+        let key = registry
             .get(&validator_id)
             .ok_or_else(|| ProtocolError::MissingValidator(validator_id.clone()))?;
         if !verify_signature(&key, message.as_bytes(), &signature) {
@@ -379,6 +394,42 @@ mod tests {
     fn quorum_calculation_rounds_up() {
         assert_eq!(quorum_threshold(5, 6667), 4);
         assert_eq!(quorum_threshold(10, 6667), 7);
+    }
+
+    #[test]
+    fn quorum_matches_bft_threshold_at_every_size() {
+        // With 6667 bps the threshold is exactly N - f where f = floor((N-1)/3),
+        // i.e. the classic "tolerate f Byzantine validators" quorum. It must hold
+        // for a single-node chain as well as a large federation.
+        for total in 1..=40usize {
+            let f = (total - 1) / 3;
+            let expected = total - f;
+            assert_eq!(
+                quorum_threshold(total, 6667),
+                expected,
+                "quorum mismatch for {total} validators"
+            );
+        }
+
+        assert_eq!(quorum_threshold(1, 6667), 1);
+        assert_eq!(quorum_threshold(2, 6667), 2);
+        assert_eq!(quorum_threshold(3, 6667), 3);
+        assert_eq!(quorum_threshold(4, 6667), 3);
+        assert_eq!(quorum_threshold(6, 6667), 5);
+        assert_eq!(quorum_threshold(30, 6667), 21);
+    }
+
+    #[test]
+    fn quorum_never_exceeds_the_validator_set() {
+        for total in 0..=20usize {
+            for bps in [5001u32, 6667, 9000, 10_000] {
+                let quorum = quorum_threshold(total, bps);
+                assert!(
+                    quorum <= total,
+                    "quorum {quorum} exceeds validator count {total} at {bps} bps"
+                );
+            }
+        }
     }
 
     #[test]

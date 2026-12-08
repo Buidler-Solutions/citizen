@@ -34,6 +34,18 @@ pub trait LedgerStorage: Send + Sync {
     fn governance_proposals(&self) -> Result<Vec<GovernanceProposal>>;
     fn store_receipt(&self, receipt: DeterministicReceipt) -> Result<()>;
     fn get_receipt(&self, receipt_id: Uuid) -> Result<Option<DeterministicReceipt>>;
+
+    /// Record that an entry has been included in a committed block. Persisted so
+    /// a restarted node does not re-propose history it already committed.
+    fn mark_entry_included(&self, _entry_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn is_entry_included(&self, _entry_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn has_included_entries(&self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[cfg(feature = "rocksdb-backend")]
@@ -59,6 +71,7 @@ struct Inner {
     validator_sets: BTreeMap<BlockHeight, ValidatorSetSnapshot>,
     governance: BTreeMap<String, GovernanceProposal>,
     receipts: BTreeMap<Uuid, DeterministicReceipt>,
+    included_entries: std::collections::HashSet<String>,
 }
 
 impl MemoryStorage {
@@ -173,6 +186,22 @@ impl LedgerStorage for MemoryStorage {
     fn get_receipt(&self, receipt_id: Uuid) -> Result<Option<DeterministicReceipt>> {
         Ok(self.inner.read().receipts.get(&receipt_id).cloned())
     }
+
+    fn mark_entry_included(&self, entry_id: &str) -> Result<()> {
+        self.inner
+            .write()
+            .included_entries
+            .insert(entry_id.to_string());
+        Ok(())
+    }
+
+    fn is_entry_included(&self, entry_id: &str) -> Result<bool> {
+        Ok(self.inner.read().included_entries.contains(entry_id))
+    }
+
+    fn has_included_entries(&self) -> Result<bool> {
+        Ok(!self.inner.read().included_entries.is_empty())
+    }
 }
 
 #[cfg(feature = "rocksdb-backend")]
@@ -194,6 +223,8 @@ const CF_VALIDATORS: &str = "validators";
 const CF_GOVERNANCE: &str = "governance";
 #[cfg(feature = "rocksdb-backend")]
 const CF_RECEIPTS: &str = "receipts";
+#[cfg(feature = "rocksdb-backend")]
+const CF_INCLUDED: &str = "included";
 
 #[cfg(feature = "rocksdb-backend")]
 fn parse_env<T>(key: &str) -> Option<T>
@@ -278,6 +309,7 @@ impl RocksDbStorage {
             ColumnFamilyDescriptor::new(CF_VALIDATORS, Options::default()),
             ColumnFamilyDescriptor::new(CF_GOVERNANCE, Options::default()),
             ColumnFamilyDescriptor::new(CF_RECEIPTS, Options::default()),
+            ColumnFamilyDescriptor::new(CF_INCLUDED, Options::default()),
         ];
 
         let db =
@@ -487,5 +519,24 @@ impl LedgerStorage for RocksDbStorage {
 
     fn get_receipt(&self, receipt_id: Uuid) -> Result<Option<DeterministicReceipt>> {
         self.get_cf(CF_RECEIPTS, receipt_id.as_bytes())
+    }
+
+    fn mark_entry_included(&self, entry_id: &str) -> Result<()> {
+        self.put_cf(CF_INCLUDED, entry_id.as_bytes(), &true)
+    }
+
+    fn is_entry_included(&self, entry_id: &str) -> Result<bool> {
+        Ok(self
+            .get_cf::<bool>(CF_INCLUDED, entry_id.as_bytes())?
+            .unwrap_or(false))
+    }
+
+    fn has_included_entries(&self) -> Result<bool> {
+        let cf = self
+            .db
+            .cf_handle(CF_INCLUDED)
+            .ok_or_else(|| ProtocolError::storage("missing included column family"))?;
+        let mut iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        Ok(iter.next().transpose().map_err(ProtocolError::storage)?.is_some())
     }
 }

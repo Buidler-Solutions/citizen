@@ -41,6 +41,14 @@ const REPLICATED_NAMESPACES: [&str; 13] = [
     "treasure.files",
 ];
 
+/// Maximum number of blocks a peer serves for a single sync request. Catch-up
+/// continues with further requests until the node reaches the observed tip.
+pub(crate) const MAX_BLOCKS_PER_SYNC_RESPONSE: u64 = 200;
+
+mod block_sync;
+
+pub use block_sync::BlockSyncer;
+
 #[derive(Default)]
 struct PendingRound {
     proposal: Option<BlockProposal>,
@@ -191,41 +199,28 @@ where
         }
         let current_height = self.ledger.storage().latest_height()?;
         let next_height = current_height + 1;
-        // Evict rounds that can never finalize: rounds for heights at or
-        // below the finalized tip (e.g. raced by the local API submit path)
-        // and rounds stuck without quorum for many block intervals. Without
-        // this, a single failed round at next_height freezes the chain
-        // forever because try_propose refuses to re-open the height.
-        {
-            let stale_after = std::time::Duration::from_millis(
-                (self.config.read().block_time_millis as u64).saturating_mul(5).max(1_000),
-            );
-            let mut rounds = self.rounds.write();
-            let stuck: Vec<u64> = rounds
-                .iter()
-                .filter(|(h, r)| {
-                    **h <= current_height
-                        || r.created_at
-                            .map(|t| t.elapsed())
-                            .unwrap_or_default()
-                            > stale_after
-                })
-                .map(|(h, _)| *h)
-                .collect();
-            for height in stuck {
-                if let Some(round) = rounds.remove(&height) {
-                    if round.proposal.is_some() {
-                        warn!(height, "evicting stale consensus round");
-                    }
-                }
-            }
-        }
-        let leader = self.select_leader(next_height, &snapshot);
+        // Drop rounds at or below the finalized tip; they can never finalize.
+        // Rounds above the tip are kept so votes already collected for the
+        // pending proposal survive: rebuilding a proposal for the same height
+        // changes its hash (timestamp/entries), which peers correctly reject
+        // as equivocation and which previously froze the chain forever.
+        self.rounds.write().retain(|&height, _| height > current_height);
+
+        let Some(leader) = self.select_leader(next_height, &snapshot) else {
+            return Ok(());
+        };
         if leader != self.validator_id {
             return Ok(());
         }
-        if self.rounds.read().contains_key(&next_height) {
-            return Ok(());
+
+        // Re-broadcast the exact pending proposal instead of re-creating it.
+        let pending = self
+            .rounds
+            .read()
+            .get(&next_height)
+            .and_then(|round| round.proposal.clone());
+        if let Some(proposal) = pending {
+            return self.broadcast_proposal(proposal).await;
         }
         let entries = self.collect_entries().await?;
         let prev_hash = match self.ledger.storage().get_block(current_height)? {
@@ -255,11 +250,14 @@ where
         self.broadcast_proposal(proposal).await
     }
 
-    fn select_leader(&self, height: u64, snapshot: &ValidatorSetSnapshot) -> ValidatorId {
+    fn select_leader(&self, height: u64, snapshot: &ValidatorSetSnapshot) -> Option<ValidatorId> {
         let mut ids = self.active_validator_ids(snapshot);
         ids.sort();
+        if ids.is_empty() {
+            return None;
+        }
         let index = (height as usize) % ids.len();
-        ids[index].clone()
+        Some(ids[index].clone())
     }
 
     async fn broadcast_proposal(&self, proposal: BlockProposal) -> Result<()> {
@@ -305,16 +303,17 @@ where
         Ok(())
     }
 
-    fn handle_heartbeat(&self, validator: ValidatorId, observed_height: u64) {
-        let snapshot = self.validator_set.read();
-        if !snapshot
-            .validators
-            .get(&validator)
-            .is_some_and(|meta| meta.status == ValidatorStatus::Active)
-        {
+    async fn handle_heartbeat(&self, validator: ValidatorId, observed_height: u64) {
+        let is_active = {
+            let snapshot = self.validator_set.read();
+            snapshot
+                .validators
+                .get(&validator)
+                .is_some_and(|meta| meta.status == ValidatorStatus::Active)
+        };
+        if !is_active {
             return;
         }
-        drop(snapshot);
         self.liveness
             .write()
             .last_heartbeat_height
@@ -327,21 +326,9 @@ where
                 local_height = local,
                 "heartbeat reveals node is behind, requesting sync"
             );
-            let vid = self.validator_id.clone();
-            let network = Arc::clone(&self.network);
-            let target = validator.clone();
-            tokio::spawn(async move {
-                let _ = network
-                    .unicast(
-                        &target,
-                        ConsensusMessage::SyncRequest {
-                            requester: vid,
-                            from_height: local + 1,
-                            to_height: local + 100,
-                        },
-                    )
-                    .await;
-            });
+            if let Err(err) = self.request_sync_batch().await {
+                warn!(?err, "sync: heartbeat-triggered request failed");
+            }
         }
     }
 
@@ -352,7 +339,7 @@ where
                 validator,
                 observed_height,
             } => {
-                self.handle_heartbeat(validator, observed_height);
+                self.handle_heartbeat(validator, observed_height).await;
                 Ok(())
             }
             ConsensusMessage::PreVote {
@@ -489,8 +476,19 @@ where
                     entry.proposal_hash = Some(hash.clone());
                 }
                 Some(existing_hash) if existing_hash != hash => {
-                    warn!(height, proposer = %proposal.header.proposer, "ignoring conflicting proposal for round");
-                    return Ok(());
+                    if entry.prevotes.is_empty() {
+                        // We have not voted for this height yet, so adopt the
+                        // new proposal (the previous one never reached quorum).
+                        entry.proposal = Some(proposal.clone());
+                        entry.proposal_hash = Some(hash.clone());
+                    } else {
+                        warn!(
+                            height,
+                            proposer = %proposal.header.proposer,
+                            "ignoring conflicting proposal for a round we already voted in"
+                        );
+                        return Ok(());
+                    }
                 }
                 _ => {}
             }
@@ -671,7 +669,11 @@ where
             )));
         }
 
-        let expected_leader = self.select_leader(proposal.header.height, &snapshot);
+        let Some(expected_leader) = self.select_leader(proposal.header.height, &snapshot) else {
+            return Err(ProtocolError::ConsensusViolation(
+                "no active validators to elect a leader".to_string(),
+            ));
+        };
         if expected_leader != proposal.header.proposer {
             return Err(ProtocolError::ConsensusViolation(format!(
                 "unexpected proposer {}, expected {}",
@@ -739,14 +741,39 @@ where
         if self.committed.read().contains(&height) {
             return Ok(());
         }
-        // Mark entries as included
+        if block.header.height != height {
+            return Err(ProtocolError::ConsensusViolation(format!(
+                "finalize height mismatch: requested {height}, block carries {}",
+                block.header.height
+            )));
+        }
+        let latest_height = self.ledger.storage().latest_height()?;
+        if height <= latest_height {
+            // Already durable locally (e.g. delivered twice or filled by sync
+            // before the commit message arrived). Never re-apply.
+            self.committed.write().insert(height);
+            return Ok(());
+        }
+        if height != latest_height + 1 {
+            return Err(ProtocolError::ConsensusViolation(format!(
+                "cannot finalize height {height} on top of local height {latest_height}"
+            )));
+        }
+        // `apply_block` re-checks the commit proof and the prev_hash link, so a
+        // block that fails validation never mutates in-memory consensus state.
+        self.ledger.apply_block(block.clone())?;
+        // Mark entries as included, in memory and on disk, so a restart does
+        // not re-propose history the chain already committed.
         {
             let mut included = self.included_entries.write();
             for entry in &block.entries {
-                included.insert(entry.entry_id.to_string());
+                let entry_id = entry.entry_id.to_string();
+                included.insert(entry_id.clone());
+                if let Err(err) = self.ledger.storage().mark_entry_included(&entry_id) {
+                    warn!(%entry_id, ?err, "failed to persist entry inclusion");
+                }
             }
         }
-        self.ledger.apply_block(block.clone())?;
         self.record_liveness(height, &block);
         self.sync_pending_replacements(height)?;
         self.maybe_roll_epoch(height, &block).await?;
@@ -808,7 +835,7 @@ where
             return Ok(());
         }
 
-        const MAX_BLOCKS_PER_RESPONSE: u64 = 50;
+        const MAX_BLOCKS_PER_RESPONSE: u64 = MAX_BLOCKS_PER_SYNC_RESPONSE;
         let effective_to = cap.min(from_height + MAX_BLOCKS_PER_RESPONSE - 1);
 
         let mut blocks = Vec::new();
@@ -849,63 +876,85 @@ where
             return Ok(());
         }
 
-        let local_height = self.ledger.storage().latest_height()?;
+        let batch_len = blocks.len();
         let mut applied = 0u64;
 
         for block in blocks {
-            if block.header.height <= local_height {
-                continue;
-            }
-
+            let height = block.header.height;
             let expected_height = self.ledger.storage().latest_height()? + 1;
-            if block.header.height != expected_height {
-                warn!(
-                    block_height = block.header.height,
-                    expected_height,
-                    "sync: skipping non-contiguous block"
-                );
+            if height < expected_height {
                 continue;
             }
+            if height != expected_height {
+                warn!(
+                    block_height = height,
+                    expected_height,
+                    "sync: non-contiguous block, re-requesting from local tip"
+                );
+                break;
+            }
 
-            self.finalize_block(block.header.height, block).await?;
-            applied += 1;
+            match self.finalize_block(height, block).await {
+                Ok(()) => applied += 1,
+                Err(err) => {
+                    warn!(height, ?err, "sync: rejecting block, stopping batch");
+                    break;
+                }
+            }
         }
 
         if applied > 0 {
             info!(applied, "sync response applied");
         }
 
+        // A full batch means there is probably more history behind it. Keep
+        // pulling instead of waiting for the next heartbeat.
+        let local_height = self.ledger.storage().latest_height()?;
+        if applied == batch_len as u64 && local_height < self.peer_tip() {
+            self.request_sync_batch().await?;
+        }
+
         Ok(())
     }
 
-    /// Attempt to catch up to the network's latest height by requesting
-    /// historical blocks from peers. Called at startup and when a heartbeat
-    /// reveals the node is behind.
-    pub async fn sync_from_peers(&self) -> Result<()> {
-        let local_height = self.ledger.storage().latest_height()?;
-        let snapshot = self.validator_set.read().clone();
-        let peer_ids: Vec<ValidatorId> = snapshot
+    fn peer_ids(&self) -> Vec<ValidatorId> {
+        let snapshot = self.validator_set.read();
+        snapshot
             .validators
             .keys()
             .filter(|id| *id != &self.validator_id)
             .cloned()
-            .collect();
+            .collect()
+    }
 
+    /// Highest block height any peer has reported through heartbeats.
+    fn peer_tip(&self) -> u64 {
+        self.liveness
+            .read()
+            .last_heartbeat_height
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Ask every peer for the next window of blocks after the local tip.
+    async fn request_sync_batch(&self) -> Result<()> {
+        let local_height = self.ledger.storage().latest_height()?;
+        let peer_ids = self.peer_ids();
         if peer_ids.is_empty() {
-            info!("sync: no peers to request blocks from");
             return Ok(());
         }
-
+        let from = local_height + 1;
+        let to = self
+            .peer_tip()
+            .max(local_height + MAX_BLOCKS_PER_SYNC_RESPONSE);
         info!(
             local_height,
-            peer_count = peer_ids.len(),
-            "sync: requesting blocks from peers"
+            from, to, peers = peer_ids.len(),
+            "sync: requesting block window"
         );
-
         for peer in &peer_ids {
-            let from = local_height + 1;
-            let to = local_height + 100;
-
             if let Err(err) = self
                 .network
                 .unicast(
@@ -921,8 +970,24 @@ where
                 warn!(peer = %peer, ?err, "sync: failed to send request");
             }
         }
-
         Ok(())
+    }
+
+    /// Attempt to catch up to the network's latest height by requesting
+    /// historical blocks from peers. Called at startup and when a heartbeat
+    /// reveals the node is behind.
+    pub async fn sync_from_peers(&self) -> Result<()> {
+        let local_height = self.ledger.storage().latest_height()?;
+        if self.peer_ids().is_empty() {
+            info!("sync: no peers to request blocks from");
+            return Ok(());
+        }
+        info!(
+            local_height,
+            peer_tip = self.peer_tip(),
+            "sync: starting catch-up"
+        );
+        self.request_sync_batch().await
     }
 
     /// Check if the node is behind the observed height and trigger sync.
@@ -1056,18 +1121,32 @@ where
     fn active_validator_ids(&self, snapshot: &ValidatorSetSnapshot) -> Vec<ValidatorId> {
         snapshot
             .validators
-            .keys()
-            .cloned()
+            .values()
+            .filter(|meta| meta.status == ValidatorStatus::Active)
+            .map(|meta| meta.validator_id.clone())
             .collect()
     }
 
+    /// Namespaces whose entries are gossiped and eligible for block inclusion.
+    /// Derived from the ledger configuration so any deployment (one node, a few
+    /// nodes, a federation) replicates exactly the namespaces it defines, plus
+    /// the canonical set as a compatibility floor.
+    fn replicated_namespaces(&self) -> Vec<String> {
+        let mut namespaces: BTreeSet<String> =
+            self.ledger.namespace_ids().into_iter().collect();
+        for namespace in REPLICATED_NAMESPACES {
+            namespaces.insert(namespace.to_string());
+        }
+        namespaces.into_iter().collect()
+    }
+
     async fn gossip_pending_entries(&self) {
-        let known_namespaces = REPLICATED_NAMESPACES;
+        let known_namespaces = self.replicated_namespaces();
         let mut to_gossip = Vec::new();
         {
             let mut gossiped = self.gossiped_entries.write();
-            for ns in known_namespaces {
-                if let Ok(ns_entries) = self.ledger.storage().namespace_entries(&ns.to_string()) {
+            for ns in &known_namespaces {
+                if let Ok(ns_entries) = self.ledger.storage().namespace_entries(ns) {
                     for entry in ns_entries {
                         let id = entry.entry_id.to_string();
                         if !gossiped.contains(&id) {
@@ -1106,7 +1185,7 @@ where
             0
         };
 
-        let known_namespaces = REPLICATED_NAMESPACES;
+        let known_namespaces = self.replicated_namespaces();
 
         let mut total_stored = 0usize;
         let mut entries = Vec::new();
@@ -1115,15 +1194,20 @@ where
         let max_per_author = self.config.read().max_entries_per_block / 4;
         let included = self.included_entries.read();
         let included_count = included.len();
-        for ns in known_namespaces {
-            if let Ok(ns_entries) = self.ledger.storage().namespace_entries(&ns.to_string()) {
+        for ns in &known_namespaces {
+            if let Ok(ns_entries) = self.ledger.storage().namespace_entries(ns) {
                 if !ns_entries.is_empty() {
-                    info!(namespace = ns, found = ns_entries.len(), included_count, genesis_ts, "collect_entries: scanning namespace");
+                    info!(namespace = %ns, found = ns_entries.len(), included_count, genesis_ts, "collect_entries: scanning namespace");
                 }
                 total_stored += ns_entries.len();
                 for entry in ns_entries {
                     let id = entry.entry_id.to_string();
-                    let is_included = included.contains(&id);
+                    let is_included = included.contains(&id)
+                        || self
+                            .ledger
+                            .storage()
+                            .is_entry_included(&id)
+                            .unwrap_or(false);
                     let ts_ok = entry.timestamp >= genesis_ts;
                     if !is_included && !seen.contains(&id) && ts_ok {
                         let author_count = author_counts.entry(entry.author.clone()).or_insert(0);
@@ -1225,6 +1309,23 @@ mod tests {
         }
     }
 
+    fn make_genesis_block() -> Block {
+        Block {
+            header: BlockHeader {
+                height: 0,
+                prev_hash: "genesis".to_string(),
+                entry_root: "EMPTY".to_string(),
+                proposer: "validator-alpha".to_string(),
+                timestamp: 1_700_000_000,
+                commit_proof: CommitProof {
+                    aggregated_signature: String::new(),
+                    participant_ids: std::collections::BTreeSet::new(),
+                },
+            },
+            entries: vec![],
+        }
+    }
+
     fn make_signed_block(height: u64, prev_hash: &str, kp: &ValidatorKeypair) -> Block {
         let mut header = BlockHeader {
             height,
@@ -1299,6 +1400,10 @@ mod tests {
             packet_loss: 0.0,
         }));
         let snapshot = make_validator_snapshot(&["validator-alpha"], &kp);
+        ledger
+            .storage()
+            .store_block(make_genesis_block())
+            .expect("genesis should store");
         let config = ConsensusConfig {
             block_time_millis: 1000,
             max_entries_per_block: 100,
@@ -1343,7 +1448,16 @@ mod tests {
         let (engine, _network, kp) = make_engine();
         assert_eq!(engine.ledger.storage().latest_height().unwrap(), 0);
 
-        let block1 = make_signed_block(1, "GENESIS", &kp);
+        let genesis_hash = {
+            let genesis = engine
+                .ledger
+                .storage()
+                .get_block(0)
+                .unwrap()
+                .expect("genesis present");
+            citizen_crypto::hash_block_header(&genesis.header)
+        };
+        let block1 = make_signed_block(1, &genesis_hash, &kp);
         let hash1 = citizen_crypto::hash_block_header(&block1.header);
         let block2 = make_signed_block(2, &hash1, &kp);
         let hash2 = citizen_crypto::hash_block_header(&block2.header);
@@ -1358,6 +1472,36 @@ mod tests {
         assert!(engine.ledger.storage().get_block(1).unwrap().is_some());
         assert!(engine.ledger.storage().get_block(2).unwrap().is_some());
         assert!(engine.ledger.storage().get_block(3).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_response_rejects_unsigned_commit_proof() {
+        let (engine, _network, kp) = make_engine();
+        let genesis_hash = engine
+            .ledger
+            .storage()
+            .get_block(0)
+            .unwrap()
+            .expect("genesis present");
+        let genesis_hash = citizen_crypto::hash_block_header(&genesis_hash.header);
+
+        let mut block1 = make_signed_block(1, &genesis_hash, &kp);
+        block1.header.commit_proof = CommitProof {
+            aggregated_signature: "local-dev-finality".to_string(),
+            participant_ids: std::collections::BTreeSet::new(),
+        };
+
+        engine.handle_sync_response(vec![block1]).await.unwrap();
+        assert_eq!(engine.ledger.storage().latest_height().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_response_rejects_broken_prev_hash_link() {
+        let (engine, _network, kp) = make_engine();
+        let block1 = make_signed_block(1, "not-the-genesis-hash", &kp);
+
+        engine.handle_sync_response(vec![block1]).await.unwrap();
+        assert_eq!(engine.ledger.storage().latest_height().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1392,6 +1536,261 @@ mod tests {
         let block1_dup = make_signed_block(1, "GENESIS", &kp);
         engine.handle_sync_response(vec![block1_dup]).await.unwrap();
         assert_eq!(engine.ledger.storage().latest_height().unwrap(), 1);
+    }
+
+    fn make_engine_for(validators: &[&str]) -> ConsensusEngine<MockNetwork, MemoryStorage> {
+        let kp = ValidatorKeypair::generate("validator-alpha".to_string());
+        let ledger = make_test_ledger(&kp);
+        ledger
+            .storage()
+            .store_block(make_genesis_block())
+            .expect("genesis should store");
+        let network = Arc::new(MockNetwork::new(NetworkLatency {
+            min_ms: 0,
+            max_ms: 0,
+            jitter_ms: 0,
+            packet_loss: 0.0,
+        }));
+        let snapshot = make_validator_snapshot(validators, &kp);
+        let config = ConsensusConfig {
+            block_time_millis: 1000,
+            max_entries_per_block: 100,
+            max_pending_gossiped_entries: 10_000,
+            quorum_bps: 6667,
+            epoch_length_blocks: 0,
+            heartbeat_interval_millis: 3000,
+            liveness_missed_prevote_threshold: 10,
+        };
+        ConsensusEngine::new(
+            "validator-alpha".to_string(),
+            kp,
+            config,
+            network,
+            ledger,
+            snapshot,
+        )
+        .expect("engine should start")
+    }
+
+    #[tokio::test]
+    async fn two_node_chain_requires_both_prevotes() {
+        let engine = make_engine_for(&["validator-alpha", "validator-beta"]);
+        let height = 1u64;
+        let hash = "proposal-hash".to_string();
+        {
+            let mut rounds = engine.rounds.write();
+            let round = rounds.entry(height).or_insert_with(PendingRound::new);
+            round.proposal_hash = Some(hash.clone());
+        }
+        let signature = Signature::from_bytes(&[7u8; 64]);
+
+        engine
+            .record_prevote(height, "validator-alpha".into(), hash.clone(), signature)
+            .expect("first prevote recorded");
+        assert!(
+            !engine.has_quorum(height).expect("quorum check"),
+            "one of two validators must not be enough"
+        );
+
+        engine
+            .record_prevote(height, "validator-beta".into(), hash.clone(), signature)
+            .expect("second prevote recorded");
+        assert!(
+            engine.has_quorum(height).expect("quorum check"),
+            "both validators must reach quorum on a two-node chain"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_node_chain_reaches_quorum_alone() {
+        let engine = make_engine_for(&["validator-alpha"]);
+        let height = 1u64;
+        let hash = "proposal-hash".to_string();
+        {
+            let mut rounds = engine.rounds.write();
+            let round = rounds.entry(height).or_insert_with(PendingRound::new);
+            round.proposal_hash = Some(hash.clone());
+        }
+        engine
+            .record_prevote(
+                height,
+                "validator-alpha".into(),
+                hash,
+                Signature::from_bytes(&[3u8; 64]),
+            )
+            .expect("prevote recorded");
+        assert!(engine.has_quorum(height).expect("quorum check"));
+    }
+
+    #[tokio::test]
+    async fn collects_entries_from_configured_namespaces_only() {
+        let engine = make_engine_for(&["validator-alpha"]);
+        engine
+            .ledger
+            .bootstrap_namespaces(vec![citizen_types::NamespaceRuleset {
+                descriptor: NamespaceDescriptor {
+                    namespace: "civic.ballot".into(),
+                    version: 1,
+                    rules_hash: "sha256:civic-ballot-test".into(),
+                    governed_by: "governance.vote".into(),
+                },
+                writers: vec![].into_iter().collect(),
+                validators: vec![],
+            }]);
+
+        let entry: LedgerEntry = serde_json::from_value(json!({
+            "entry_id": "33333333-3333-3333-3333-333333333333",
+            "namespace": "civic.ballot",
+            "action": "CAST_VOTE",
+            "object_id": "ballot-1",
+            "payload": {"choice":"yes"},
+            "author": "did:citizen:one",
+            "signature": "sig",
+            "timestamp": 1_700_000_100
+        }))
+        .expect("valid entry fixture");
+        engine
+            .ledger
+            .apply_entry(entry.clone())
+            .expect("entry should store");
+
+        let collected = engine.collect_entries().await.expect("collect entries");
+        assert!(
+            collected
+                .iter()
+                .any(|candidate| candidate.entry_id == entry.entry_id),
+            "entries in a configured namespace must be eligible for block inclusion"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_repropose_committed_entries() {
+        let kp = ValidatorKeypair::generate("validator-alpha".to_string());
+        let ledger = make_test_ledger(&kp);
+        ledger
+            .storage()
+            .store_block(make_genesis_block())
+            .expect("genesis should store");
+        ledger
+            .bootstrap_namespaces(vec![citizen_types::NamespaceRuleset {
+                descriptor: NamespaceDescriptor {
+                    namespace: "civic.ballot".into(),
+                    version: 1,
+                    rules_hash: "sha256:civic-ballot-test".into(),
+                    governed_by: "governance.vote".into(),
+                },
+                writers: vec![].into_iter().collect(),
+                validators: vec![],
+            }]);
+
+        let entry: LedgerEntry = serde_json::from_value(json!({
+            "entry_id": "77777777-7777-7777-7777-777777777777",
+            "namespace": "civic.ballot",
+            "action": "CAST_VOTE",
+            "object_id": "ballot-1",
+            "payload": {"choice":"yes"},
+            "author": "did:citizen:one",
+            "signature": "sig",
+            "timestamp": 1_700_000_100
+        }))
+        .expect("valid entry fixture");
+        ledger.apply_entry(entry.clone()).expect("entry stores");
+
+        let genesis_hash = {
+            let genesis = ledger.storage().get_block(0).unwrap().unwrap();
+            citizen_crypto::hash_block_header(&genesis.header)
+        };
+        let mut block1 = make_signed_block(1, &genesis_hash, &kp);
+        block1.entries = vec![entry.clone()];
+        block1.header.entry_root = compute_entry_root(&block1.entries);
+        block1.header.commit_proof = sign_block(&block1.header, &kp);
+
+        let network = Arc::new(MockNetwork::new(NetworkLatency {
+            min_ms: 0,
+            max_ms: 0,
+            jitter_ms: 0,
+            packet_loss: 0.0,
+        }));
+        let config = ConsensusConfig {
+            block_time_millis: 1000,
+            max_entries_per_block: 100,
+            max_pending_gossiped_entries: 10_000,
+            quorum_bps: 6667,
+            epoch_length_blocks: 0,
+            heartbeat_interval_millis: 3000,
+            liveness_missed_prevote_threshold: 10,
+        };
+        let first_run = ConsensusEngine::new(
+            "validator-alpha".to_string(),
+            kp.clone(),
+            config.clone(),
+            network.clone(),
+            ledger.clone(),
+            make_validator_snapshot(&["validator-alpha"], &kp),
+        )
+        .expect("engine starts");
+        first_run
+            .finalize_block(1, block1)
+            .await
+            .expect("block finalizes");
+        assert!(ledger
+            .storage()
+            .is_entry_included(&entry.entry_id.to_string())
+            .expect("inclusion readable"));
+
+        // Simulate a restart: brand new engine and empty in-memory state over
+        // the same storage. The committed entry must not be collected again.
+        let second_run = ConsensusEngine::new(
+            "validator-alpha".to_string(),
+            kp.clone(),
+            config,
+            network,
+            ledger.clone(),
+            make_validator_snapshot(&["validator-alpha"], &kp),
+        )
+        .expect("engine restarts");
+        let collected = second_run.collect_entries().await.expect("collect entries");
+        assert!(
+            collected.is_empty(),
+            "restart re-proposed {} committed entrie(s)",
+            collected.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn suspended_validator_does_not_count_toward_quorum() {
+        let engine = make_engine_for(&["validator-alpha", "validator-beta", "validator-gamma"]);
+        {
+            let mut snapshot = engine.validator_set.write();
+            if let Some(meta) = snapshot.validators.get_mut("validator-gamma") {
+                meta.status = ValidatorStatus::Suspended;
+            }
+        }
+        assert_eq!(
+            engine.active_validator_ids(&engine.validator_set.read()).len(),
+            2,
+            "suspended validators must be excluded from the active set"
+        );
+
+        let height = 1u64;
+        let hash = "proposal-hash".to_string();
+        {
+            let mut rounds = engine.rounds.write();
+            let round = rounds.entry(height).or_insert_with(PendingRound::new);
+            round.proposal_hash = Some(hash.clone());
+        }
+        let signature = Signature::from_bytes(&[5u8; 64]);
+        engine
+            .record_prevote(height, "validator-alpha".into(), hash.clone(), signature)
+            .expect("prevote recorded");
+        assert!(
+            !engine.has_quorum(height).expect("quorum check"),
+            "one of two active validators must not be enough"
+        );
+        engine
+            .record_prevote(height, "validator-beta".into(), hash, signature)
+            .expect("prevote recorded");
+        assert!(engine.has_quorum(height).expect("quorum check"));
     }
 
     #[test]

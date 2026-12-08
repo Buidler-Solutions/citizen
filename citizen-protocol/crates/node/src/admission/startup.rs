@@ -227,7 +227,9 @@ fn reason_code(err: &AdmissionError) -> &'static str {
 }
 
 fn compute_local_genesis_hash<S: LedgerStorage>(storage: &S) -> Result<String, AdmissionError> {
-    match storage.get_block(1).map_err(AdmissionError::Storage)? {
+    // The chain root is block 0. Using block 1 made the advertised identity
+    // unavailable on a freshly seeded node and changed if block 1 was reorged.
+    match storage.get_block(0).map_err(AdmissionError::Storage)? {
         Some(block) => Ok(hash_block_header(&block.header)),
         None => Ok(blake3::hash(b"GENESIS::EMPTY").to_hex().to_string()),
     }
@@ -576,7 +578,10 @@ mod tests {
         use crate::admission::manifest::ManifestSignature;
         use ed25519_dalek::Signer;
 
-        let payload = serde_json::to_vec(&manifest.payload).expect("canonical payload");
+        let payload = {
+            let value = serde_json::to_value(&manifest.payload).expect("canonical payload");
+            citizen_crypto::canonical_json(&value).into_bytes()
+        };
         let signature = signing_key.sign(&payload);
         let signed_manifest = SignedManifest {
             payload: manifest.payload,

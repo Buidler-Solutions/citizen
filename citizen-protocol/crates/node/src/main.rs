@@ -1,17 +1,19 @@
 mod admission;
+mod genesis;
+mod offline_sync;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use chrono::Utc;
 use uuid::Uuid;
 use citizen_api::{ApiClientProfile, ApiEdgeConfig, ApiServer, MinioOffchainObjectStoreConfig};
-use citizen_consensus::ConsensusEngine;
+use citizen_consensus::{BlockSyncer, ConsensusEngine};
 use citizen_crypto::{verifying_key_to_string, KeyRegistry, ValidatorKeypair};
 use citizen_ledger::Ledger;
 use citizen_execution::ExecutionConfig;
@@ -35,7 +37,8 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    match parse_cli_args(env::args()) {
+    let directive = parse_cli_args(env::args());
+    let config_path = match directive {
         CliDirective::PrintHelp => {
             print_help();
             return Ok(());
@@ -44,18 +47,31 @@ async fn main() -> anyhow::Result<()> {
             println!("citizen-node {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        CliDirective::Run { .. } => {}
-    }
+        CliDirective::Invalid(message) => {
+            eprintln!("error: {message}");
+            print_help();
+            std::process::exit(2);
+        }
+        CliDirective::ExportBlocks {
+            config_path,
+            from_height,
+            to_height,
+            output,
+        } => return run_export_blocks(config_path, from_height, to_height, output),
+        CliDirective::ImportBlocks { config_path, input } => {
+            return run_import_blocks(config_path, input)
+        }
+        CliDirective::ExportGenesis { config_path, output } => {
+            return run_export_genesis(config_path, output)
+        }
+        CliDirective::Run { config_path } => config_path,
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
         .init();
 
-    let config_path = match parse_cli_args(env::args()) {
-        CliDirective::Run { config_path } => config_path,
-        CliDirective::PrintHelp | CliDirective::PrintVersion => unreachable!(),
-    };
     let config = NodeConfig::load(&config_path).unwrap_or_default();
 
     tracing::info!("validator_id" = %config.validator_id, "block_time_ms" = config.block_time_millis, "quorum_bps" = config.quorum_bps, "loaded_config" = %config_path.display());
@@ -65,6 +81,20 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("data"));
     let storage = Arc::new(RocksDbStorage::open(storage_path)?);
+
+    // Install the shared genesis before admission preflight runs, so the
+    // handshake identity is derived from the real chain root instead of the
+    // empty-chain placeholder.
+    if let Some(source) = config.genesis_source.clone() {
+        let genesis_hash = genesis::install_genesis(storage.as_ref(), &source, &config.network_id)
+            .map_err(|err| anyhow::anyhow!("genesis_source rejected: {err}"))?;
+        tracing::info!(
+            path = %source.display(),
+            genesis_hash = %genesis_hash,
+            "genesis synchronized from genesis_source"
+        );
+    }
+
     let admission_settings = config.admission_settings();
     let admission_context = run_preflight(&admission_settings, storage.as_ref())
         .map_err(|err| anyhow::anyhow!("admission preflight failed: {err}"))?;
@@ -88,6 +118,10 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     });
     let ledger = Arc::new(ledger_obj);
+    backfill_included_entries(ledger.as_ref());
+    // Validate commit proofs against configured validators (and the persisted
+    // snapshot) even when no consensus engine runs, e.g. on observers.
+    prime_key_registry(ledger.as_ref(), &config);
 
     let genesis_exists = storage.get_block(0)?.is_some();
 
@@ -160,6 +194,36 @@ async fn main() -> anyhow::Result<()> {
         };
         storage.store_block(genesis)?;
         tracing::info!("genesis block stored: proposer=greenarmor mode={:?} msg=\"You don't fight corruption with anger. You defeat it with awareness. Be the Change!\" height=0", config.blockchain_mode);
+        tracing::warn!(
+            "minted a new genesis block; export it with `citizen-node export-genesis` \
+             and set genesis_source on every other node that must join this chain"
+        );
+    }
+
+    // Offline sync: import verified history from a local bundle so the node can
+    // keep up even when the internet (or the whole network) is down.
+    if config.offline_sync_enabled {
+        match config.offline_sync_bundle.clone() {
+            Some(bundle_path) => {
+                import_offline_bundle(ledger.as_ref(), &bundle_path);
+                if config.offline_sync_poll_interval_secs > 0 {
+                    let ledger = Arc::clone(&ledger);
+                    let poll = Duration::from_secs(config.offline_sync_poll_interval_secs);
+                    tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(poll);
+                        ticker.tick().await;
+                        loop {
+                            ticker.tick().await;
+                            import_offline_bundle(ledger.as_ref(), &bundle_path);
+                        }
+                    });
+                }
+            }
+            None => tracing::warn!(
+                "offline_sync_enabled is set but offline_sync_bundle is missing; \
+                 nothing to import"
+            ),
+        }
     }
 
     let api_server = if let Some(minio_config) = config.offchain_minio_config() {
@@ -212,6 +276,19 @@ async fn main() -> anyhow::Result<()> {
                 config.quic_tls_config(),
             )?;
 
+            if !config.observers.is_empty() {
+                let observers: HashMap<ValidatorId, String> = config
+                    .observers
+                    .iter()
+                    .map(|entry| (entry.validator_id.clone(), entry.public_key.clone()))
+                    .collect();
+                tracing::info!(
+                    count = observers.len(),
+                    "registering read-only observers (no vote weight)"
+                );
+                quic.update_observer_allowlist(observers).await;
+            }
+
             if config.blockchain_mode == BlockchainMode::Permissionless
                 && !config.bootstrap_nodes.is_empty()
             {
@@ -256,12 +333,23 @@ async fn main() -> anyhow::Result<()> {
         }))
     } else {
         let observer_network_task = if !config.peers.is_empty() {
-            let snapshot = config
-                .build_admission_snapshot(&config.observer_public_key(), &admission_context)?;
+            // An observer is a read-only replica: it signs its own handshakes
+            // with a real key, but it is never added to the validator set.
+            let observer_keypair = config.load_or_generate_keypair()?;
+            let observer_public_key = verifying_key_to_string(observer_keypair.verifying_key());
+            tracing::info!(
+                observer_public_key = %observer_public_key,
+                "observer identity (share this key with validators so they allowlist you)"
+            );
+            let validators: HashMap<ValidatorId, String> = config
+                .validators
+                .iter()
+                .map(|entry| (entry.validator_id.clone(), entry.public_key.clone()))
+                .collect();
             let rotation = Duration::from_secs(config.network_key_rotation_secs);
             let admission_identity = config.handshake_identity(&admission_context);
-            let admission = Arc::new(AdmissionControl::from_snapshot(
-                snapshot,
+            let admission = Arc::new(AdmissionControl::new_with_allowlist(
+                validators,
                 rotation,
                 admission_identity,
             ));
@@ -280,16 +368,25 @@ async fn main() -> anyhow::Result<()> {
                 peers,
                 admission,
                 config.validator_id.clone(),
-                config.observer_public_key(),
-                None,
+                observer_public_key,
+                Some(observer_keypair.signing_key()),
                 config.quic_tls_config(),
             )?));
+            let peer_ids: Vec<ValidatorId> = config
+                .peers
+                .iter()
+                .map(|p| p.validator_id.clone())
+                .collect();
+            let syncer = Arc::new(BlockSyncer::new(
+                config.validator_id.clone(),
+                network,
+                Arc::clone(&ledger),
+                peer_ids,
+                Duration::from_millis(config.heartbeat_interval_millis.max(100)),
+            ));
             Some(tokio::spawn(async move {
-                match network.subscribe().await {
-                    Ok(mut receiver) => while receiver.recv().await.is_some() {},
-                    Err(err) => {
-                        tracing::error!(?err, "observer failed to subscribe to network");
-                    }
+                if let Err(err) = syncer.run().await {
+                    tracing::error!(?err, "observer chain sync error");
                 }
             }))
         } else {
@@ -317,9 +414,171 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn import_offline_bundle(ledger: &Ledger<RocksDbStorage>, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    match offline_sync::import_bundle(ledger, path) {
+        Ok(summary) if summary.blocks > 0 => tracing::info!(
+            path = %path.display(),
+            applied = summary.blocks,
+            local_height = summary.local_height,
+            "offline sync: imported blocks from bundle"
+        ),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            ?err,
+            "offline sync: bundle import failed"
+        ),
+    }
+}
+
+/// Older chains have no entry-inclusion index. Build it once from the committed
+/// blocks so a restart does not re-propose entries that are already on chain.
+fn backfill_included_entries(ledger: &Ledger<RocksDbStorage>) {
+    let latest_height = match ledger.storage().latest_height() {
+        Ok(height) => height,
+        Err(_) => return,
+    };
+    if latest_height == 0 {
+        return;
+    }
+    match ledger.storage().has_included_entries() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(?err, "cannot read entry inclusion index, skipping backfill");
+            return;
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let mut marked = 0u64;
+    for height in 0..=latest_height {
+        let Ok(Some(block)) = ledger.storage().get_block(height) else {
+            continue;
+        };
+        for entry in &block.entries {
+            if ledger
+                .storage()
+                .mark_entry_included(&entry.entry_id.to_string())
+                .is_ok()
+            {
+                marked += 1;
+            }
+        }
+    }
+    tracing::info!(
+        entries = marked,
+        latest_height,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "backfilled entry inclusion index"
+    );
+}
+
+fn open_local_storage(config: &NodeConfig) -> anyhow::Result<Arc<RocksDbStorage>> {
+    let storage_path = config
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("data"));
+    Ok(Arc::new(RocksDbStorage::open(storage_path)?))
+}
+
+fn build_local_ledger(
+    storage: Arc<RocksDbStorage>,
+    config: &NodeConfig,
+) -> Arc<Ledger<RocksDbStorage>> {
+    let ledger = Ledger::new(storage, KeyRegistry::new());
+    ledger.bootstrap_namespaces(config.namespaces.clone());
+    prime_key_registry(&ledger, config);
+    Arc::new(ledger)
+}
+
+/// Load everything needed to verify commit proofs without a running consensus
+/// engine: configured validator keys plus the persisted validator-set snapshot.
+fn prime_key_registry(ledger: &Ledger<RocksDbStorage>, config: &NodeConfig) {
+    for validator in &config.validators {
+        if let Err(err) = ledger
+            .register_validator_key(validator.validator_id.clone(), &validator.public_key)
+        {
+            tracing::warn!(
+                validator_id = %validator.validator_id,
+                ?err,
+                "offline sync: ignoring unusable configured validator key"
+            );
+        }
+    }
+    match ledger.storage().latest_validator_set() {
+        Ok(Some(snapshot)) => {
+            if let Err(err) = ledger.update_validator_set(snapshot) {
+                tracing::warn!(?err, "offline sync: failed to load persisted validator set");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(?err, "offline sync: failed to read validator set"),
+    }
+}
+
+fn run_export_blocks(
+    config_path: PathBuf,
+    from_height: u64,
+    to_height: u64,
+    output: PathBuf,
+) -> anyhow::Result<()> {
+    let config = NodeConfig::load(&config_path).unwrap_or_default();
+    let storage = open_local_storage(&config)?;
+    let result = offline_sync::export_bundle(
+        storage.as_ref(),
+        &config.network_id,
+        from_height,
+        to_height,
+        &output,
+    )
+    .map_err(|err| anyhow::anyhow!("export failed: {err}"))?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn run_import_blocks(config_path: PathBuf, input: PathBuf) -> anyhow::Result<()> {
+    let config = NodeConfig::load(&config_path).unwrap_or_default();
+    let storage = open_local_storage(&config)?;
+    let ledger = build_local_ledger(storage, &config);
+    let result = offline_sync::import_bundle(ledger.as_ref(), &input)
+        .map_err(|err| anyhow::anyhow!("import failed: {err}"))?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn run_export_genesis(config_path: PathBuf, output: PathBuf) -> anyhow::Result<()> {
+    let config = NodeConfig::load(&config_path).unwrap_or_default();
+    let storage = open_local_storage(&config)?;
+    let result = genesis::export_genesis(storage.as_ref(), &config.network_id, &output)
+        .map_err(|err| anyhow::anyhow!("export-genesis failed: {err}"))?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CliDirective {
-    Run { config_path: PathBuf },
+    Run {
+        config_path: PathBuf,
+    },
+    ExportBlocks {
+        config_path: PathBuf,
+        from_height: u64,
+        to_height: u64,
+        output: PathBuf,
+    },
+    ImportBlocks {
+        config_path: PathBuf,
+        input: PathBuf,
+    },
+    ExportGenesis {
+        config_path: PathBuf,
+        output: PathBuf,
+    },
+    Invalid(String),
     PrintHelp,
     PrintVersion,
 }
@@ -330,24 +589,166 @@ where
 {
     let mut args = args.into_iter();
     let _ = args.next();
-    match args.next().as_deref() {
-        None => CliDirective::Run {
-            config_path: PathBuf::from("node.toml"),
+    let first = match args.next() {
+        Some(first) => first,
+        None => {
+            return CliDirective::Run {
+                config_path: PathBuf::from("node.toml"),
+            }
+        }
+    };
+    match first.as_str() {
+        "-h" | "--help" | "help" => CliDirective::PrintHelp,
+        "-V" | "--version" | "version" => CliDirective::PrintVersion,
+        "export-blocks" => match parse_export_args(args.collect()) {
+            Ok(directive) => directive,
+            Err(message) => CliDirective::Invalid(message),
         },
-        Some("-h") | Some("--help") | Some("help") => CliDirective::PrintHelp,
-        Some("-V") | Some("--version") | Some("version") => CliDirective::PrintVersion,
-        Some(config_path) => CliDirective::Run {
+        "import-blocks" => match parse_import_args(args.collect()) {
+            Ok(directive) => directive,
+            Err(message) => CliDirective::Invalid(message),
+        },
+        "export-genesis" => match parse_export_genesis_args(args.collect()) {
+            Ok(directive) => directive,
+            Err(message) => CliDirective::Invalid(message),
+        },
+        config_path => CliDirective::Run {
             config_path: PathBuf::from(config_path),
         },
     }
 }
 
+fn take_flag_value(rest: &[String], index: usize, flag: &str) -> Result<String, String> {
+    rest.get(index + 1)
+        .cloned()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_export_args(rest: Vec<String>) -> Result<CliDirective, String> {
+    let mut config_path = PathBuf::from("node.toml");
+    let mut from_height = 1u64;
+    let mut to_height: Option<u64> = None;
+    let mut output: Option<PathBuf> = None;
+
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index].as_str();
+        match flag {
+            "--config" | "--node-config" => {
+                config_path = PathBuf::from(take_flag_value(&rest, index, flag)?);
+                index += 2;
+            }
+            "--from" => {
+                let value = take_flag_value(&rest, index, flag)?;
+                from_height = value
+                    .parse()
+                    .map_err(|_| format!("invalid --from value '{value}'"))?;
+                index += 2;
+            }
+            "--to" => {
+                let value = take_flag_value(&rest, index, flag)?;
+                to_height = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid --to value '{value}'"))?,
+                );
+                index += 2;
+            }
+            "--out" | "--output" => {
+                output = Some(PathBuf::from(take_flag_value(&rest, index, flag)?));
+                index += 2;
+            }
+            positional if !positional.starts_with("--") => {
+                config_path = PathBuf::from(positional);
+                index += 1;
+            }
+            other => return Err(format!("unknown export-blocks option '{other}'")),
+        }
+    }
+
+    let to_height = to_height.ok_or_else(|| "export-blocks requires --to".to_string())?;
+    let output = output.ok_or_else(|| "export-blocks requires --out".to_string())?;
+    Ok(CliDirective::ExportBlocks {
+        config_path,
+        from_height,
+        to_height,
+        output,
+    })
+}
+
+fn parse_import_args(rest: Vec<String>) -> Result<CliDirective, String> {
+    let mut config_path = PathBuf::from("node.toml");
+    let mut input: Option<PathBuf> = None;
+
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index].as_str();
+        match flag {
+            "--config" | "--node-config" => {
+                config_path = PathBuf::from(take_flag_value(&rest, index, flag)?);
+                index += 2;
+            }
+            "--in" | "--input" => {
+                input = Some(PathBuf::from(take_flag_value(&rest, index, flag)?));
+                index += 2;
+            }
+            positional if !positional.starts_with("--") => {
+                config_path = PathBuf::from(positional);
+                index += 1;
+            }
+            other => return Err(format!("unknown import-blocks option '{other}'")),
+        }
+    }
+
+    let input = input.ok_or_else(|| "import-blocks requires --in".to_string())?;
+    Ok(CliDirective::ImportBlocks { config_path, input })
+}
+
+fn parse_export_genesis_args(rest: Vec<String>) -> Result<CliDirective, String> {
+    let mut config_path = PathBuf::from("node.toml");
+    let mut output: Option<PathBuf> = None;
+
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = rest[index].as_str();
+        match flag {
+            "--config" | "--node-config" => {
+                config_path = PathBuf::from(take_flag_value(&rest, index, flag)?);
+                index += 2;
+            }
+            "--out" | "--output" => {
+                output = Some(PathBuf::from(take_flag_value(&rest, index, flag)?));
+                index += 2;
+            }
+            positional if !positional.starts_with("--") => {
+                config_path = PathBuf::from(positional);
+                index += 1;
+            }
+            other => return Err(format!("unknown export-genesis option '{other}'")),
+        }
+    }
+
+    let output = output.ok_or_else(|| "export-genesis requires --out".to_string())?;
+    Ok(CliDirective::ExportGenesis {
+        config_path,
+        output,
+    })
+}
+
 fn print_help() {
     println!(
         "citizen-node {version}\n\
-Usage: citizen-node [CONFIG_PATH]\n\
+Usage:\n\
+  citizen-node [CONFIG_PATH]\n\
+  citizen-node export-genesis [CONFIG_PATH] --out PATH\n\
+  citizen-node export-blocks [CONFIG_PATH] --to HEIGHT [--from HEIGHT] --out PATH\n\
+  citizen-node import-blocks [CONFIG_PATH] --in PATH\n\
 \n\
 Starts a CITIZEN node using CONFIG_PATH (default: node.toml).\n\
+\n\
+export-genesis writes the chain root so other nodes can join the same chain.\n\
+export-blocks writes a verifiable block bundle that can be carried offline.\n\
+import-blocks applies such a bundle to the local chain without any network.\n\
 \n\
 Options:\n\
   -h, --help       Show this help message\n\
@@ -379,6 +780,8 @@ struct NodeConfig {
     api_auth_required: bool,
     #[serde(default)]
     api_require_builder_credit_for_all_writes: bool,
+    #[serde(default)]
+    api_local_finalize_mode: bool,
     #[serde(default = "default_mempool_cap")]
     max_pending_gossiped_entries: usize,
     #[serde(default)]
@@ -408,6 +811,8 @@ struct NodeConfig {
     #[serde(default)]
     validators: Vec<ConfigValidator>,
     #[serde(default)]
+    observers: Vec<ConfigValidator>,
+    #[serde(default)]
     peers: Vec<PeerConfig>,
     #[serde(default)]
     bootstrap_nodes: Vec<SocketAddr>,
@@ -425,6 +830,14 @@ struct NodeConfig {
     startup_secret: Option<String>,
     #[serde(default)]
     expected_genesis_hash: Option<String>,
+    #[serde(default)]
+    genesis_source: Option<PathBuf>,
+    #[serde(default)]
+    offline_sync_enabled: bool,
+    #[serde(default)]
+    offline_sync_bundle: Option<PathBuf>,
+    #[serde(default = "default_offline_sync_poll_secs")]
+    offline_sync_poll_interval_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -470,14 +883,6 @@ struct ApiClientConfig {
 }
 
 impl NodeConfig {
-    fn observer_public_key(&self) -> String {
-        self.validators
-            .iter()
-            .find(|validator| validator.validator_id == self.validator_id)
-            .map(|validator| validator.public_key.clone())
-            .unwrap_or_else(|| "observer-readonly-key".to_string())
-    }
-
     fn api_edge_config(&self) -> ApiEdgeConfig {
         let clients = self
             .api_clients
@@ -506,6 +911,7 @@ impl NodeConfig {
             enforce_manifest_payload_binding: false,
             require_builder_credit_for_all_writes: require_builder_credit,
             blockchain_mode: self.blockchain_mode.clone(),
+            local_finalize_enabled: self.api_local_finalize_mode,
             clients,
         }
     }
@@ -561,10 +967,59 @@ impl NodeConfig {
         if let Some(hex_secret) = &self.signing_key_hex {
             let bytes = hex::decode(hex_secret)
                 .map_err(|err| ProtocolError::crypto(format!("invalid signing key hex: {err}")))?;
-            ValidatorKeypair::from_secret_bytes(self.validator_id.clone(), &bytes)
-        } else {
-            Ok(ValidatorKeypair::generate(self.validator_id.clone()))
+            return ValidatorKeypair::from_secret_bytes(self.validator_id.clone(), &bytes);
         }
+
+        // No key configured: persist a generated key so the validator keeps the
+        // same identity across restarts. Rotating it silently would invalidate
+        // every commit proof already signed and stored by peers.
+        let key_path = self
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("data"))
+            .join("signing-key.hex");
+        if let Ok(existing) = fs::read_to_string(&key_path) {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                let bytes = hex::decode(trimmed).map_err(|err| {
+                    ProtocolError::crypto(format!(
+                        "invalid persisted signing key at {}: {err}",
+                        key_path.display()
+                    ))
+                })?;
+                return ValidatorKeypair::from_secret_bytes(self.validator_id.clone(), &bytes);
+            }
+        }
+
+        let keypair = ValidatorKeypair::generate(self.validator_id.clone());
+        if let Some(parent) = key_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let secret_hex = hex::encode(keypair.signing_key().to_bytes());
+        match fs::write(&key_path, &secret_hex) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(
+                        &key_path,
+                        fs::Permissions::from_mode(0o600),
+                    );
+                }
+                tracing::warn!(
+                    path = %key_path.display(),
+                    "generated and persisted a validator signing key; set signing_key_hex for production deployments"
+                );
+            }
+            Err(err) => tracing::warn!(
+                path = %key_path.display(),
+                ?err,
+                "failed to persist signing key, identity will change on restart"
+            ),
+        }
+        Ok(keypair)
     }
 
     fn build_validator_set(&self, self_public_key: &str) -> ValidatorSetSnapshot {
@@ -691,6 +1146,7 @@ impl Default for NodeConfig {
             api_port: default_api_port(),
             api_auth_required: false,
             api_require_builder_credit_for_all_writes: false,
+            api_local_finalize_mode: false,
             max_pending_gossiped_entries: default_mempool_cap(),
             blockchain_mode: BlockchainMode::default(),
             api_max_write_requests_per_minute: default_api_write_rpm(),
@@ -705,6 +1161,7 @@ impl Default for NodeConfig {
             bind_addr: Some(default_bind()),
             namespaces: default_namespaces(),
             validators: Vec::new(),
+            observers: Vec::new(),
             peers: Vec::new(),
             bootstrap_nodes: Vec::new(),
             network_key_rotation_secs: default_rotation_secs(),
@@ -714,6 +1171,10 @@ impl Default for NodeConfig {
             manifest_enforce: default_manifest_enforce(),
             startup_secret: None,
             expected_genesis_hash: None,
+            genesis_source: None,
+            offline_sync_enabled: false,
+            offline_sync_bundle: None,
+            offline_sync_poll_interval_secs: default_offline_sync_poll_secs(),
         }
     }
 }
@@ -1132,6 +1593,10 @@ fn default_manifest_enforce() -> bool {
     false
 }
 
+fn default_offline_sync_poll_secs() -> u64 {
+    30
+}
+
 fn default_bind() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 9000))
 }
@@ -1203,33 +1668,24 @@ mod tests {
     }
 
     #[test]
-    fn observer_public_key_prefers_configured_validator_key() {
-        let config = NodeConfig {
-            validator_id: "observer-1".to_string(),
-            validators: vec![ConfigValidator {
-                validator_id: "observer-1".to_string(),
-                public_key: "observer-public-key".to_string(),
-                anchors: vec![],
-            }],
-            ..NodeConfig::default()
-        };
+    fn observers_are_parsed_separately_from_validators() {
+        let config: NodeConfig = toml::from_str(
+            r#"
+validator_id = "validator-alpha"
+[[validators]]
+validator_id = "validator-alpha"
+public_key = "aa"
+[[observers]]
+validator_id = "observer-eu"
+public_key = "bb"
+"#,
+        )
+        .expect("config should parse");
 
-        assert_eq!(config.observer_public_key(), "observer-public-key");
-    }
-
-    #[test]
-    fn observer_public_key_falls_back_when_missing_from_validator_set() {
-        let config = NodeConfig {
-            validator_id: "observer-2".to_string(),
-            validators: vec![ConfigValidator {
-                validator_id: "validator-1".to_string(),
-                public_key: "validator-public-key".to_string(),
-                anchors: vec![],
-            }],
-            ..NodeConfig::default()
-        };
-
-        assert_eq!(config.observer_public_key(), "observer-readonly-key");
+        assert_eq!(config.validators.len(), 1);
+        assert_eq!(config.observers.len(), 1);
+        assert_eq!(config.observers[0].validator_id, "observer-eu");
+        assert_eq!(config.observers[0].public_key, "bb");
     }
 
     #[test]
@@ -1413,6 +1869,121 @@ api_port = 9001"#,
             CliDirective::Run {
                 config_path: PathBuf::from("config/testnet/validator.toml")
             }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_supports_export_blocks() {
+        let directive = parse_cli_args(vec![
+            "citizen-node".to_string(),
+            "export-blocks".to_string(),
+            "config/node.toml".to_string(),
+            "--from".to_string(),
+            "1".to_string(),
+            "--to".to_string(),
+            "42".to_string(),
+            "--out".to_string(),
+            "/tmp/bundle.json".to_string(),
+        ]);
+
+        assert_eq!(
+            directive,
+            CliDirective::ExportBlocks {
+                config_path: PathBuf::from("config/node.toml"),
+                from_height: 1,
+                to_height: 42,
+                output: PathBuf::from("/tmp/bundle.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_supports_import_blocks() {
+        let directive = parse_cli_args(vec![
+            "citizen-node".to_string(),
+            "import-blocks".to_string(),
+            "--config".to_string(),
+            "config/node.toml".to_string(),
+            "--in".to_string(),
+            "/tmp/bundle.json".to_string(),
+        ]);
+
+        assert_eq!(
+            directive,
+            CliDirective::ImportBlocks {
+                config_path: PathBuf::from("config/node.toml"),
+                input: PathBuf::from("/tmp/bundle.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_supports_export_genesis() {
+        let directive = parse_cli_args(vec![
+            "citizen-node".to_string(),
+            "export-genesis".to_string(),
+            "config/node.toml".to_string(),
+            "--out".to_string(),
+            "/tmp/genesis.json".to_string(),
+        ]);
+
+        assert_eq!(
+            directive,
+            CliDirective::ExportGenesis {
+                config_path: PathBuf::from("config/node.toml"),
+                output: PathBuf::from("/tmp/genesis.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_requires_export_genesis_output() {
+        let directive = parse_cli_args(vec![
+            "citizen-node".to_string(),
+            "export-genesis".to_string(),
+        ]);
+
+        assert!(matches!(directive, CliDirective::Invalid(_)));
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_incomplete_import_blocks() {
+        let directive = parse_cli_args(vec![
+            "citizen-node".to_string(),
+            "import-blocks".to_string(),
+        ]);
+
+        assert!(matches!(directive, CliDirective::Invalid(_)));
+    }
+
+    #[test]
+    fn offline_sync_config_fields_parse() {
+        let config: NodeConfig = toml::from_str(
+            r#"
+validator_id = "validator-alpha"
+offline_sync_enabled = true
+offline_sync_bundle = "/var/lib/citizen/offline/bundle.json"
+offline_sync_poll_interval_secs = 5
+"#,
+        )
+        .expect("config should parse");
+
+        assert!(config.offline_sync_enabled);
+        assert_eq!(
+            config.offline_sync_bundle,
+            Some(PathBuf::from("/var/lib/citizen/offline/bundle.json"))
+        );
+        assert_eq!(config.offline_sync_poll_interval_secs, 5);
+    }
+
+    #[test]
+    fn offline_sync_is_disabled_by_default() {
+        let config = NodeConfig::default();
+        assert!(!config.offline_sync_enabled);
+        assert!(config.offline_sync_bundle.is_none());
+        assert_eq!(
+            config.offline_sync_poll_interval_secs,
+            default_offline_sync_poll_secs()
         );
     }
 }

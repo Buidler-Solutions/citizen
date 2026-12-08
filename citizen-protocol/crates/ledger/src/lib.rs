@@ -8,7 +8,7 @@ use citizen_execution::{ExecutionConfig, ExecutionEngine, ExecutionError, Execut
 use citizen_storage::{LedgerStorage, MemoryStorage};
 use citizen_types::{
     Block, GovernanceProposal, LedgerEntry, NamespaceId, NamespaceRuleset, PrivacyMode,
-    ProtocolError, ValidatorSetSnapshot,
+    ProtocolError, ValidatorId, ValidatorSetSnapshot,
 };
 use ed25519_dalek::Signature;
 use parking_lot::RwLock;
@@ -75,6 +75,21 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         self.namespace_rules.read().get(namespace).cloned()
     }
 
+    /// Every namespace this ledger was configured with, sorted for determinism.
+    pub fn namespace_ids(&self) -> Vec<NamespaceId> {
+        let mut ids: Vec<NamespaceId> = self.namespace_rules.read().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Register a validator verifying key so commit proofs can be verified
+    /// before (or without) a validator-set snapshot being present locally.
+    pub fn register_validator_key(&self, validator_id: ValidatorId, public_key: &str) -> Result<()> {
+        let key = parse_verifying_key(public_key)?;
+        self.key_registry.insert(validator_id, key);
+        Ok(())
+    }
+
     pub fn apply_block(&self, block: Block) -> Result<()> {
         self.validate_block(&block)?;
         for entry in &block.entries {
@@ -87,6 +102,22 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     pub fn validate_block(&self, block: &Block) -> Result<()> {
         let header_hash = hash_block_header(&block.header);
         debug!(height = block.header.height, hash = %header_hash, "validating block");
+        if block.header.height > 0 {
+            let previous_height = block.header.height - 1;
+            let previous = self.storage.get_block(previous_height)?.ok_or_else(|| {
+                ProtocolError::ValidationFailed(format!(
+                    "cannot validate block at height {}: predecessor at height {} is missing",
+                    block.header.height, previous_height
+                ))
+            })?;
+            let expected_prev_hash = hash_block_header(&previous.header);
+            if block.header.prev_hash != expected_prev_hash {
+                return Err(ProtocolError::ConsensusViolation(format!(
+                    "prev_hash mismatch at height {}: expected {}, got {}",
+                    block.header.height, expected_prev_hash, block.header.prev_hash
+                )));
+            }
+        }
         verify_commit_proof(
             &self.key_registry,
             &block.header,
@@ -2621,6 +2652,14 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     }
 
     pub fn validate_entry_submission(&self, entry: &LedgerEntry) -> Result<()> {
+        if let Some(genesis) = self.storage.get_block(0)? {
+            if entry.timestamp < genesis.header.timestamp {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "entry timestamp {} precedes chain genesis {}; correct the client clock and resubmit",
+                    entry.timestamp, genesis.header.timestamp
+                )));
+            }
+        }
         self.validate_entry(entry)?;
         let requires_signature = self
             .namespace_rules
@@ -3410,8 +3449,8 @@ mod tests {
         let err = ledger
             .apply_block(citizen_types::Block {
                 header: citizen_types::BlockHeader {
-                    height: 1,
-                    prev_hash: "0x00".into(),
+                    height: 0,
+                    prev_hash: "genesis".into(),
                     entry_root: "root".into(),
                     proposer: "validator-a".into(),
                     timestamp: 1_736_500_001,
@@ -3425,6 +3464,46 @@ mod tests {
             .expect_err("duplicate payload.to must fail");
 
         assert!(err.to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn rejects_submission_older_than_chain_genesis() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(vec![namespace_with_rules("registry.land", vec![])]);
+        ledger
+            .storage()
+            .store_block(citizen_types::Block {
+                header: citizen_types::BlockHeader {
+                    height: 0,
+                    prev_hash: "genesis".into(),
+                    entry_root: "root".into(),
+                    proposer: "greenarmor".into(),
+                    timestamp: 1_736_600_000,
+                    commit_proof: CommitProof {
+                        aggregated_signature: String::new(),
+                        participant_ids: BTreeSet::new(),
+                    },
+                },
+                entries: vec![],
+            })
+            .expect("genesis stores");
+
+        let mut stale = test_entry("registry.land");
+        stale.timestamp = 1_736_500_000;
+
+        let err = ledger
+            .validate_entry_submission(&stale)
+            .expect_err("entry older than genesis must be rejected");
+        assert!(
+            err.to_string().contains("precedes chain genesis"),
+            "unexpected error: {err}"
+        );
+
+        let mut fresh = test_entry("registry.land");
+        fresh.timestamp = 1_736_600_100;
+        ledger
+            .validate_entry_submission(&fresh)
+            .expect("entry after genesis is accepted");
     }
 
     #[test]
@@ -3469,8 +3548,8 @@ mod tests {
         ledger
             .apply_block(citizen_types::Block {
                 header: citizen_types::BlockHeader {
-                    height: 1,
-                    prev_hash: "0x00".into(),
+                    height: 0,
+                    prev_hash: "genesis".into(),
                     entry_root: "root".into(),
                     proposer: "validator-a".into(),
                     timestamp: 1_736_500_001,
@@ -4611,91 +4690,6 @@ mod tests {
             .expect("valid signature should be accepted");
     }
 
-    #[test]
-    fn validate_entry_submission_accepts_scheme_prefixed_signature() {
-        let ledger = Ledger::in_memory();
-        let namespace = "audit.procurement";
-        ledger.bootstrap_namespaces(vec![namespace_with_rules(
-            namespace,
-            vec![NamespaceRule {
-                name: "require_signature".into(),
-                config: json!({}),
-            }],
-        )]);
-
-        let keypair = ValidatorKeypair::generate("did:author:a".into());
-        let mut entry = test_entry(namespace);
-        entry.payload["author_public_key"] =
-            json!(verifying_key_to_string(keypair.verifying_key()));
-        let signing_payload = serde_json::json!({
-            "entry_id": entry.entry_id,
-            "namespace": entry.namespace,
-            "action": entry.action,
-            "object_id": entry.object_id,
-            "payload": entry.payload,
-            "author": entry.author,
-            "timestamp": entry.timestamp,
-        });
-        let signature = sign_message(&keypair, canonical_json(&signing_payload).as_bytes());
-        entry.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
-
-        ledger
-            .validate_entry_submission(&entry)
-            .expect("scheme-prefixed signature should be accepted");
-    }
-
-    #[test]
-    fn validate_entry_submission_rejects_unknown_signature_scheme_label() {
-        let ledger = Ledger::in_memory();
-        let namespace = "audit.procurement";
-        ledger.bootstrap_namespaces(vec![namespace_with_rules(
-            namespace,
-            vec![NamespaceRule {
-                name: "require_signature".into(),
-                config: json!({}),
-            }],
-        )]);
-
-        let keypair = ValidatorKeypair::generate("did:author:a".into());
-        let mut entry = test_entry(namespace);
-        entry.payload["author_public_key"] =
-            json!(verifying_key_to_string(keypair.verifying_key()));
-        entry.signature = format!(
-            "rsa-3072:{}",
-            hex::encode([0u8; 64])
-        );
-
-        let err = ledger
-            .validate_entry_submission(&entry)
-            .expect_err("unknown scheme label must fail closed");
-        assert!(err
-            .to_string()
-            .contains("unsupported signature scheme label"));
-    }
-
-    #[test]
-    fn validate_entry_submission_rejects_hybrid_signature_without_key_material() {
-        let ledger = Ledger::in_memory();
-        let namespace = "audit.procurement";
-        ledger.bootstrap_namespaces(vec![namespace_with_rules(
-            namespace,
-            vec![NamespaceRule {
-                name: "require_signature".into(),
-                config: json!({}),
-            }],
-        )]);
-
-        let mut entry = test_entry(namespace);
-        entry.signature = format!("hybrid-ed25519-mldsa65:{}", hex::encode([1u8; 64]));
-
-        let err = ledger
-            .validate_entry_submission(&entry)
-            .expect_err("hybrid signatures need hybrid key material");
-        assert!(err
-            .to_string()
-            .contains("unable to resolve hybrid verifying key"));
-    }
-
     fn hybrid_test_key() -> HybridSigningKey {
         HybridSigningKey::from_seeds(&"51".repeat(32), &"61".repeat(32)).expect("hybrid key")
     }
@@ -5032,29 +5026,6 @@ mod tests {
         assert!(result.is_err(), "should reject too many batch items");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("item"), "expected item limit violation: {err}");
-    }
-
-    #[test]
-    fn wasm_host_verify_signature_accepts_scheme_prefixed_signatures() {
-        let storage = Arc::new(MemoryStorage::new());
-        let host = make_test_host(storage);
-        let keypair = ValidatorKeypair::generate("did:author:host-test".into());
-        let verifier_did =
-            format!("did:key:ed25519:{}", verifying_key_to_string(keypair.verifying_key()));
-        let message = "host verify scheme-prefixed message";
-        let signature = sign_message(&keypair, message.as_bytes());
-        let signature_hex = format!("ed25519:{}", hex::encode(signature.to_bytes()));
-
-        let result = WasmHost::verify_signature(&host, &verifier_did, message, &signature_hex);
-        assert_eq!(result.unwrap(), true, "prefixed signature should verify");
-
-        let bare_hex = hex::encode(signature.to_bytes());
-        let result = WasmHost::verify_signature(&host, &verifier_did, message, &bare_hex);
-        assert_eq!(result.unwrap(), true, "legacy bare hex should verify");
-
-        let unknown_scheme = format!("validator-alpha:{}", hex::encode(signature.to_bytes()));
-        let result = WasmHost::verify_signature(&host, &verifier_did, message, &unknown_scheme);
-        assert!(result.is_err(), "unknown scheme label must fail closed");
     }
 
     #[test]

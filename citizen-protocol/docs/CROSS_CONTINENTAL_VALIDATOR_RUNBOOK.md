@@ -86,7 +86,7 @@ sudo ufw status
 
 ```bash
 # Download the latest citizen-node binary
-curl -L https://github.com/greenarmor/citizen-protocol/releases/latest/download/citizen-node-linux-x86_64 -o citizen-node
+curl -L https://github.com/Buidler-Solutions/citizen/releases/latest/download/citizen-node-linux-x86_64 -o citizen-node
 chmod +x citizen-node
 sudo mv citizen-node /usr/local/bin/
 
@@ -96,7 +96,7 @@ citizen-node --version
 
 For ARM64 servers (e.g., some Philippine hosting providers):
 ```bash
-curl -L https://github.com/greenarmor/citizen-protocol/releases/latest/download/citizen-node-linux-arm64 -o citizen-node
+curl -L https://github.com/Buidler-Solutions/citizen/releases/latest/download/citizen-node-linux-arm64 -o citizen-node
 ```
 
 ## 3. Latency Analysis and Timing Tuning

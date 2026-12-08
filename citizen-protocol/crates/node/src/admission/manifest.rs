@@ -41,6 +41,23 @@ pub struct SignedManifest {
     pub signatures: Vec<ManifestSignature>,
 }
 
+/// Comma-separated hex keys from the environment, e.g.
+/// `CITIZEN_MANIFEST_ACTIVE_KEYS=<hex>,<hex>`.
+fn runtime_manifest_keys(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .ok()
+        .map(|raw| parse_manifest_key_list(&raw))
+        .unwrap_or_default()
+}
+
+fn parse_manifest_key_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct ManifestKeyPolicy<'a> {
     active: HashSet<&'a str>,
@@ -66,7 +83,11 @@ impl SignedManifest {
     }
 
     pub fn canonical_payload_bytes(&self) -> Result<Vec<u8>, AdmissionError> {
-        serde_json::to_vec(&self.payload).map_err(AdmissionError::ManifestCanonicalization)
+        // Sorted-key canonical JSON, matching scripts/generate_signed_manifest.sh
+        // and the other canonical encodings in citizen_crypto.
+        let value = serde_json::to_value(&self.payload)
+            .map_err(AdmissionError::ManifestCanonicalization)?;
+        Ok(citizen_crypto::canonical_json(&value).into_bytes())
     }
 
     pub fn digest_hex(&self) -> Result<String, AdmissionError> {
@@ -107,10 +128,30 @@ impl SignedManifest {
     }
 
     pub fn verify_signatures_at(&self, now_unix_secs: i64) -> Result<(), AdmissionError> {
+        // Trusted signer keys come from the compiled identity plus optional
+        // runtime configuration, so operators can rotate the issuer without a
+        // rebuild. Without any configured key the manifest signature is only
+        // checked for self-consistency, which is not an authority gate.
+        let active_keys: Vec<String> = ACTIVE_MANIFEST_KEYS
+            .iter()
+            .map(|key| key.to_string())
+            .chain(runtime_manifest_keys("CITIZEN_MANIFEST_ACTIVE_KEYS"))
+            .collect();
+        let transition_keys: Vec<String> = TRANSITION_MANIFEST_KEYS
+            .iter()
+            .map(|key| key.to_string())
+            .chain(runtime_manifest_keys("CITIZEN_MANIFEST_TRANSITION_KEYS"))
+            .collect();
+        let revoked_keys: Vec<String> = REVOKED_MANIFEST_KEYS
+            .iter()
+            .map(|key| key.to_string())
+            .chain(runtime_manifest_keys("CITIZEN_MANIFEST_REVOKED_KEYS"))
+            .collect();
+
         let policy = ManifestKeyPolicy {
-            active: ACTIVE_MANIFEST_KEYS.iter().copied().collect(),
-            transition: TRANSITION_MANIFEST_KEYS.iter().copied().collect(),
-            revoked: REVOKED_MANIFEST_KEYS.iter().copied().collect(),
+            active: active_keys.iter().map(String::as_str).collect(),
+            transition: transition_keys.iter().map(String::as_str).collect(),
+            revoked: revoked_keys.iter().map(String::as_str).collect(),
             require_dual_signature_during_transition: REQUIRE_DUAL_SIGNATURE_DURING_TRANSITION,
             dual_signature_until_unix_secs: TRANSITION_DUAL_SIGNATURE_UNTIL_UNIX_SECS,
         };
@@ -295,6 +336,71 @@ mod tests {
     }
 
     #[test]
+    fn key_list_parsing_trims_and_drops_empty_entries() {
+        assert_eq!(
+            parse_manifest_key_list(" aa , bb ,, "),
+            vec!["aa".to_string(), "bb".to_string()]
+        );
+        assert!(parse_manifest_key_list("   ").is_empty());
+    }
+
+    #[test]
+    fn trusted_signer_is_accepted_and_rogue_signer_rejected() {
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]);
+        let rogue = ed25519_dalek::SigningKey::from_bytes(&[32u8; 32]);
+        let signer_key_id = hex::encode(signer.verifying_key().to_bytes());
+        let rogue_key_id = hex::encode(rogue.verifying_key().to_bytes());
+
+        let payload = ManifestPayload {
+            network_id: "citizen-testnet".into(),
+            genesis_hash: "genesis".into(),
+            boot_nodes: vec![],
+            validator_allowlist: vec![ManifestValidator {
+                validator_id: "validator-a".into(),
+                public_key: signer_key_id.clone(),
+            }],
+            issued_at: 1_700_000_000,
+            version: 1,
+            manifest_id: "m-1".into(),
+        };
+
+        let sign = |key: &ed25519_dalek::SigningKey| {
+            let mut manifest = SignedManifest {
+                payload: payload.clone(),
+                signatures: vec![],
+            };
+            let canonical = manifest.canonical_payload_bytes().expect("canonical");
+            use ed25519_dalek::Signer;
+            manifest.signatures = vec![ManifestSignature {
+                key_id: hex::encode(key.verifying_key().to_bytes()),
+                algorithm: "ed25519".into(),
+                signature: hex::encode(key.sign(&canonical).to_bytes()),
+            }];
+            manifest
+        };
+
+        let policy = ManifestKeyPolicy {
+            active: [signer_key_id.as_str()].into_iter().collect(),
+            transition: HashSet::new(),
+            revoked: HashSet::new(),
+            require_dual_signature_during_transition: false,
+            dual_signature_until_unix_secs: None,
+        };
+
+        sign(&signer)
+            .verify_signatures_with_policy(&policy, 1_700_000_100)
+            .expect("trusted signer must verify");
+
+        let err = sign(&rogue)
+            .verify_signatures_with_policy(&policy, 1_700_000_100)
+            .expect_err("rogue signer must be rejected");
+        assert!(
+            err.to_string().contains(&rogue_key_id),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn transition_window_requires_transition_signature() {
         let (active_signer, active_key_id) = test_keypair("active");
         let (_, transition_key_id) = test_keypair("transition");
@@ -377,7 +483,10 @@ mod tests {
             version: 1,
             manifest_id: "manifest".into(),
         };
-        let payload_bytes = serde_json::to_vec(&payload).expect("payload");
+        let payload_bytes = {
+            let value = serde_json::to_value(&payload).expect("payload value");
+            citizen_crypto::canonical_json(&value).into_bytes()
+        };
         let signatures = signers
             .into_iter()
             .map(|(signer, key_id)| ManifestSignature {
