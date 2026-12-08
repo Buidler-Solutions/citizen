@@ -22,7 +22,8 @@ dependencies:
   walletconnect_flutter_v2: ^2.3.0
   mobile_scanner: ^5.2.3
   local_auth: ^2.3.0
-
+  wasm_run_flutter: ^0.1.0
+  wasm_run: ^0.1.0+2
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -30,3 +31,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/pq/citizen_pq_wasm.wasm

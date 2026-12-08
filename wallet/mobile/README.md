@@ -61,6 +61,29 @@ Replicates the browser extension's exact derivation path:
 - **X25519** for encryption reader key (`did:key:x25519:<hex>`)
 - **ChaCha20-Poly1305** for hybrid transaction decryption
 - **AES-256-GCM** with PBKDF2 (210K iterations) for backup vault encryption
+- **X25519 + ML-KEM-768** for post-quantum DEK wraps, through the `citizen-pq-wasm`
+  module loaded by `lib/data/services/pq_wrap_service.dart`
+
+### Post-quantum wraps
+
+`assets/pq/citizen_pq_wasm.wasm` is the zero-import `citizen-pq-wasm` build. Regenerate it
+after changing `crates/pq-wasm` or `crates/pqwrap`:
+
+```bash
+./scripts/build_pq_wasm.sh
+```
+
+Unwrapping a hybrid wrap needs a WASM runtime. `flutter test` on a desktop host resolves
+`libwasm_run_dart.dylib` from the package tool directory, so run the one-time setup first:
+
+```bash
+dart run wasm_run:setup
+flutter test test/pq_wrap_service_test.dart
+```
+
+`test/pq_wrap_service_test.dart` unwraps the Rust-produced vector from
+`citizen-protocol/docs/test-vectors/pq/dek_wrap_hybrid.json` and checks that a mismatched
+wrap context is rejected. Device-level validation on iOS and Android is still pending.
 
 ## Architecture
 

@@ -1,0 +1,75 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:citizen_wallet_mobile/data/services/pq_wrap_service.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late PqWrapService service;
+  late Map<String, dynamic> vectors;
+
+  setUpAll(() async {
+    final wasm = File('assets/pq/citizen_pq_wasm.wasm').readAsBytesSync();
+    service = await PqWrapService.load(wasm);
+    final vectorFile = File(
+      '../../citizen-protocol/docs/test-vectors/pq/dek_wrap_hybrid.json',
+    );
+    vectors = jsonDecode(vectorFile.readAsStringSync()) as Map<String, dynamic>;
+  });
+
+  Map<String, dynamic> firstVector() =>
+      (vectors['vectors'] as List<dynamic>).first as Map<String, dynamic>;
+
+  test('unwraps the Rust-produced hybrid wrap', () async {
+    final vector = firstVector();
+    final dekHex = await service.unwrapDek(
+      wrappedDekHex: vector['expected_wrapped_dek_hex'] as String,
+      readerX25519Secret: _hexBytes(vector['reader_x25519_secret_hex'] as String),
+      readerMlkemSeedHex: vector['reader_mlkem_seed_hex'] as String,
+      authorX25519Public: await _authorPublicKey(vector),
+      wrapContext: vector['wrap_context'] as String,
+      readerDid: vector['reader_did'] as String,
+    );
+    expect(dekHex, vector['dek_hex']);
+  });
+
+  test('rejects a wrap under a different context', () async {
+    final vector = firstVector();
+    await expectLater(
+      service.unwrapDek(
+        wrappedDekHex: vector['expected_wrapped_dek_hex'] as String,
+        readerX25519Secret: _hexBytes(vector['reader_x25519_secret_hex'] as String),
+        readerMlkemSeedHex: vector['reader_mlkem_seed_hex'] as String,
+        authorX25519Public: await _authorPublicKey(vector),
+        wrapContext: 'entry:other',
+        readerDid: vector['reader_did'] as String,
+      ),
+      throwsA(isA<PqWrapException>()),
+    );
+  });
+}
+
+Future<Uint8List> _authorPublicKey(Map<String, dynamic> vector) async {
+  final declared = vector['author_x25519_public_key_hex'] as String?;
+  if (declared != null) {
+    return _hexBytes(declared);
+  }
+  final keyPair = await X25519().newKeyPairFromSeed(
+    _hexBytes(vector['author_x25519_secret_hex'] as String),
+  );
+  final publicKey = await keyPair.extractPublicKey();
+  return Uint8List.fromList(publicKey.bytes);
+}
+
+Uint8List _hexBytes(String hex) {
+  final bytes = Uint8List(hex.length ~/ 2);
+  for (var index = 0; index < bytes.length; index++) {
+    bytes[index] = int.parse(hex.substring(index * 2, index * 2 + 2), radix: 16);
+  }
+  return bytes;
+}
