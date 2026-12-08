@@ -2,6 +2,8 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 export const HYBRID_SIGNATURE_SCHEME_LABEL = "hybrid-ed25519-mldsa65";
+export const PREVOTE_SIGNING_DOMAIN = "citizen.prevote.v1";
+export const COMMIT_PROOF_SIGNING_DOMAIN = "citizen.commit.v1";
 export const ED25519_SEED_BYTES = 32;
 export const MLDSA65_SEED_BYTES = 32;
 export const ED25519_PUBLIC_KEY_BYTES = 32;
@@ -95,6 +97,23 @@ export function hybridPublicKeys(keyring: HybridSigningKeyring): HybridPublicKey
     publicKeyHex,
     did: `did:key:${HYBRID_SIGNATURE_SCHEME_LABEL}:${publicKeyHex}`
   };
+}
+
+function canonicalJson(value: Record<string, string | number>): string {
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${JSON.stringify(value[key])}`).join(",")}}`;
+}
+
+export function prevoteSigningMessage(
+  height: number,
+  blockHash: string,
+  validatorId: string
+): string {
+  return canonicalJson({ block_hash: blockHash, height, validator_id: validatorId });
+}
+
+export function commitProofSigningMessage(height: number, blockHash: string): string {
+  return canonicalJson({ block_hash: blockHash, height });
 }
 
 export function hybridSigningPreimage(domain: string, message: string | Uint8Array): Uint8Array {

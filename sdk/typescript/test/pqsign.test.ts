@@ -6,8 +6,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  COMMIT_PROOF_SIGNING_DOMAIN,
   HYBRID_SIGNATURE_SCHEME_LABEL,
   HYBRID_SIGNATURE_BYTES,
+  PREVOTE_SIGNING_DOMAIN,
+  commitProofSigningMessage,
+  prevoteSigningMessage,
   generateHybridKeyring,
   hybridKeyringFromSeeds,
   hybridPublicKeys,
@@ -140,5 +144,30 @@ test("TypeScript hybrid verification rejects tampering, foreign domains, and str
       message: vector.message_utf8,
       signature: vector.expected_signature
     })
+  );
+});
+
+test("consensus message builders match the Rust canonical strings", () => {
+  assert.equal(
+    prevoteSigningMessage(42, "sha256:abc", "validator-alpha"),
+    '{"block_hash":"sha256:abc","height":42,"validator_id":"validator-alpha"}'
+  );
+  assert.equal(
+    commitProofSigningMessage(42, "sha256:abc"),
+    '{"block_hash":"sha256:abc","height":42}'
+  );
+  assert.equal(PREVOTE_SIGNING_DOMAIN, "citizen.prevote.v1");
+  assert.equal(COMMIT_PROOF_SIGNING_DOMAIN, "citizen.commit.v1");
+});
+
+test("hybrid signatures verify per consensus domain and not across domains", () => {
+  const keyring = generateHybridKeyring();
+  const publicKeys = hybridPublicKeys(keyring);
+  const prevote = prevoteSigningMessage(7, "sha256:block", "validator-a");
+  const signature = signHybrid({ keyring, domain: PREVOTE_SIGNING_DOMAIN, message: prevote });
+
+  verifyHybrid({ publicKeys, domain: PREVOTE_SIGNING_DOMAIN, message: prevote, signature });
+  assert.throws(() =>
+    verifyHybrid({ publicKeys, domain: COMMIT_PROOF_SIGNING_DOMAIN, message: prevote, signature })
   );
 });
