@@ -1,0 +1,25 @@
+{
+  "status": "pending",
+  "updated": "2026-12-09",
+  "gates": {
+    "audit": {
+      "state": "pending",
+      "evidence": null
+    },
+    "fuzz_soak": {
+      "state": "in_progress",
+      "consecutive_green_nights": 0,
+      "required_nights": 7
+    },
+    "mobile_device_validation": {
+      "state": "pending",
+      "ios": false,
+      "android": false
+    },
+    "rollback_rehearsal": {
+      "state": "pending",
+      "evidence": null
+    }
+  },
+  "enforced_namespaces": []
+}

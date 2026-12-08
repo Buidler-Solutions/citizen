@@ -2132,6 +2132,150 @@ mldsa_signing_key_hex = "{}"
 
 
 
+
+    fn config_toml_paths(dir: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return paths;
+        };
+        for entry in entry_flatten(entries) {
+            let path = entry.path();
+            if path.is_dir() {
+                paths.extend(config_toml_paths(&path));
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    fn entry_flatten(entries: fs::ReadDir) -> Vec<fs::DirEntry> {
+        entries.flatten().collect()
+    }
+
+    fn pq_enforcement_offenders(dir: &Path, status: &serde_json::Value) -> Vec<String> {
+        let ready = status["status"].as_str() == Some("ready");
+        let enforced: BTreeSet<String> = status["enforced_namespaces"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut offenders = Vec::new();
+        for path in config_toml_paths(dir) {
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(config) = toml::from_str::<NodeConfig>(&raw) else {
+                continue;
+            };
+            for namespace in &config.namespaces {
+                for rule in &namespace.validators {
+                    if rule.name != "require_signature_scheme" {
+                        continue;
+                    }
+                    let Some(scheme) = rule.config.get("scheme").and_then(|value| value.as_str())
+                    else {
+                        continue;
+                    };
+                    if scheme == "ed25519" {
+                        continue;
+                    }
+                    if !ready && !enforced.contains(&namespace.descriptor.namespace) {
+                        offenders.push(format!(
+                            "{} requires {scheme} on {}",
+                            path.display(),
+                            namespace.descriptor.namespace
+                        ));
+                    }
+                }
+            }
+        }
+        offenders
+    }
+
+    #[test]
+    fn pq_enforcement_requires_readiness_signoff() {
+        let status_path = Path::new("../../config/pq/enforcement-status.json");
+        let status: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(status_path).expect("enforcement status file is readable"),
+        )
+        .expect("enforcement status file is valid JSON");
+        let gates = status["gates"].as_object().expect("gates object");
+        for gate in [
+            "audit",
+            "fuzz_soak",
+            "mobile_device_validation",
+            "rollback_rehearsal",
+        ] {
+            assert!(gates.contains_key(gate), "status file must track the {gate} gate");
+        }
+        let offenders = pq_enforcement_offenders(Path::new("../../config"), &status);
+        assert!(
+            offenders.is_empty(),
+            "post-quantum enforcement is gated on config/pq/enforcement-status.json: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn pq_enforcement_gate_blocks_until_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "citizen-pq-gate-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).expect("temp config dir");
+        fs::write(
+            dir.join("validator.toml"),
+            r#"validator_id = "validator-alpha"
+[[namespaces]]
+descriptor.namespace = "audit.procurement"
+descriptor.version = 2
+descriptor.rules_hash = "rules-v2"
+descriptor.governed_by = "governance"
+writers = []
+[[namespaces.validators]]
+name = "require_signature_scheme"
+config = { scheme = "hybrid-ed25519-mldsa65" }
+"#,
+        )
+        .expect("temp config");
+
+        let pending: serde_json::Value = json!({
+            "status": "pending",
+            "gates": {
+                "audit": {"state": "pending"},
+                "fuzz_soak": {"state": "pending"},
+                "mobile_device_validation": {"state": "pending"},
+                "rollback_rehearsal": {"state": "pending"}
+            },
+            "enforced_namespaces": []
+        });
+        let offenders = pq_enforcement_offenders(&dir, &pending);
+        assert_eq!(offenders.len(), 1, "pending status must block enforcement");
+
+        let ready = json!({
+            "status": "ready",
+            "gates": {
+                "audit": {"state": "closed"},
+                "fuzz_soak": {"state": "green"},
+                "mobile_device_validation": {"state": "passed"},
+                "rollback_rehearsal": {"state": "rehearsed"}
+            },
+            "enforced_namespaces": ["audit.procurement"]
+        });
+        assert!(
+            pq_enforcement_offenders(&dir, &ready).is_empty(),
+            "ready status must allow the recorded namespace"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn triolet_configs_bootstrap_the_checkpoint_anchor_namespace() {
         for name in ["alpha", "beta", "gamma"] {
