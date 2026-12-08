@@ -218,6 +218,20 @@ pub fn canonical_json(value: &Value) -> String {
     }
 }
 
+pub const ENTRY_SIGNING_DOMAIN_V2: &str = "citizen.entry.v2";
+
+pub fn entry_signing_message(entry: &LedgerEntry) -> String {
+    canonical_json(&serde_json::json!({
+        "entry_id": entry.entry_id,
+        "namespace": entry.namespace,
+        "action": entry.action,
+        "object_id": entry.object_id,
+        "payload": entry.payload,
+        "author": entry.author,
+        "timestamp": entry.timestamp,
+    }))
+}
+
 pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let normalized = serde_json::to_value(value).map_err(|err| {
         ProtocolError::crypto(format!("failed to serialize canonical value: {err}"))
@@ -592,5 +606,36 @@ mod tests {
     fn parse_signature_for_scheme_rejects_malformed_ed25519_hex() {
         assert!(parse_signature_for_scheme(SignatureScheme::Ed25519, "not-hex").is_err());
         assert!(parse_signature_for_scheme(SignatureScheme::Ed25519, "0011").is_err());
+    }
+
+    #[test]
+    fn entry_signing_message_matches_legacy_field_set() {
+        let entry: LedgerEntry = serde_json::from_value(serde_json::json!({
+            "entry_id": "00000000-0000-0000-0000-000000000000",
+            "namespace": "audit.procurement",
+            "action": "RECORD_EVENT",
+            "object_id": "LOT-1",
+            "payload": {"b": 2, "a": 1},
+            "author": "did:key:ed25519:0011",
+            "signature": "ed25519:ff",
+            "timestamp": 1_736_500_000
+        }))
+        .expect("entry fixture");
+
+        let expected = canonical_json(&serde_json::json!({
+            "entry_id": entry.entry_id,
+            "namespace": entry.namespace,
+            "action": entry.action,
+            "object_id": entry.object_id,
+            "payload": entry.payload,
+            "author": entry.author,
+            "timestamp": entry.timestamp,
+        }));
+        assert_eq!(entry_signing_message(&entry), expected);
+        assert_eq!(
+            entry_signing_message(&entry),
+            entry_signing_message(&entry),
+            "entry signing message must be deterministic"
+        );
     }
 }

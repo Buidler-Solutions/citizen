@@ -1,7 +1,9 @@
 use citizen_crypto::{
-    hash_block_header, parse_signature_for_scheme, parse_verifying_key, split_signature_scheme,
-    verify_commit_proof, verify_signature, KeyRegistry,
+    entry_signing_message, hash_block_header, parse_signature_for_scheme, parse_verifying_key,
+    split_signature_scheme, verify_commit_proof, verify_signature, KeyRegistry, SignatureScheme,
+    ENTRY_SIGNING_DOMAIN_V2,
 };
+use citizen_pqsign::HybridVerifyingKey;
 use citizen_execution::{ExecutionConfig, ExecutionEngine, ExecutionError, ExecutionResult, WasmHost};
 use citizen_storage::{LedgerStorage, MemoryStorage};
 use citizen_types::{
@@ -19,6 +21,11 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 type RuleHandler<S> = dyn Fn(&Ledger<S>, &LedgerEntry, &Value) -> Result<()> + Send + Sync;
+
+enum ResolvedSubmissionKey {
+    Ed25519(ed25519_dalek::VerifyingKey),
+    Hybrid(HybridVerifyingKey),
+}
 
 pub struct Ledger<S: LedgerStorage + 'static> {
     storage: Arc<S>,
@@ -167,6 +174,7 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     fn validate_rule(&self, entry: &LedgerEntry, rule_name: &str, config: &Value) -> Result<()> {
         match rule_name {
             "require_signature" => self.require_signature(entry),
+            "require_signature_scheme" => self.require_signature_scheme(entry, config),
             // Backwards-compatible alias for existing configs.
             "prevent_double_transfer" => {
                 self.unique_by_field(entry, &Value::String("object_id".into()))
@@ -2622,7 +2630,9 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                 ruleset
                     .validators
                     .iter()
-                    .any(|rule| rule.name == "require_signature")
+                    .any(|rule| {
+                        rule.name == "require_signature" || rule.name == "require_signature_scheme"
+                    })
             })
             .unwrap_or(false);
         if requires_signature {
@@ -2632,28 +2642,40 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     }
 
     fn verify_submission_signature(&self, entry: &LedgerEntry) -> Result<()> {
-        let verifying_key = self.resolve_submission_verifying_key(entry)?;
-        let signing_payload = serde_json::json!({
-            "entry_id": entry.entry_id,
-            "namespace": entry.namespace,
-            "action": entry.action,
-            "object_id": entry.object_id,
-            "payload": entry.payload,
-            "author": entry.author,
-            "timestamp": entry.timestamp,
-        });
-        let canonical_payload = canonical_json(&signing_payload);
         let (scheme, signature_payload) =
             split_signature_scheme(&entry.signature).map_err(|err| {
                 ProtocolError::ValidationFailed(format!("invalid signature encoding: {err}"))
             })?;
-        let signature = parse_signature_for_scheme(scheme, signature_payload).map_err(|err| {
-            ProtocolError::ValidationFailed(format!("invalid submission signature: {err}"))
-        })?;
-        if !verify_signature(&verifying_key, canonical_payload.as_bytes(), &signature) {
-            return Err(ProtocolError::ValidationFailed(
-                "signature verification failed for submission entry".to_string(),
-            ));
+        let signing_message = entry_signing_message(entry);
+
+        match self.resolve_submission_verifying_key(entry, scheme)? {
+            ResolvedSubmissionKey::Ed25519(verifying_key) => {
+                let signature =
+                    parse_signature_for_scheme(SignatureScheme::Ed25519, signature_payload)
+                        .map_err(|err| {
+                            ProtocolError::ValidationFailed(format!(
+                                "invalid submission signature: {err}"
+                            ))
+                        })?;
+                if !verify_signature(&verifying_key, signing_message.as_bytes(), &signature) {
+                    return Err(ProtocolError::ValidationFailed(
+                        "signature verification failed for submission entry".to_string(),
+                    ));
+                }
+            }
+            ResolvedSubmissionKey::Hybrid(verifying_key) => {
+                citizen_pqsign::verify_hybrid(
+                    &verifying_key,
+                    ENTRY_SIGNING_DOMAIN_V2,
+                    signing_message.as_bytes(),
+                    &entry.signature,
+                )
+                .map_err(|err| {
+                    ProtocolError::ValidationFailed(format!(
+                        "hybrid signature verification failed for submission entry: {err}"
+                    ))
+                })?;
+            }
         }
         Ok(())
     }
@@ -2661,34 +2683,96 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     fn resolve_submission_verifying_key(
         &self,
         entry: &LedgerEntry,
-    ) -> Result<ed25519_dalek::VerifyingKey> {
-        if let Some(public_key_hex) = entry
-            .payload
-            .get("author_public_key")
-            .and_then(Value::as_str)
-        {
-            return parse_verifying_key(public_key_hex).map_err(|err| {
-                ProtocolError::ValidationFailed(format!("invalid payload.author_public_key: {err}"))
-            });
-        }
+        scheme: SignatureScheme,
+    ) -> Result<ResolvedSubmissionKey> {
+        match scheme {
+            SignatureScheme::Ed25519 => {
+                if let Some(public_key_hex) =
+                    entry.payload.get("author_public_key").and_then(Value::as_str)
+                {
+                    return parse_verifying_key(public_key_hex)
+                        .map(ResolvedSubmissionKey::Ed25519)
+                        .map_err(|err| {
+                            ProtocolError::ValidationFailed(format!(
+                                "invalid payload.author_public_key: {err}"
+                            ))
+                        });
+                }
 
-        if let Some(encoded_key) = entry.author.strip_prefix("did:key:") {
-            let hex_key = encoded_key
-                .strip_prefix("ed25519:")
-                .or_else(|| encoded_key.strip_prefix("x25519:"))
-                .unwrap_or(encoded_key);
-            return parse_verifying_key(hex_key).map_err(|err| {
-                ProtocolError::ValidationFailed(format!("invalid did:key author public key: {err}"))
-            });
-        }
+                if let Some(encoded_key) = entry.author.strip_prefix("did:key:") {
+                    let hex_key = encoded_key
+                        .strip_prefix("ed25519:")
+                        .or_else(|| encoded_key.strip_prefix("x25519:"))
+                        .unwrap_or(encoded_key);
+                    return parse_verifying_key(hex_key)
+                        .map(ResolvedSubmissionKey::Ed25519)
+                        .map_err(|err| {
+                            ProtocolError::ValidationFailed(format!(
+                                "invalid did:key author public key: {err}"
+                            ))
+                        });
+                }
 
-        if let Some(key) = self.key_registry.get(&entry.author) {
-            return Ok(key);
-        }
+                if let Some(key) = self.key_registry.get(&entry.author) {
+                    return Ok(ResolvedSubmissionKey::Ed25519(key));
+                }
 
-        Err(ProtocolError::ValidationFailed(
-            "unable to resolve verifying key for submission; provide payload.author_public_key, use did:key author, or register author in validator key registry".to_string(),
-        ))
+                Err(ProtocolError::ValidationFailed(
+                    "unable to resolve verifying key for submission; provide payload.author_public_key, use did:key author, or register author in validator key registry".to_string(),
+                ))
+            }
+            SignatureScheme::HybridEd25519MlDsa65 => {
+                if let Some(public_key_hex) =
+                    entry.payload.get("author_public_key").and_then(Value::as_str)
+                {
+                    return HybridVerifyingKey::from_public_key_hex(public_key_hex)
+                        .map(ResolvedSubmissionKey::Hybrid)
+                        .map_err(|err| {
+                            ProtocolError::ValidationFailed(format!(
+                                "invalid payload.author_public_key: {err}"
+                            ))
+                        });
+                }
+
+                let hybrid_prefix =
+                    format!("did:key:{}:", SignatureScheme::HybridEd25519MlDsa65.as_label());
+                if entry.author.starts_with(&hybrid_prefix) {
+                    return HybridVerifyingKey::from_did(&entry.author)
+                        .map(ResolvedSubmissionKey::Hybrid)
+                        .map_err(|err| {
+                            ProtocolError::ValidationFailed(format!(
+                                "invalid did:key author public key: {err}"
+                            ))
+                        });
+                }
+
+                Err(ProtocolError::ValidationFailed(format!(
+                    "unable to resolve hybrid verifying key for submission; provide payload.author_public_key or use a {hybrid_prefix} author"
+                )))
+            }
+            SignatureScheme::SlhDsa128s => Err(ProtocolError::ValidationFailed(
+                "signature scheme slhdsa-128s is not supported for submission verification yet"
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn require_signature_scheme(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
+        let required_label = config.get("scheme").and_then(Value::as_str).ok_or_else(|| {
+            ProtocolError::ValidationFailed(
+                "require_signature_scheme rule requires a `scheme` string".to_string(),
+            )
+        })?;
+        let required = SignatureScheme::parse_label(required_label)?;
+        let (actual, _) = split_signature_scheme(&entry.signature)?;
+        if actual != required {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "namespace requires signature scheme '{}' but entry uses '{}'",
+                required.as_label(),
+                actual.as_label()
+            )));
+        }
+        Ok(())
     }
 
     pub fn apply_entry(&self, entry: LedgerEntry) -> Result<()> {
@@ -3174,7 +3258,11 @@ impl Ledger<MemoryStorage> {
 mod tests {
     use super::Ledger;
     use crate::canonical_json;
-    use citizen_crypto::{sign_message, verifying_key_to_string, ValidatorKeypair};
+    use citizen_crypto::{
+        entry_signing_message, sign_message, verifying_key_to_string, ValidatorKeypair,
+        ENTRY_SIGNING_DOMAIN_V2,
+    };
+    use citizen_pqsign::{sign_hybrid, HybridSigningKey};
     use citizen_execution::WasmHost;
     use citizen_storage::{LedgerStorage, MemoryStorage};
     use citizen_types::{
@@ -4586,7 +4674,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_entry_submission_rejects_post_quantum_scheme_until_implemented() {
+    fn validate_entry_submission_rejects_hybrid_signature_without_key_material() {
         let ledger = Ledger::in_memory();
         let namespace = "audit.procurement";
         ledger.bootstrap_namespaces(vec![namespace_with_rules(
@@ -4597,19 +4685,196 @@ mod tests {
             }],
         )]);
 
-        let keypair = ValidatorKeypair::generate("did:author:a".into());
         let mut entry = test_entry(namespace);
-        entry.payload["author_public_key"] =
-            json!(verifying_key_to_string(keypair.verifying_key()));
-        entry.signature = format!(
-            "hybrid-ed25519-mldsa65:{}",
-            hex::encode([1u8; 64])
-        );
+        entry.signature = format!("hybrid-ed25519-mldsa65:{}", hex::encode([1u8; 64]));
 
         let err = ledger
             .validate_entry_submission(&entry)
-            .expect_err("post-quantum scheme labels must fail closed until verification lands");
-        assert!(err.to_string().contains("not implemented yet"));
+            .expect_err("hybrid signatures need hybrid key material");
+        assert!(err
+            .to_string()
+            .contains("unable to resolve hybrid verifying key"));
+    }
+
+    fn hybrid_test_key() -> HybridSigningKey {
+        HybridSigningKey::from_seeds(&"51".repeat(32), &"61".repeat(32)).expect("hybrid key")
+    }
+
+    fn sign_entry_hybrid(entry: &mut LedgerEntry, key: &HybridSigningKey, domain: &str) {
+        entry.signature = sign_hybrid(key, domain, entry_signing_message(entry).as_bytes());
+    }
+
+    fn ed25519_signed_entry(namespace: &str) -> LedgerEntry {
+        let keypair = ValidatorKeypair::generate("did:author:a".into());
+        let mut entry = test_entry(namespace);
+        entry.author = format!(
+            "did:key:ed25519:{}",
+            verifying_key_to_string(keypair.verifying_key())
+        );
+        let signing_payload = serde_json::json!({
+            "entry_id": entry.entry_id,
+            "namespace": entry.namespace,
+            "action": entry.action,
+            "object_id": entry.object_id,
+            "payload": entry.payload,
+            "author": entry.author,
+            "timestamp": entry.timestamp,
+        });
+        let signature = sign_message(&keypair, canonical_json(&signing_payload).as_bytes());
+        entry.signature = format!("ed25519:{}", hex::encode(signature.to_bytes()));
+        entry
+    }
+
+    #[test]
+    fn validate_entry_submission_accepts_hybrid_signature() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let key = hybrid_test_key();
+        let mut entry = test_entry(namespace);
+        entry.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut entry, &key, ENTRY_SIGNING_DOMAIN_V2);
+
+        ledger
+            .validate_entry_submission(&entry)
+            .expect("hybrid signature should be accepted");
+    }
+
+    #[test]
+    fn validate_entry_submission_rejects_hybrid_signature_with_wrong_domain() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let key = hybrid_test_key();
+        let mut entry = test_entry(namespace);
+        entry.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut entry, &key, "citizen.sig.v1");
+
+        let err = ledger
+            .validate_entry_submission(&entry)
+            .expect_err("v1 domain signature must be rejected for entries");
+        assert!(err
+            .to_string()
+            .contains("hybrid signature verification failed"));
+    }
+
+    #[test]
+    fn validate_entry_submission_rejects_tampered_hybrid_entry() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+
+        let key = hybrid_test_key();
+        let mut entry = test_entry(namespace);
+        entry.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut entry, &key, ENTRY_SIGNING_DOMAIN_V2);
+        entry.payload["to"] = json!("did:mallory");
+
+        let err = ledger
+            .validate_entry_submission(&entry)
+            .expect_err("tampered hybrid entry must be rejected");
+        assert!(err
+            .to_string()
+            .contains("hybrid signature verification failed"));
+    }
+
+    #[test]
+    fn require_signature_scheme_enforces_configured_scheme() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature_scheme".into(),
+                config: json!({"scheme": "hybrid-ed25519-mldsa65"}),
+            }],
+        )]);
+
+        let ed25519_entry = ed25519_signed_entry(namespace);
+        let err = ledger
+            .validate_entry_submission(&ed25519_entry)
+            .expect_err("ed25519 entry must fail a hybrid-required namespace");
+        assert!(err
+            .to_string()
+            .contains("requires signature scheme 'hybrid-ed25519-mldsa65'"));
+
+        let key = hybrid_test_key();
+        let mut garbage_hybrid = test_entry(namespace);
+        garbage_hybrid.author = key.verifying_key().to_did();
+        garbage_hybrid.signature = format!(
+            "hybrid-ed25519-mldsa65:{}",
+            hex::encode(vec![0u8; 3373])
+        );
+        let err = ledger
+            .validate_entry_submission(&garbage_hybrid)
+            .expect_err("scheme rule must also trigger cryptographic verification");
+        assert!(err
+            .to_string()
+            .contains("hybrid signature verification failed"));
+
+        let mut entry = test_entry(namespace);
+        entry.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut entry, &key, ENTRY_SIGNING_DOMAIN_V2);
+        ledger
+            .validate_entry_submission(&entry)
+            .expect("hybrid entry satisfies the scheme rule");
+    }
+
+    #[test]
+    fn require_signature_scheme_accepts_ed25519_when_configured() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature_scheme".into(),
+                config: json!({"scheme": "ed25519"}),
+            }],
+        )]);
+
+        ledger
+            .validate_entry_submission(&ed25519_signed_entry(namespace))
+            .expect("ed25519 entry satisfies the ed25519 scheme rule");
+    }
+
+    #[test]
+    fn require_signature_scheme_rejects_unknown_config_scheme() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            namespace,
+            vec![NamespaceRule {
+                name: "require_signature_scheme".into(),
+                config: json!({"scheme": "rsa-3072"}),
+            }],
+        )]);
+
+        let err = ledger
+            .validate_entry_submission(&test_entry(namespace))
+            .expect_err("unknown configured scheme must fail closed");
+        assert!(err
+            .to_string()
+            .contains("unsupported signature scheme label"));
     }
 
     #[test]

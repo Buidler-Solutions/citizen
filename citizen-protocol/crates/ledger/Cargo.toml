@@ -7,6 +7,7 @@ license = "Apache-2.0"
 [dependencies]
 citizen-types = { path = "../types" }
 citizen-crypto = { path = "../crypto" }
+citizen-pqsign = { path = "../pqsign" }
 citizen-storage = { path = "../storage" }
 citizen-execution = { path = "../execution" }
 serde = { workspace = true }

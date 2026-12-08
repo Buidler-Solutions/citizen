@@ -795,6 +795,7 @@ dependencies = [
  "chrono",
  "citizen-crypto",
  "citizen-execution",
+ "citizen-pqsign",
  "citizen-storage",
  "citizen-types",
  "citizen-wallet",
