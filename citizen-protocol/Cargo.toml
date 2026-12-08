@@ -21,6 +21,7 @@ members = [
     "tools/validator-keygen",
 ]
 resolver = "2"
+exclude = ["fuzz"]
 
 [workspace.package]
 authors = ["Citizen Protocol <dev@citizen.org>"]

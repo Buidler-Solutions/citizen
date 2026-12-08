@@ -80,6 +80,7 @@ The triolet localnet configs bootstrap `checkpoint.anchor` on all three validato
 - `docs/test-vectors/pq/sig_hybrid.json`: deterministic Rust signature vector, verified byte for byte by Rust, the SDK, and the browser wallet.
 - `scripts/pq_wasm_smoke.mjs`: instantiates the built WASM module with no imports and checks the wrap vectors plus deterministic reproduction.
 - `npm run interop:pqkem` and `npm run interop:pqsign` in `sdk/typescript` prove live Rust and TypeScript interop in both directions.
+- `fuzz/` holds libFuzzer targets for the highest-risk parsers: `signature_scheme` (scheme label plus signature parsing), `commit_proof_segments` (scheme dispatch over arbitrary proof strings), and `hybrid_wrap` (hybrid DEK unwrap wire format). Run them with `cargo install cargo-fuzz` followed by `cargo fuzz run signature_scheme` from `citizen-protocol`.
 - CI: the `pqkem-interop` job runs the interop scripts, builds the WASM module, and runs its smoke.
 
 ## Key generation
