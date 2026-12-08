@@ -82,6 +82,7 @@ pub struct HybridSigningKey {
     mldsa_seed: Zeroizing<[u8; MLDSA65_SEED_BYTES]>,
 }
 
+#[derive(Clone)]
 pub struct HybridVerifyingKey {
     ed25519: Ed25519VerifyingKey,
     mldsa: MlDsaVerifyingKey<MlDsa65>,

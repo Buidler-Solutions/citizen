@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+citizen-pqsign = { path = "../pqsign" }
 citizen-types = { path = "../types" }
 serde = { workspace = true }
 serde_json = { workspace = true }

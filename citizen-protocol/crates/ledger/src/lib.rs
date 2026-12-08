@@ -3457,6 +3457,7 @@ mod tests {
                     commit_proof: CommitProof {
                         aggregated_signature: "".into(),
                         participant_ids: BTreeSet::new(),
+                        proof_scheme: None,
                     },
                 },
                 entries: vec![second],
@@ -3482,6 +3483,7 @@ mod tests {
                     commit_proof: CommitProof {
                         aggregated_signature: String::new(),
                         participant_ids: BTreeSet::new(),
+                        proof_scheme: None,
                     },
                 },
                 entries: vec![],
@@ -3556,6 +3558,7 @@ mod tests {
                     commit_proof: CommitProof {
                         aggregated_signature: "".into(),
                         participant_ids: BTreeSet::new(),
+                        proof_scheme: None,
                     },
                 },
                 entries: vec![entry],

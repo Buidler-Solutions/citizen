@@ -1,3 +1,6 @@
+use citizen_pqsign::{
+    verify_hybrid, HybridVerifyingKey, COMMIT_PROOF_SIGNING_DOMAIN,
+};
 use citizen_types::{
     Block, BlockHeader, CommitProof, GovernanceVote, LedgerEntry, ProtocolError, ValidatorId,
 };
@@ -147,6 +150,7 @@ impl ValidatorKeypair {
 #[derive(Clone, Default)]
 pub struct KeyRegistry {
     inner: Arc<RwLock<BTreeMap<ValidatorId, VerifyingKey>>>,
+    hybrid_inner: Arc<RwLock<BTreeMap<ValidatorId, HybridVerifyingKey>>>,
 }
 
 impl KeyRegistry {
@@ -160,6 +164,14 @@ impl KeyRegistry {
 
     pub fn get(&self, validator_id: &ValidatorId) -> Option<VerifyingKey> {
         self.inner.read().get(validator_id).copied()
+    }
+
+    pub fn insert_hybrid(&self, validator_id: ValidatorId, key: HybridVerifyingKey) {
+        self.hybrid_inner.write().insert(validator_id, key);
+    }
+
+    pub fn get_hybrid(&self, validator_id: &ValidatorId) -> Option<HybridVerifyingKey> {
+        self.hybrid_inner.read().get(validator_id).cloned()
     }
 }
 
@@ -278,6 +290,7 @@ pub fn aggregate_signatures(
     Ok(CommitProof {
         aggregated_signature: encode_signatures(signatures),
         participant_ids: signatures.keys().cloned().collect(),
+        proof_scheme: None,
     })
 }
 
@@ -307,6 +320,37 @@ pub fn verify_commit_proof(
         )));
     }
     let message = hash_block_header(header);
+    match proof.proof_scheme.as_deref() {
+        None | Some("ed25519") => {
+            verify_ed25519_commit_proof(registry, header, proof, &message)?;
+        }
+        Some(scheme_label) => {
+            let scheme = SignatureScheme::parse_label(scheme_label)?;
+            match scheme {
+                SignatureScheme::Ed25519 => {
+                    verify_ed25519_commit_proof(registry, header, proof, &message)?;
+                }
+                SignatureScheme::HybridEd25519MlDsa65 => {
+                    verify_hybrid_commit_proof(registry, header, proof)?;
+                }
+                SignatureScheme::SlhDsa128s => {
+                    return Err(ProtocolError::ConsensusViolation(format!(
+                        "commit proof scheme {} is not supported yet",
+                        scheme.as_label()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_ed25519_commit_proof(
+    registry: &KeyRegistry,
+    header: &BlockHeader,
+    proof: &CommitProof,
+    message: &str,
+) -> Result<()> {
     let signature_pairs = decode_signatures(&proof.aggregated_signature)?;
     if signature_pairs.is_empty() {
         return Err(ProtocolError::ConsensusViolation(format!(
@@ -326,6 +370,51 @@ pub fn verify_commit_proof(
                 "invalid signature from {validator_id}"
             )));
         }
+    }
+    Ok(())
+}
+
+fn verify_hybrid_commit_proof(
+    registry: &KeyRegistry,
+    header: &BlockHeader,
+    proof: &CommitProof,
+) -> Result<()> {
+    let segments: Vec<&str> = proof
+        .aggregated_signature
+        .split('|')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err(ProtocolError::ConsensusViolation(format!(
+            "block at height {} carries an empty commit proof",
+            header.height
+        )));
+    }
+    if segments.len() != proof.participant_ids.len() {
+        return Err(ProtocolError::crypto("signature participant set mismatch"));
+    }
+
+    let message = citizen_pqsign::commit_proof_signing_message(
+        header.height,
+        &hash_block_header(header),
+    );
+    for segment in segments {
+        let (validator_id, signature_wire) = segment.split_once(':').ok_or_else(|| {
+            ProtocolError::crypto("hybrid commit proof segment is missing its validator id")
+        })?;
+        let validator_id = validator_id.to_string();
+        let key = registry
+            .get_hybrid(&validator_id)
+            .ok_or_else(|| ProtocolError::MissingValidator(validator_id.clone()))?;
+        verify_hybrid(
+            &key,
+            COMMIT_PROOF_SIGNING_DOMAIN,
+            message.as_bytes(),
+            signature_wire,
+        )
+        .map_err(|err| {
+            ProtocolError::crypto(format!("invalid hybrid signature from {validator_id}: {err}"))
+        })?;
     }
     Ok(())
 }
@@ -376,6 +465,7 @@ mod tests {
     use super::*;
     use citizen_types::{Block, LedgerEntry};
     use serde::Deserialize;
+    use std::collections::BTreeSet;
 
     #[derive(Debug, Deserialize)]
     struct VectorFile {
@@ -430,6 +520,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn hybrid_test_header() -> BlockHeader {
+        BlockHeader {
+            height: 7,
+            prev_hash: "sha256:prev".to_string(),
+            entry_root: "sha256:root".to_string(),
+            proposer: "validator-a".to_string(),
+            timestamp: 1_736_500_000,
+            commit_proof: CommitProof {
+                aggregated_signature: String::new(),
+                participant_ids: BTreeSet::new(),
+                proof_scheme: None,
+            },
+        }
+    }
+
+    fn hybrid_validator(id: &str, ed25519_seed: u8, mldsa_seed: u8) -> (String, citizen_pqsign::HybridSigningKey) {
+        let key = citizen_pqsign::HybridSigningKey::from_seeds(
+            &hex::encode([ed25519_seed; 32]),
+            &hex::encode([mldsa_seed; 32]),
+        )
+        .expect("hybrid validator key");
+        (id.to_string(), key)
+    }
+
+    #[test]
+    fn hybrid_commit_proof_verifies() {
+        let header = hybrid_test_header();
+        let message = citizen_pqsign::commit_proof_signing_message(
+            header.height,
+            &hash_block_header(&header),
+        );
+        let registry = KeyRegistry::new();
+        let mut segments = Vec::new();
+        let mut participants = BTreeSet::new();
+
+        for (id, key) in [
+            hybrid_validator("validator-a", 0x21, 0x22),
+            hybrid_validator("validator-b", 0x23, 0x24),
+        ] {
+            registry.insert_hybrid(id.clone(), key.verifying_key());
+            let signature = citizen_pqsign::sign_hybrid(
+                &key,
+                citizen_pqsign::COMMIT_PROOF_SIGNING_DOMAIN,
+                message.as_bytes(),
+            );
+            segments.push(format!("{id}:{signature}"));
+            participants.insert(id);
+        }
+
+        let proof = CommitProof {
+            aggregated_signature: segments.join("|"),
+            participant_ids: participants,
+            proof_scheme: Some(citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+        };
+
+        verify_commit_proof(&registry, &header, &proof).expect("hybrid commit proof verifies");
+    }
+
+    #[test]
+    fn hybrid_commit_proof_rejects_tampering_and_missing_keys() {
+        let header = hybrid_test_header();
+        let message = citizen_pqsign::commit_proof_signing_message(
+            header.height,
+            &hash_block_header(&header),
+        );
+        let registry = KeyRegistry::new();
+        let (id, key) = hybrid_validator("validator-a", 0x31, 0x32);
+        registry.insert_hybrid(id.clone(), key.verifying_key());
+        let signature = citizen_pqsign::sign_hybrid(
+            &key,
+            citizen_pqsign::COMMIT_PROOF_SIGNING_DOMAIN,
+            message.as_bytes(),
+        );
+
+        let mut tampered = signature.clone();
+        tampered.push('0');
+        let tampered_proof = CommitProof {
+            aggregated_signature: format!("{id}:{tampered}"),
+            participant_ids: BTreeSet::from([id.clone()]),
+            proof_scheme: Some(citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+        };
+        assert!(verify_commit_proof(&registry, &header, &tampered_proof).is_err());
+
+        let unknown_validator = CommitProof {
+            aggregated_signature: format!("validator-z:{signature}"),
+            participant_ids: BTreeSet::from(["validator-z".to_string()]),
+            proof_scheme: Some(citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+        };
+        assert!(matches!(
+            verify_commit_proof(&registry, &header, &unknown_validator),
+            Err(ProtocolError::MissingValidator(_))
+        ));
+
+        let unknown_scheme = CommitProof {
+            aggregated_signature: format!("{id}:{signature}"),
+            participant_ids: BTreeSet::from([id]),
+            proof_scheme: Some("rsa-3072".to_string()),
+        };
+        assert!(verify_commit_proof(&registry, &header, &unknown_scheme).is_err());
+    }
+
+    #[test]
+    fn hybrid_commit_proof_rejects_wrong_domain_signature() {
+        let header = hybrid_test_header();
+        let registry = KeyRegistry::new();
+        let (id, key) = hybrid_validator("validator-a", 0x41, 0x42);
+        registry.insert_hybrid(id.clone(), key.verifying_key());
+        let wrong_domain_signature = citizen_pqsign::sign_hybrid(
+            &key,
+            citizen_pqsign::PREVOTE_SIGNING_DOMAIN,
+            b"not a commit proof",
+        );
+        let proof = CommitProof {
+            aggregated_signature: format!("{id}:{wrong_domain_signature}"),
+            participant_ids: BTreeSet::from([id]),
+            proof_scheme: Some(citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL.to_string()),
+        };
+        assert!(verify_commit_proof(&registry, &header, &proof).is_err());
     }
 
     #[test]

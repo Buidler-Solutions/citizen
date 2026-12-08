@@ -205,6 +205,7 @@ mod tests {
                 commit_proof: CommitProof {
                     aggregated_signature: String::new(),
                     participant_ids: Default::default(),
+                    proof_scheme: None,
                 },
             },
             entries: vec![],
@@ -221,12 +222,14 @@ mod tests {
             commit_proof: CommitProof {
                 aggregated_signature: String::new(),
                 participant_ids: Default::default(),
+                proof_scheme: None,
             },
         };
         let sig = sign_message(kp, hash_block_header(&header).as_bytes());
         header.commit_proof = CommitProof {
             aggregated_signature: format!("validator-alpha:{}", hex::encode(sig.to_bytes())),
             participant_ids: ["validator-alpha".to_string()].into_iter().collect(),
+            proof_scheme: None,
         };
         Block {
             header,
@@ -316,6 +319,7 @@ mod tests {
                     commit_proof: CommitProof {
                         aggregated_signature: String::new(),
                         participant_ids: Default::default(),
+                        proof_scheme: None,
                     },
                 },
                 entries: vec![],
@@ -342,6 +346,7 @@ mod tests {
         bundle.blocks[0].header.commit_proof = CommitProof {
             aggregated_signature: "local-dev-finality".to_string(),
             participant_ids: Default::default(),
+            proof_scheme: None,
         };
         std::fs::write(&path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
 

@@ -188,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
                 commit_proof: CommitProof {
                     aggregated_signature: "local-dev-finality".to_string(),
                     participant_ids: std::collections::BTreeSet::new(),
+                    proof_scheme: None,
                 },
             },
             entries: vec![genesis_entry],

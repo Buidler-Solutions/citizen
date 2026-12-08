@@ -236,6 +236,7 @@ where
             commit_proof: CommitProof {
                 aggregated_signature: String::new(),
                 participant_ids: BTreeSet::new(),
+                proof_scheme: None,
             },
         };
         let proposal = BlockProposal {
@@ -1306,6 +1307,7 @@ mod tests {
         CommitProof {
             aggregated_signature: format!("validator-alpha:{sig_hex}"),
             participant_ids: ["validator-alpha".to_string()].into_iter().collect(),
+            proof_scheme: None,
         }
     }
 
@@ -1320,6 +1322,7 @@ mod tests {
                 commit_proof: CommitProof {
                     aggregated_signature: String::new(),
                     participant_ids: std::collections::BTreeSet::new(),
+                    proof_scheme: None,
                 },
             },
             entries: vec![],
@@ -1336,6 +1339,7 @@ mod tests {
             commit_proof: CommitProof {
                 aggregated_signature: String::new(),
                 participant_ids: std::collections::BTreeSet::new(),
+                proof_scheme: None,
             },
         };
         header.commit_proof = sign_block(&header, kp);
@@ -1489,6 +1493,7 @@ mod tests {
         block1.header.commit_proof = CommitProof {
             aggregated_signature: "local-dev-finality".to_string(),
             participant_ids: std::collections::BTreeSet::new(),
+            proof_scheme: None,
         };
 
         engine.handle_sync_response(vec![block1]).await.unwrap();

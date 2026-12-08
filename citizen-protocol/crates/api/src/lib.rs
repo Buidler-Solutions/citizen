@@ -3528,6 +3528,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         let commit_proof = CommitProof {
             aggregated_signature: "local-dev-finality".to_string(),
             participant_ids: BTreeSet::new(),
+            proof_scheme: None,
         };
         let entry_root = compute_entry_root(&entries);
         let block = Block {
@@ -11908,6 +11909,7 @@ mod tests {
                     commit_proof: CommitProof {
                         aggregated_signature: "sig-finality".to_string(),
                         participant_ids: BTreeSet::new(),
+                        proof_scheme: None,
                     },
                 },
                 entries: vec![entry],

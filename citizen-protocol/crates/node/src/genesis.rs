@@ -161,6 +161,7 @@ mod tests {
                 commit_proof: CommitProof {
                     aggregated_signature: "genesis".to_string(),
                     participant_ids: Default::default(),
+                    proof_scheme: None,
                 },
             },
             entries: vec![LedgerEntry {

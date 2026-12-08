@@ -32,6 +32,8 @@ pub struct Block {
 pub struct CommitProof {
     pub aggregated_signature: String,
     pub participant_ids: BTreeSet<ValidatorId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_scheme: Option<String>,
 }
 
 impl CommitProof {
