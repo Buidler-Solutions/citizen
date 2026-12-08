@@ -174,3 +174,9 @@ jobs:
       - name: Build SDK and run hybrid wrap interop e2e
         working-directory: sdk/typescript
         run: npm run interop:pqkem
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Build PQ wrap wasm module
+        run: cargo build --release --target wasm32-unknown-unknown -p citizen-pq-wasm --manifest-path citizen-protocol/Cargo.toml
+      - name: Run PQ wrap wasm smoke
+        run: node citizen-protocol/scripts/pq_wasm_smoke.mjs

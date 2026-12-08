@@ -1,0 +1,25 @@
+[package]
+name = "citizen-pqwrap"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["os-rng", "protocol-errors"]
+os-rng = ["dep:rand"]
+protocol-errors = ["dep:citizen-types"]
+
+[dependencies]
+citizen-types = { path = "../types", optional = true }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { workspace = true }
+hex = { workspace = true }
+ml-kem = { version = "0.3", features = ["zeroize"] }
+rand = { workspace = true, optional = true }
+sha2 = { workspace = true }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

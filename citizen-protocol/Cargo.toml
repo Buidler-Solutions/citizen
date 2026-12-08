@@ -12,6 +12,8 @@ members = [
     "crates/simulation",
     "crates/execution",
     "crates/wallet",
+    "crates/pqwrap",
+    "crates/pq-wasm",
     "wallet/cli",
     "crates/contract-sdk",
     "crates/contract-derive",

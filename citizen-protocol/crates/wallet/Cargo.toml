@@ -7,6 +7,7 @@ authors.workspace = true
 
 [dependencies]
 citizen-crypto = { path = "../crypto" }
+citizen-pqwrap = { path = "../pqwrap" }
 citizen-types = { path = "../types" }
 anyhow = { workspace = true }
 argon2 = "0.5"
@@ -26,9 +27,6 @@ sha2 = "0.10"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 bip39 = "2.1"
 hmac = "0.12"
-hkdf = { workspace = true }
-ml-kem = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.6"
