@@ -450,7 +450,35 @@ pub fn wrcp_tx_v1_canonical_json(payload: &WrcpTxV1SigningPayload) -> Result<Str
     )?))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapScheme {
+    LegacyX25519,
+    HybridKem,
+}
+
 pub fn sign_entry(draft: EntryDraft, keypair: &WalletKeypair) -> Result<LedgerEntry> {
+    sign_entry_with_wrap_scheme(draft, keypair, WrapScheme::LegacyX25519, &BTreeMap::new())
+}
+
+pub fn sign_entry_with_hybrid_wrap(
+    draft: EntryDraft,
+    keypair: &WalletKeypair,
+    reader_mlkem_public_keys: &BTreeMap<String, String>,
+) -> Result<LedgerEntry> {
+    sign_entry_with_wrap_scheme(
+        draft,
+        keypair,
+        WrapScheme::HybridKem,
+        reader_mlkem_public_keys,
+    )
+}
+
+fn sign_entry_with_wrap_scheme(
+    draft: EntryDraft,
+    keypair: &WalletKeypair,
+    wrap_scheme: WrapScheme,
+    reader_mlkem_public_keys: &BTreeMap<String, String>,
+) -> Result<LedgerEntry> {
     let entry_id = Uuid::new_v4();
     let normalized_authorized_readers = normalize_authorized_readers(&draft.authorized_readers);
     let canonical_payload = canonical_json(&draft.payload);
@@ -526,16 +554,41 @@ pub fn sign_entry(draft: EntryDraft, keypair: &WalletKeypair) -> Result<LedgerEn
                     ))
                 })?;
                 let reader_pubkey = parse_x25519_public_key(reader_key_hex)?;
-                let wrapped_dek = privacy::wrap_dek_for_reader(
-                    &dek,
-                    &author_secret,
-                    &reader_pubkey,
-                    &format!("{entry_id}:{reader_id}"),
-                )?;
+                let wrap_context = format!("{entry_id}:{reader_id}");
+                let (wrapped_dek, wrap_algorithm) = match wrap_scheme {
+                    WrapScheme::HybridKem => {
+                        let reader_mlkem_key_hex =
+                            reader_mlkem_public_keys.get(reader_id).ok_or_else(|| {
+                                ProtocolError::ValidationFailed(format!(
+                                    "missing reader ML-KEM public key for authorized reader `{reader_id}`"
+                                ))
+                            })?;
+                        (
+                            privacy::wrap_dek_hybrid_for_reader(
+                                &dek,
+                                &author_secret,
+                                &reader_pubkey,
+                                reader_mlkem_key_hex,
+                                &wrap_context,
+                                reader_id,
+                            )?,
+                            privacy::HYBRID_KEM_WRAP_ALGORITHM.to_string(),
+                        )
+                    }
+                    WrapScheme::LegacyX25519 => (
+                        privacy::wrap_dek_for_reader(
+                            &dek,
+                            &author_secret,
+                            &reader_pubkey,
+                            &wrap_context,
+                        )?,
+                        "x25519-xchacha20poly1305".to_string(),
+                    ),
+                };
                 wrapped.push(KeyWrap {
                     reader_id: reader_id.clone(),
                     wrapped_dek,
-                    wrap_algorithm: "x25519-xchacha20poly1305".to_string(),
+                    wrap_algorithm,
                 });
             }
 
@@ -1264,6 +1317,11 @@ pub fn decrypt_payload_with_hybrid(
         .ok_or_else(|| {
             ProtocolError::ValidationFailed("no DEK wrap found for caller DID".into())
         })?;
+    if is_hybrid_kem_wrap_algorithm(&key_wrap.wrap_algorithm) {
+        return Err(ProtocolError::ValidationFailed(
+            "hybrid KEM DEK wrap requires decrypt_payload_with_hybrid_keyring".into(),
+        ));
+    }
     if !is_supported_hybrid_wrap_algorithm(&key_wrap.wrap_algorithm) {
         return Err(ProtocolError::ValidationFailed(
             "unsupported DEK wrap algorithm".into(),
@@ -1274,6 +1332,45 @@ pub fn decrypt_payload_with_hybrid(
     let author_pubkey = parse_x25519_public_key(author_public_key_hex)?;
     let dek =
         privacy::unwrap_dek_for_reader(&key_wrap.wrapped_dek, &caller_secret, &author_pubkey)?;
+    decrypt_entry_payload_with_dek(entry, &dek)
+}
+
+pub fn decrypt_payload_with_hybrid_keyring(
+    entry: &LedgerEntry,
+    caller_did: &str,
+    keyring: &privacy::ReaderKeyring,
+    author_public_key_hex: &str,
+    now: UnixTimestamp,
+) -> Result<Value> {
+    ensure_active_reader_grant(entry, caller_did, now)?;
+    let key_wrap = entry
+        .key_wrapped_secrets
+        .iter()
+        .find(|wrap| wrap.reader_id == caller_did)
+        .ok_or_else(|| {
+            ProtocolError::ValidationFailed("no DEK wrap found for caller DID".into())
+        })?;
+    assert_caller_key_matches_did(caller_did, keyring.x25519_secret())?;
+    let author_pubkey = parse_x25519_public_key(author_public_key_hex)?;
+    let dek = if is_hybrid_kem_wrap_algorithm(&key_wrap.wrap_algorithm) {
+        privacy::unwrap_dek_hybrid_for_reader(
+            &key_wrap.wrapped_dek,
+            keyring,
+            &author_pubkey,
+            &format!("{}:{}", entry.entry_id, caller_did),
+            caller_did,
+        )?
+    } else if is_supported_hybrid_wrap_algorithm(&key_wrap.wrap_algorithm) {
+        privacy::unwrap_dek_for_reader(&key_wrap.wrapped_dek, keyring.x25519_secret(), &author_pubkey)?
+    } else {
+        return Err(ProtocolError::ValidationFailed(
+            "unsupported DEK wrap algorithm".into(),
+        ));
+    };
+    decrypt_entry_payload_with_dek(entry, &dek)
+}
+
+fn decrypt_entry_payload_with_dek(entry: &LedgerEntry, dek: &[u8; 32]) -> Result<Value> {
     let encrypted = EncryptedPayload {
         ciphertext_hex: entry.ciphertext_hex.clone().ok_or_else(|| {
             ProtocolError::ValidationFailed("hybrid entry missing ciphertext".into())
@@ -1291,7 +1388,7 @@ pub fn decrypt_payload_with_hybrid(
             output_length: 32,
         },
     };
-    decrypt_payload_with_dek(&encrypted, &dek)
+    decrypt_payload_with_dek(&encrypted, dek)
 }
 
 fn is_supported_hybrid_wrap_algorithm(algorithm: &str) -> bool {
@@ -1302,6 +1399,10 @@ fn is_supported_hybrid_wrap_algorithm(algorithm: &str) -> bool {
             // Legacy label accepted for backward compatibility with older entries.
             | "x25519-chacha20poly1305"
     )
+}
+
+fn is_hybrid_kem_wrap_algorithm(algorithm: &str) -> bool {
+    algorithm == privacy::HYBRID_KEM_WRAP_ALGORITHM
 }
 
 fn assert_caller_key_matches_did(caller_did: &str, caller_secret: &StaticSecret) -> Result<()> {
@@ -2622,6 +2723,155 @@ mod tests {
             "SAMPLE_WHOLE_PAYLOAD_ENTRY={}\n",
             serde_json::to_string_pretty(&entry).expect("serialize whole-payload entry sample")
         );
+    }
+
+    #[test]
+    fn hybrid_kem_wrap_produces_pq_label_and_decrypts_with_keyring() {
+        let author = WalletKeypair::generate();
+        let keyring = privacy::ReaderKeyring::generate();
+
+        let mut reader_public_keys = BTreeMap::new();
+        reader_public_keys.insert(
+            "did:ledger:reader".to_string(),
+            keyring.x25519_public_key_hex(),
+        );
+        let mut reader_mlkem_public_keys = BTreeMap::new();
+        reader_mlkem_public_keys.insert(
+            "did:ledger:reader".to_string(),
+            keyring.mlkem_public_key_hex(),
+        );
+
+        let draft = EntryDraft {
+            namespace: "audit.procurement".to_string(),
+            action: "RECORD_EVENT".to_string(),
+            object_id: "AUD-PQ".to_string(),
+            payload: json!({"document_hash":"pq123","event":"BID_OPENED"}),
+            privacy_flag: true,
+            privacy_mode: PrivacyMode::Hybrid,
+            encryption_passphrase: None,
+            authorized_readers: vec!["did:ledger:reader".to_string()],
+            custodian_policy_id: Some("custodian.policy.v1".to_string()),
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys,
+            author: "did:ledger:auditor".to_string(),
+            timestamp: 1_736_500_140,
+        };
+        let entry = sign_entry_with_hybrid_wrap(draft, &author, &reader_mlkem_public_keys)
+            .expect("sign hybrid KEM entry");
+        assert_eq!(entry.key_wrapped_secrets.len(), 1);
+        assert_eq!(
+            entry.key_wrapped_secrets[0].wrap_algorithm,
+            privacy::HYBRID_KEM_WRAP_ALGORITHM
+        );
+        let wire = hex::decode(&entry.key_wrapped_secrets[0].wrapped_dek).expect("wrap hex");
+        assert_eq!(wire[0], privacy::HYBRID_KEM_WRAP_VERSION);
+
+        let author_public_hex =
+            hex::encode(X25519PublicKey::from(&x25519_secret_from_wallet(&author)).as_bytes());
+        let decrypted = decrypt_payload_with_hybrid_keyring(
+            &entry,
+            "did:ledger:reader",
+            &keyring,
+            &author_public_hex,
+            1_736_500_141,
+        )
+        .expect("decrypt hybrid KEM entry with keyring");
+        assert_eq!(
+            decrypted,
+            json!({"document_hash":"pq123","event":"BID_OPENED"})
+        );
+
+        let err = decrypt_payload_with_hybrid(
+            &entry,
+            "did:ledger:reader",
+            &keyring.x25519_secret_hex(),
+            &author_public_hex,
+            1_736_500_141,
+        )
+        .expect_err("legacy decrypt path must reject hybrid KEM wraps");
+        assert!(err.to_string().contains("decrypt_payload_with_hybrid_keyring"));
+    }
+
+    #[test]
+    fn hybrid_kem_wrap_requires_reader_mlkem_keys() {
+        let author = WalletKeypair::generate();
+        let keyring = privacy::ReaderKeyring::generate();
+
+        let mut reader_public_keys = BTreeMap::new();
+        reader_public_keys.insert(
+            "did:ledger:reader".to_string(),
+            keyring.x25519_public_key_hex(),
+        );
+
+        let draft = EntryDraft {
+            namespace: "audit.procurement".to_string(),
+            action: "RECORD_EVENT".to_string(),
+            object_id: "AUD-PQ-MISSING".to_string(),
+            payload: json!({"document_hash":"pq404"}),
+            privacy_flag: true,
+            privacy_mode: PrivacyMode::Hybrid,
+            encryption_passphrase: None,
+            authorized_readers: vec!["did:ledger:reader".to_string()],
+            custodian_policy_id: None,
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys,
+            author: "did:ledger:auditor".to_string(),
+            timestamp: 1_736_500_150,
+        };
+        let err = sign_entry_with_hybrid_wrap(draft, &author, &BTreeMap::new())
+            .expect_err("missing reader ML-KEM key must fail");
+        assert!(err.to_string().contains("ML-KEM public key"));
+    }
+
+    #[test]
+    fn keyring_path_decrypts_legacy_x25519_wraps() {
+        let author = WalletKeypair::generate();
+        let keyring = privacy::ReaderKeyring::generate();
+
+        let mut reader_public_keys = BTreeMap::new();
+        reader_public_keys.insert(
+            "did:ledger:reader".to_string(),
+            keyring.x25519_public_key_hex(),
+        );
+
+        let draft = EntryDraft {
+            namespace: "audit.procurement".to_string(),
+            action: "RECORD_EVENT".to_string(),
+            object_id: "AUD-LEGACY".to_string(),
+            payload: json!({"document_hash":"legacy123"}),
+            privacy_flag: true,
+            privacy_mode: PrivacyMode::Hybrid,
+            encryption_passphrase: None,
+            authorized_readers: vec!["did:ledger:reader".to_string()],
+            custodian_policy_id: None,
+            key_wrapped_secrets: vec![],
+            revocation_events: vec![],
+            field_reader_acls: Default::default(),
+            reader_public_keys,
+            author: "did:ledger:auditor".to_string(),
+            timestamp: 1_736_500_160,
+        };
+        let entry = sign_entry(draft, &author).expect("sign legacy hybrid entry");
+        assert_eq!(
+            entry.key_wrapped_secrets[0].wrap_algorithm,
+            "x25519-xchacha20poly1305"
+        );
+
+        let author_public_hex =
+            hex::encode(X25519PublicKey::from(&x25519_secret_from_wallet(&author)).as_bytes());
+        let decrypted = decrypt_payload_with_hybrid_keyring(
+            &entry,
+            "did:ledger:reader",
+            &keyring,
+            &author_public_hex,
+            1_736_500_161,
+        )
+        .expect("keyring path decrypts legacy wraps");
+        assert_eq!(decrypted, json!({"document_hash":"legacy123"}));
     }
 
     #[test]

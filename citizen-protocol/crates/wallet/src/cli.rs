@@ -11,7 +11,6 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
     build_wrcp_msig_v1_proof, build_wrcp_msig_v1_signing_payload, compute_file_manifest_commitment,
@@ -670,6 +669,8 @@ struct ProtocolKeypairsExport {
     reader_algorithm: String,
     reader_x25519_public_key_hex: String,
     reader_x25519_private_key_hex: String,
+    reader_mlkem_public_key_hex: String,
+    reader_mlkem_private_key_hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     mnemonic_phrase: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -872,9 +873,8 @@ pub fn run() -> anyhow::Result<()> {
             };
             let signer_private_hex = hex::encode(signer_keypair.secret_key_bytes());
             let signer_public_hex = signer_keypair.verifying_key_hex();
-            let reader_secret = StaticSecret::from(signer_keypair.secret_key_bytes());
-            let reader_public_hex = hex::encode(X25519PublicKey::from(&reader_secret).as_bytes());
-            let reader_private_hex = hex::encode(reader_secret.to_bytes());
+            let reader_keyring = crate::privacy::ReaderKeyring::generate();
+            let reader_public_hex = reader_keyring.x25519_public_key_hex();
             let export = ProtocolKeypairsExport {
                 signer_did: format!("did:key:ed25519:{signer_public_hex}"),
                 signer_algorithm: "ed25519".to_string(),
@@ -883,7 +883,9 @@ pub fn run() -> anyhow::Result<()> {
                 reader_did: format!("did:key:x25519:{reader_public_hex}"),
                 reader_algorithm: "x25519".to_string(),
                 reader_x25519_public_key_hex: reader_public_hex,
-                reader_x25519_private_key_hex: reader_private_hex,
+                reader_x25519_private_key_hex: reader_keyring.x25519_secret_hex(),
+                reader_mlkem_public_key_hex: reader_keyring.mlkem_public_key_hex(),
+                reader_mlkem_private_key_hex: reader_keyring.mlkem_private_key_hex(),
                 mnemonic_phrase: generated_mnemonic,
                 derivation_path: if with_mnemonic || has_imported_mnemonic {
                     Some(derivation_path.clone())
