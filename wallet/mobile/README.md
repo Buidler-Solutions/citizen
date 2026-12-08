@@ -83,7 +83,14 @@ flutter test test/pq_wrap_service_test.dart
 
 `test/pq_wrap_service_test.dart` unwraps the Rust-produced vector from
 `citizen-protocol/docs/test-vectors/pq/dek_wrap_hybrid.json` and checks that a mismatched
-wrap context is rejected. Device-level validation on iOS and Android is still pending.
+wrap context is rejected. The same vector runs on real hardware through the integration test:
+
+```bash
+flutter test integration_test/pq_wrap_test.dart -d <device-id>
+```
+
+Record the iOS and Android results in `citizen-protocol/docs/PQ_ENFORCEMENT_READINESS.md`;
+device validation is one of the gates for turning on hybrid-only namespaces.
 
 ## Architecture
 
