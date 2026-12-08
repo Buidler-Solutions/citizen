@@ -1,0 +1,72 @@
+name: PQ Fuzz
+
+on:
+  pull_request:
+    paths:
+      - "citizen-protocol/fuzz/**"
+      - "citizen-protocol/crates/crypto/**"
+      - "citizen-protocol/crates/pqsign/**"
+      - "citizen-protocol/crates/pqwrap/**"
+      - ".github/workflows/pq-fuzz.yml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - signature_scheme
+          - commit_proof_segments
+          - hybrid_wrap
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "citizen-protocol"
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: citizen-protocol/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.sha }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Seed corpus from test vectors
+        working-directory: citizen-protocol
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          cp -n "fuzz/seeds/${{ matrix.target }}/"* "fuzz/corpus/${{ matrix.target }}/" || true
+
+      - name: Run fuzzer
+        working-directory: citizen-protocol
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '180' || '900' }}
+        run: |
+          cargo fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="$FUZZ_SECONDS" \
+            -rss_limit_mb=4096 \
+            -print_final_stats=1
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: citizen-protocol/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

@@ -31,6 +31,8 @@ Byte arguments are raw 32-byte keys except the hex-string arguments (`reader_mlk
 
 Native tests in the crate unwrap every shared vector from `docs/test-vectors/pq/dek_wrap_hybrid.json`, exercise the C ABI end to end, derive public keys from seeds, and check failure paths. `scripts/pq_wasm_smoke.mjs` instantiates the built artifact with no imports and checks the same vectors plus the deterministic wrap reproduction, so the committed CI job verifies the exact binary consumers load.
 
-## Remaining mobile work
+## Mobile host
 
-The mobile wallet still needs a Dart-side host: a WASM runtime package (for example `wasm_run`, which supports import-free modules) that loads the artifact, wires `pq_alloc`/`pq_dealloc`, and stores the reader ML-KEM seed alongside the existing protocol signer material. Until that lands, mobile continues to decrypt legacy 12-byte ChaCha envelopes and 24-byte XChaCha wraps only, and cannot read hybrid KEM wraps.
+`wallet/mobile/lib/data/services/pq_wrap_service.dart` loads this artifact through `wasm_run_flutter` and implements `pq_unwrap` against the ABI above. `wallet/mobile/assets/pq/citizen_pq_wasm.wasm` is the committed build; `wallet/mobile/scripts/build_pq_wasm.sh` regenerates it after a change to `crates/pq-wasm` or `crates/pqwrap`.
+
+`wallet/mobile/test/pq_wrap_service_test.dart` unwraps the Rust-produced vector from `docs/test-vectors/pq/dek_wrap_hybrid.json` and rejects a wrap presented under the wrong context. Host tests need the runtime binary once (`dart run wasm_run:setup`); device validation on iOS and Android, and hybrid wrap authoring from mobile, are still pending.

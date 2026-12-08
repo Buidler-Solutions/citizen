@@ -17,7 +17,7 @@ This document describes the post-quantum work that is implemented in this worksp
 | Governance vote signature verification | Implemented (Ed25519 and hybrid) | `crates/governance` |
 | Wallet ledger-verifiable signing (Ed25519 and hybrid) | Implemented | `crates/wallet` |
 | Zero-import WASM wrap module for mobile | Implemented and verified | `crates/pq-wasm`, `docs/PQ_WASM_MODULE.md` |
-| Mobile Dart host for the WASM module | Not implemented | needs a device-validated runtime |
+| Mobile Dart host for the WASM module | Implemented (host tests pass; device validation pending) | `wallet/mobile` (`pq_wrap_service.dart`) |
 | Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
 | `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
 | Admission manifest hybrid signatures in the dual-key transition window | Implemented | `crates/node` (`admission/manifest.rs`), `tools/validator-keygen` (`sign-manifest`) |
@@ -131,6 +131,5 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
-- The mobile wallet needs a Dart WASM host; `docs/PQ_WASM_MODULE.md` lists the options.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
 - Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.
