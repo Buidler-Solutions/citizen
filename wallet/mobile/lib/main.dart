@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/theme/app_theme.dart';
+import 'providers/citizen_link_provider.dart';
 import 'providers/wallet_provider.dart';
 import 'providers/network_provider.dart';
 import 'providers/security_provider.dart';
@@ -33,6 +34,7 @@ class _CitizenWalletAppState extends ConsumerState<CitizenWalletApp> {
 
   void _initializeProviders() {
     ref.read(securityProvider.notifier).initialize();
+    ref.read(citizenLinkProvider.notifier).initialize();
     ref.read(walletProvider.notifier).initialize();
     ref.read(networkProvider.notifier).initialize();
     ref.read(activityProvider.notifier).refresh();

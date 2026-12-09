@@ -1,16 +1,20 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/models/link_notification.dart';
 import '../data/models/wallet_models.dart';
 import '../data/services/citizen_link_service.dart';
 import '../data/services/citizen_request_processor.dart';
+import '../data/services/notification_service.dart';
 
 class CitizenLinkState {
   final bool busy;
   final LinkSessionMeta? pendingMeta;
   final LinkActiveSession? activeSession;
   final LinkPendingRequest? pendingRequest;
+  final List<LinkNotification> notifications;
   final String? error;
 
   const CitizenLinkState({
@@ -18,6 +22,7 @@ class CitizenLinkState {
     this.pendingMeta,
     this.activeSession,
     this.pendingRequest,
+    this.notifications = const [],
     this.error,
   });
 
@@ -27,6 +32,7 @@ class CitizenLinkState {
     LinkActiveSession? activeSession,
     LinkPendingRequest? pendingRequest,
     bool clearPendingRequest = false,
+    List<LinkNotification>? notifications,
     String? error,
     bool clearError = false,
   }) {
@@ -35,6 +41,7 @@ class CitizenLinkState {
       pendingMeta: pendingMeta ?? this.pendingMeta,
       activeSession: activeSession ?? this.activeSession,
       pendingRequest: clearPendingRequest ? null : (pendingRequest ?? this.pendingRequest),
+      notifications: notifications ?? this.notifications,
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -43,9 +50,68 @@ class CitizenLinkState {
 class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
   CitizenLinkNotifier(this._service, this._processor) : super(const CitizenLinkState());
 
+  static const _notificationsKey = 'citizen.link.notifications.v1';
+  static const _maxNotifications = 50;
+
   final CitizenLinkService _service;
   final CitizenRequestProcessor _processor;
   Timer? _pollTimer;
+
+  Future<void> initialize() async {
+    final prefs = await SharedPreferences.getInstance();
+    final stored = LinkNotification.decodeList(prefs.getString(_notificationsKey));
+    if (stored.isNotEmpty) {
+      state = state.copyWith(notifications: stored);
+    }
+    await NotificationService.instance.initialize();
+  }
+
+  Future<void> _persistNotifications(List<LinkNotification> notifications) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_notificationsKey, LinkNotification.encodeList(notifications));
+  }
+
+  Future<void> _recordNotification(LinkPendingRequest request, LinkActiveSession session) async {
+    if (state.notifications.any((entry) => entry.requestId == request.requestId)) {
+      return;
+    }
+    final notification = LinkNotification(
+      requestId: request.requestId,
+      sessionId: session.sessionId,
+      dappName: session.dappName,
+      method: request.method,
+      receivedAt: DateTime.now(),
+    );
+    final next = [notification, ...state.notifications].take(_maxNotifications).toList();
+    state = state.copyWith(notifications: next);
+    await _persistNotifications(next);
+    await NotificationService.instance.showRequestNotification(
+      dappName: session.dappName.isEmpty ? 'Citizen dApp' : session.dappName,
+      title: notification.title,
+      body: 'Approve or reject in the Citizen wallet',
+      notificationId: notification.requestId.hashCode & 0x7fffffff,
+    );
+  }
+
+  Future<void> _updateNotificationStatus(
+    String requestId,
+    LinkNotificationStatus status,
+  ) async {
+    final next = [
+      for (final entry in state.notifications)
+        if (entry.requestId == requestId)
+          entry.copyWith(status: status, resolvedAt: DateTime.now())
+        else
+          entry,
+    ];
+    state = state.copyWith(notifications: next);
+    await _persistNotifications(next);
+  }
+
+  Future<void> clearNotifications() async {
+    state = state.copyWith(notifications: const []);
+    await _persistNotifications(const []);
+  }
 
   Future<void> loadPairing(String pairingUrl) async {
     state = state.copyWith(busy: true, clearError: true);
@@ -92,7 +158,14 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
     try {
       final requests = await _service.pollPending(session);
       if (requests.isNotEmpty) {
-        state = state.copyWith(pendingRequest: requests.first, clearError: true);
+        var firstProcessed = false;
+        for (final request in requests) {
+          await _recordNotification(request, session);
+          if (!firstProcessed) {
+            state = state.copyWith(pendingRequest: request, clearError: true);
+            firstProcessed = true;
+          }
+        }
       }
     } catch (error) {
       state = state.copyWith(error: error.toString());
@@ -116,6 +189,7 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
     } catch (error) {
       state = state.copyWith(error: error.toString());
     }
+    await _updateNotificationStatus(request.requestId, LinkNotificationStatus.rejected);
     state = state.copyWith(clearPendingRequest: true);
   }
 
@@ -137,6 +211,7 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
         error: error.toString(),
       );
     }
+    await _updateNotificationStatus(request.requestId, LinkNotificationStatus.approved);
     state = state.copyWith(clearPendingRequest: true);
   }
 
