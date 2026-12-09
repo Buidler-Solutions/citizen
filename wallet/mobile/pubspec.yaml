@@ -15,11 +15,11 @@ dependencies:
   flutter_secure_storage: ^9.2.2
   shared_preferences: ^2.3.2
   cryptography: ^2.7.0
+  http: ^1.2.2
   convert: ^3.1.2
   google_fonts: ^6.2.1
   flutter_animate: ^4.5.0
   cupertino_icons: ^1.0.8
-  walletconnect_flutter_v2: ^2.3.0
   mobile_scanner: ^5.2.3
   local_auth: ^2.3.0
   wasm_run_flutter: ^0.1.0

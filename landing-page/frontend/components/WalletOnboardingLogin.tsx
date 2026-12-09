@@ -5,11 +5,12 @@ import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 
 import {
-  connectMobileWallet,
-  disconnectMobileWallet,
-  isWalletConnectConfigured,
-  walletConnectRequest,
-} from '../lib/walletconnect';
+  createLinkSession,
+  disconnectLinkSession,
+  linkRequest,
+  waitForLinkSession,
+  type CitizenLinkSession,
+} from '../lib/citizenLink';
 
 type WalletProvider = {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -238,50 +239,50 @@ export function WalletOnboardingLogin() {
     setMobileStep('pairing');
     setMobileQr(null);
     setMobileUri(null);
-    setMobileError(
-      isWalletConnectConfigured()
-        ? null
-        : 'WalletConnect is not configured: set NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID on this site and relaunch the mobile wallet with the same WALLETCONNECT_PROJECT_ID dart-define.',
-    );
+    setMobileError(null);
     setStatus('Scan the QR code with the Citizen mobile wallet to pair.');
 
-    let topic: string | null = null;
+    let session: CitizenLinkSession | null = null;
     try {
-      const connection = await connectMobileWallet();
-      const qr = await QRCode.toDataURL(connection.uri, { margin: 1, width: 260 });
+      session = await createLinkSession();
+      const qr = await QRCode.toDataURL(session.pairingUrl, { margin: 1, width: 260 });
       setMobileQr(qr);
-      setMobileUri(connection.uri);
+      setMobileUri(session.pairingUrl);
       setMobileStep('approving');
       setStatus('Waiting for the mobile wallet to approve the pairing...');
-      topic = await connection.approved;
+      await waitForLinkSession(session, 180_000);
       setMobileStep('idle');
       setMobileQr(null);
       setMobileUri(null);
       setStatus('Mobile wallet paired. Requesting login signature...');
 
-      const sessionTopic = topic;
+      const linkedSession = session;
       await runAuthFlow({
         label: 'mobile app',
-        getSigner: async () => (await walletConnectRequest(
-          sessionTopic,
+        getSigner: async () => (await linkRequest(
+          linkedSession,
           'ctzn_getCitizenSigner',
           [],
         )) as CitizenSigner,
         signChallenge: async (message) => {
-          const result = await walletConnectRequest(
-            sessionTopic,
+          const result = await linkRequest(
+            linkedSession,
             'ctzn_signAuthChallenge',
             [message],
           ) as CitizenChallengeSignature;
           return typeof result?.signature === 'string' ? result.signature.trim() : '';
         },
-        close: () => disconnectMobileWallet(sessionTopic),
+        close: () => disconnectLinkSession(linkedSession),
       });
+      await disconnectLinkSession(linkedSession);
       setChooserOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown mobile wallet login error.';
       setMobileError(message);
       setStatus(`Mobile wallet login failed: ${message}`);
+      if (session) {
+        await disconnectLinkSession(session);
+      }
     } finally {
       setBusy(false);
       setMobileStep('idle');
@@ -364,7 +365,9 @@ export function WalletOnboardingLogin() {
               disabled={busy || mobileStep !== 'idle'}
             >
               <span className="block font-semibold">Mobile app</span>
-              <span className="block text-xs text-slate-400">Pair the Citizen mobile wallet with WalletConnect.</span>
+              <span className="block text-xs text-slate-400">
+                Pair the Citizen mobile wallet over Citizen Link (our own relay, no third party).
+              </span>
             </button>
 
             {mobileQr ? (

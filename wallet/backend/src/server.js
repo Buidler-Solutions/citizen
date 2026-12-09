@@ -25,6 +25,17 @@ const ALLOWED_ORIGINS = new Set(
     .filter(Boolean)
 );
 
+const LINK_TTL_MS = Number(process.env.AUTH_LINK_TTL_MS ?? 10 * 60 * 1000);
+const LINK_REQUEST_TTL_MS = Number(process.env.AUTH_LINK_REQUEST_TTL_MS ?? 2 * 60 * 1000);
+const LINK_ALLOWED_METHODS = new Set([
+  "ctzn_getCitizenSigner",
+  "ctzn_signAuthChallenge",
+  "ctzn_signCitizenTx",
+  "ctzn_getEncryptionPublicKey",
+  "ctzn_getKeyMaterial",
+  "ctzn_decryptTransaction",
+]);
+
 const dataDir = path.resolve(process.cwd(), "data");
 const statePath = path.join(dataDir, "wallet-auth-state.json");
 const auditPath = path.join(dataDir, "wallet-auth-audit.log");
@@ -94,6 +105,7 @@ function enforceSecretPolicy() {
 
 /** @type {Map<string, AuthChallenge>} */
 const challenges = new Map();
+const linkSessions = new Map();
 /** @type {Map<string, WalletSession>} */
 const sessions = new Map();
 /** @type {Map<string, { count: number; resetsAt: number }>} */
@@ -158,6 +170,11 @@ function clearExpired() {
       sessions.delete(id);
     }
   }
+  for (const [id, linkSession] of linkSessions.entries()) {
+    if (linkSession.expiresAt <= now) {
+      linkSessions.delete(id);
+    }
+  }
   persistState();
 }
 
@@ -219,6 +236,28 @@ function verifyEd25519ChallengeSignature(publicKeyHex, message, signature) {
   } catch {
     return false;
   }
+}
+
+function linkAuthorized(req, session, tokenField) {
+  const header = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  const presented = match ? match[1].trim() : "";
+  const expected = session[tokenField];
+  if (!presented || !expected) {
+    return false;
+  }
+  const presentedBuf = Buffer.from(presented, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  return presentedBuf.length === expectedBuf.length && timingSafeEqual(presentedBuf, expectedBuf);
+}
+
+function pairingBaseUrl(req) {
+  const configured = process.env.AUTH_PUBLIC_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/$/, "");
+  }
+  const host = typeof req.headers.host === "string" && req.headers.host ? req.headers.host : `127.0.0.1:${PORT}`;
+  return `http://${host}`;
 }
 
 function normalizeNetwork(network) {
@@ -439,6 +478,332 @@ const server = http.createServer(async (req, res) => {
       },
       origin
     );
+    return;
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/link/sessions") {
+    const body = await parseBody(req);
+    if (!body || typeof body !== "object") {
+      writeJson(res, 400, { error: "invalid JSON body" }, origin);
+      return;
+    }
+    const now = Date.now();
+    const dapp = body.dapp && typeof body.dapp === "object" ? body.dapp : {};
+    const methods = Array.isArray(body.methods)
+      ? body.methods.filter((value) => typeof value === "string" && LINK_ALLOWED_METHODS.has(value))
+      : Array.from(LINK_ALLOWED_METHODS);
+    const session = {
+      id: randomUUID(),
+      dappToken: randomBytes(32).toString("base64url"),
+      walletToken: null,
+      dapp: {
+        name: typeof dapp.name === "string" && dapp.name.trim() ? dapp.name.trim() : "Citizen dApp",
+        url: typeof dapp.url === "string" && dapp.url.trim() ? dapp.url.trim() : "unknown-url",
+        icon: typeof dapp.icon === "string" ? dapp.icon : "",
+      },
+      methods,
+      status: "waiting",
+      account: null,
+      reader: null,
+      requests: new Map(),
+      createdAt: now,
+      expiresAt: now + LINK_TTL_MS,
+      ipAddress,
+    };
+    linkSessions.set(session.id, session);
+    appendAudit("link_session_created", { sessionId: session.id, dappUrl: session.dapp.url, ipAddress });
+    writeJson(
+      res,
+      200,
+      {
+        sessionId: session.id,
+        pairingUrl: `${pairingBaseUrl(req)}/pair/${session.id}`,
+        dappToken: session.dappToken,
+        methods,
+        expiresAt: new Date(session.expiresAt).toISOString(),
+      },
+      origin,
+    );
+    return;
+  }
+
+  const pairMetaMatch = requestUrl.pathname.match(/^\/pair\/([0-9a-f-]{36})$/);
+  if (req.method === "GET" && pairMetaMatch) {
+    const session = linkSessions.get(pairMetaMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    writeJson(
+      res,
+      200,
+      {
+        sessionId: session.id,
+        status: session.status,
+        dapp: session.dapp,
+        methods: session.methods,
+        expiresAt: new Date(session.expiresAt).toISOString(),
+      },
+      origin,
+    );
+    return;
+  }
+
+  const linkApproveMatch = requestUrl.pathname.match(/^\/link\/sessions\/([0-9a-f-]{36})\/approve$/);
+  if (req.method === "POST" && linkApproveMatch) {
+    const session = linkSessions.get(linkApproveMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (session.status !== "waiting") {
+      writeJson(res, 409, { error: `link session is already ${session.status}` }, origin);
+      return;
+    }
+    if (Date.now() > session.expiresAt) {
+      writeJson(res, 410, { error: "link session expired" }, origin);
+      return;
+    }
+    const body = await parseBody(req);
+    if (!body || typeof body !== "object") {
+      writeJson(res, 400, { error: "invalid JSON body" }, origin);
+      return;
+    }
+    const account = body.account && typeof body.account === "object" ? body.account : {};
+    const reader = body.reader && typeof body.reader === "object" ? body.reader : {};
+    const address = normalizeCitizenAddress(account.address);
+    const did = typeof account.did === "string" ? account.did.trim() : "";
+    const publicKey = normalizeEd25519PublicKey(account.publicKey);
+    const readerDid = typeof reader.did === "string" ? reader.did.trim() : "";
+    const readerX25519 = typeof reader.x25519PublicKeyHex === "string"
+      ? reader.x25519PublicKeyHex.trim().toLowerCase()
+      : "";
+    const readerMlkem = typeof reader.mlkemPublicKeyHex === "string"
+      ? reader.mlkemPublicKeyHex.trim().toLowerCase()
+      : "";
+    if (!address || !did || !publicKey) {
+      writeJson(res, 422, { error: "account.address, account.did, and account.publicKey are required" }, origin);
+      return;
+    }
+    if (!readerDid || !/^[0-9a-f]{64}$/.test(readerX25519)) {
+      writeJson(res, 422, { error: "reader.did and reader.x25519PublicKeyHex are required" }, origin);
+      return;
+    }
+    session.walletToken = randomBytes(32).toString("base64url");
+    session.account = { address, did, publicKey };
+    session.reader = { did: readerDid, x25519PublicKeyHex: readerX25519, mlkemPublicKeyHex: readerMlkem };
+    session.status = "active";
+    appendAudit("link_session_approved", { sessionId: session.id, address, ipAddress });
+    writeJson(
+      res,
+      200,
+      { walletToken: session.walletToken, expiresAt: new Date(session.expiresAt).toISOString() },
+      origin,
+    );
+    return;
+  }
+
+  const linkStatusMatch = requestUrl.pathname.match(/^\/link\/sessions\/([0-9a-f-]{36})$/);
+  if (req.method === "GET" && linkStatusMatch) {
+    const session = linkSessions.get(linkStatusMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "dappToken")) {
+      writeJson(res, 401, { error: "invalid dApp token" }, origin);
+      return;
+    }
+    writeJson(
+      res,
+      200,
+      {
+        sessionId: session.id,
+        status: session.status,
+        dapp: session.dapp,
+        methods: session.methods,
+        account: session.account ? { address: session.account.address, did: session.account.did } : null,
+        expiresAt: new Date(session.expiresAt).toISOString(),
+      },
+      origin,
+    );
+    return;
+  }
+
+  const linkRequestsMatch = requestUrl.pathname.match(/^\/link\/sessions\/([0-9a-f-]{36})\/requests$/);
+  if (req.method === "POST" && linkRequestsMatch) {
+    const session = linkSessions.get(linkRequestsMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "dappToken")) {
+      writeJson(res, 401, { error: "invalid dApp token" }, origin);
+      return;
+    }
+    if (session.status !== "active") {
+      writeJson(res, 409, { error: `link session is ${session.status}` }, origin);
+      return;
+    }
+    const body = await parseBody(req);
+    if (!body || typeof body !== "object") {
+      writeJson(res, 400, { error: "invalid JSON body" }, origin);
+      return;
+    }
+    const method = typeof body.method === "string" ? body.method.trim() : "";
+    if (!LINK_ALLOWED_METHODS.has(method)) {
+      writeJson(res, 422, { error: `unsupported link method: ${method}` }, origin);
+      return;
+    }
+    if (!session.methods.includes(method)) {
+      writeJson(res, 403, { error: `method not approved for this session: ${method}` }, origin);
+      return;
+    }
+    const now = Date.now();
+    const requestEntry = {
+      id: randomUUID(),
+      method,
+      params: Array.isArray(body.params) ? body.params : [],
+      status: "pending",
+      result: null,
+      error: null,
+      createdAt: now,
+      expiresAt: Math.min(session.expiresAt, now + LINK_REQUEST_TTL_MS),
+    };
+    session.requests.set(requestEntry.id, requestEntry);
+    appendAudit("link_request_created", { sessionId: session.id, requestId: requestEntry.id, method, ipAddress });
+    writeJson(
+      res,
+      200,
+      { requestId: requestEntry.id, expiresAt: new Date(requestEntry.expiresAt).toISOString() },
+      origin,
+    );
+    return;
+  }
+
+  const linkPendingMatch = requestUrl.pathname.match(/^\/link\/sessions\/([0-9a-f-]{36})\/pending$/);
+  if (req.method === "GET" && linkPendingMatch) {
+    const session = linkSessions.get(linkPendingMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "walletToken")) {
+      writeJson(res, 401, { error: "invalid wallet token" }, origin);
+      return;
+    }
+    const now = Date.now();
+    const pending = [];
+    for (const requestEntry of session.requests.values()) {
+      if (requestEntry.status !== "pending") continue;
+      if (requestEntry.expiresAt <= now) {
+        requestEntry.status = "expired";
+        continue;
+      }
+      pending.push({ requestId: requestEntry.id, method: requestEntry.method, params: requestEntry.params });
+    }
+    writeJson(res, 200, { requests: pending }, origin);
+    return;
+  }
+
+  const linkResultMatch = requestUrl.pathname.match(
+    /^\/link\/sessions\/([0-9a-f-]{36})\/requests\/([0-9a-f-]{36})\/result$/,
+  );
+  if (req.method === "POST" && linkResultMatch) {
+    const session = linkSessions.get(linkResultMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "walletToken")) {
+      writeJson(res, 401, { error: "invalid wallet token" }, origin);
+      return;
+    }
+    const requestEntry = session.requests.get(linkResultMatch[2]);
+    if (!requestEntry) {
+      writeJson(res, 404, { error: "unknown link request" }, origin);
+      return;
+    }
+    if (requestEntry.status !== "pending") {
+      writeJson(res, 409, { error: `link request is ${requestEntry.status}` }, origin);
+      return;
+    }
+    const body = await parseBody(req);
+    if (!body || typeof body !== "object") {
+      writeJson(res, 400, { error: "invalid JSON body" }, origin);
+      return;
+    }
+    if (body.error) {
+      requestEntry.status = "error";
+      requestEntry.error = String(body.error);
+    } else {
+      requestEntry.status = "completed";
+      requestEntry.result = body.result ?? null;
+    }
+    appendAudit("link_request_resolved", {
+      sessionId: session.id,
+      requestId: requestEntry.id,
+      status: requestEntry.status,
+      ipAddress,
+    });
+    writeJson(res, 200, { status: requestEntry.status }, origin);
+    return;
+  }
+
+  const linkRequestStatusMatch = requestUrl.pathname.match(
+    /^\/link\/sessions\/([0-9a-f-]{36})\/requests\/([0-9a-f-]{36})$/,
+  );
+  if (req.method === "GET" && linkRequestStatusMatch) {
+    const session = linkSessions.get(linkRequestStatusMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "dappToken")) {
+      writeJson(res, 401, { error: "invalid dApp token" }, origin);
+      return;
+    }
+    const requestEntry = session.requests.get(linkRequestStatusMatch[2]);
+    if (!requestEntry) {
+      writeJson(res, 404, { error: "unknown link request" }, origin);
+      return;
+    }
+    const waitSeconds = Math.min(Math.max(Number(requestUrl.searchParams.get("wait") ?? "0"), 0), 30);
+    const deadline = Date.now() + waitSeconds * 1000;
+    while (requestEntry.status === "pending" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (requestEntry.status === "pending" && requestEntry.expiresAt <= Date.now()) {
+      requestEntry.status = "expired";
+    }
+    writeJson(
+      res,
+      200,
+      {
+        requestId: requestEntry.id,
+        status: requestEntry.status,
+        result: requestEntry.result,
+        error: requestEntry.error,
+      },
+      origin,
+    );
+    return;
+  }
+
+  const linkDisconnectMatch = requestUrl.pathname.match(/^\/link\/sessions\/([0-9a-f-]{36})\/disconnect$/);
+  if (req.method === "POST" && linkDisconnectMatch) {
+    const session = linkSessions.get(linkDisconnectMatch[1]);
+    if (!session) {
+      writeJson(res, 404, { error: "unknown link session" }, origin);
+      return;
+    }
+    if (!linkAuthorized(req, session, "dappToken") && !linkAuthorized(req, session, "walletToken")) {
+      writeJson(res, 401, { error: "invalid link token" }, origin);
+      return;
+    }
+    session.status = "disconnected";
+    appendAudit("link_session_disconnected", { sessionId: session.id, ipAddress });
+    writeJson(res, 200, { status: "disconnected" }, origin);
     return;
   }
 

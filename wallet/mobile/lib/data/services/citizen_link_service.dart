@@ -1,0 +1,226 @@
+import 'dart:convert';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:http/http.dart' as http;
+
+import '../models/wallet_models.dart';
+import 'crypto_service.dart';
+
+class LinkSessionMeta {
+  final String sessionId;
+  final String relayBaseUrl;
+  final String status;
+  final String dappName;
+  final String dappUrl;
+  final String dappIcon;
+  final List<String> methods;
+  final DateTime expiresAt;
+
+  const LinkSessionMeta({
+    required this.sessionId,
+    required this.relayBaseUrl,
+    required this.status,
+    required this.dappName,
+    required this.dappUrl,
+    required this.dappIcon,
+    required this.methods,
+    required this.expiresAt,
+  });
+
+  bool get isActive => status == 'active';
+}
+
+class LinkPendingRequest {
+  final String sessionId;
+  final String requestId;
+  final String method;
+  final dynamic params;
+
+  const LinkPendingRequest({
+    required this.sessionId,
+    required this.requestId,
+    required this.method,
+    required this.params,
+  });
+
+  String get actionLabel => switch (method) {
+        'ctzn_signAuthChallenge' => 'Sign login challenge',
+        'ctzn_signCitizenTx' => 'Sign transaction',
+        'ctzn_decryptTransaction' => 'Decrypt transaction',
+        'ctzn_getCitizenSigner' => 'Share signer identity',
+        'ctzn_getKeyMaterial' => 'Share key material',
+        'ctzn_getEncryptionPublicKey' => 'Share encryption key',
+        _ => method,
+      };
+}
+
+class LinkActiveSession {
+  final String sessionId;
+  final String relayBaseUrl;
+  final String walletToken;
+  final String dappName;
+  final String dappUrl;
+
+  const LinkActiveSession({
+    required this.sessionId,
+    required this.relayBaseUrl,
+    required this.walletToken,
+    required this.dappName,
+    required this.dappUrl,
+  });
+}
+
+/// Citizen Link relay client for the wallet side of the pairing protocol.
+///
+/// The dApp creates the session and renders `<relay>/pair/<sessionId>` as a
+/// QR code. The wallet fetches the session metadata, approves it, then polls
+/// for pending requests and posts results.
+class CitizenLinkService {
+  CitizenLinkService({http.Client? client, CryptoService? crypto})
+      : _client = client ?? http.Client(),
+        _crypto = crypto ?? CryptoService();
+
+  final http.Client _client;
+  final CryptoService _crypto;
+
+  static final _pairingUriPattern = RegExp(r'^(https?://.+)/pair/([0-9a-fA-F-]{36})$');
+
+  static bool isPairingUrl(String value) => _pairingUriPattern.hasMatch(value.trim());
+
+  Future<LinkSessionMeta> fetchSession(String pairingUrl) async {
+    final match = _pairingUriPattern.firstMatch(pairingUrl.trim());
+    if (match == null) {
+      throw Exception('Not a Citizen Link pairing URL.');
+    }
+    final baseUrl = match.group(1)!;
+    final sessionId = match.group(2)!;
+    final response = await _client.get(Uri.parse('$baseUrl/pair/$sessionId'));
+    if (response.statusCode != 200) {
+      throw Exception('Pairing session lookup failed (${response.statusCode}).');
+    }
+    final body = jsonDecode(response.body) as Map<String, dynamic>;
+    final dapp = (body['dapp'] as Map<String, dynamic>?) ?? const {};
+    return LinkSessionMeta(
+      sessionId: sessionId,
+      relayBaseUrl: baseUrl,
+      status: body['status'] as String? ?? 'waiting',
+      dappName: dapp['name'] as String? ?? 'Citizen dApp',
+      dappUrl: dapp['url'] as String? ?? '',
+      dappIcon: dapp['icon'] as String? ?? '',
+      methods: (body['methods'] as List<dynamic>? ?? const [])
+          .whereType<String>()
+          .toList(),
+      expiresAt: DateTime.tryParse(body['expiresAt'] as String? ?? '') ?? DateTime.now(),
+    );
+  }
+
+  Future<LinkActiveSession> approveSession({
+    required LinkSessionMeta meta,
+    required StoredWallet wallet,
+  }) async {
+    final signer = await _crypto.getOrCreateProtocolSigner(wallet);
+    final reader = await _crypto.getOrCreateEncryptionReaderKey(wallet);
+    final address = await citizenAddressForVerifyingKey(signer.verifyingKeyHex);
+    final response = await _client.post(
+      Uri.parse('${meta.relayBaseUrl}/link/sessions/${meta.sessionId}/approve'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({
+        'account': {
+          'address': address,
+          'did': signer.did,
+          'publicKey': signer.verifyingKeyHex,
+        },
+        'reader': {
+          'did': reader.did,
+          'x25519PublicKeyHex': reader.publicKeyHex,
+          'mlkemPublicKeyHex': reader.mlkemPublicKeyHex,
+        },
+      }),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Pairing approval failed (${response.statusCode}): ${response.body}');
+    }
+    final body = jsonDecode(response.body) as Map<String, dynamic>;
+    final walletToken = body['walletToken'] as String? ?? '';
+    if (walletToken.isEmpty) {
+      throw Exception('Pairing approval returned no wallet token.');
+    }
+    return LinkActiveSession(
+      sessionId: meta.sessionId,
+      relayBaseUrl: meta.relayBaseUrl,
+      walletToken: walletToken,
+      dappName: meta.dappName,
+      dappUrl: meta.dappUrl,
+    );
+  }
+
+  Future<List<LinkPendingRequest>> pollPending(LinkActiveSession session) async {
+    final response = await _client.get(
+      Uri.parse('${session.relayBaseUrl}/link/sessions/${session.sessionId}/pending'),
+      headers: {'authorization': 'Bearer ${session.walletToken}'},
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Pending poll failed (${response.statusCode}).');
+    }
+    final body = jsonDecode(response.body) as Map<String, dynamic>;
+    final requests = (body['requests'] as List<dynamic>? ?? const []);
+    return requests.whereType<Map<String, dynamic>>().map((entry) {
+      return LinkPendingRequest(
+        sessionId: session.sessionId,
+        requestId: entry['requestId'] as String? ?? '',
+        method: entry['method'] as String? ?? '',
+        params: entry['params'],
+      );
+    }).where((request) => request.requestId.isNotEmpty).toList();
+  }
+
+  Future<void> resolveRequest({
+    required LinkActiveSession session,
+    required LinkPendingRequest request,
+    Map<String, dynamic>? result,
+    String? error,
+  }) async {
+    final response = await _client.post(
+      Uri.parse(
+        '${session.relayBaseUrl}/link/sessions/${session.sessionId}/requests/${request.requestId}/result',
+      ),
+      headers: {
+        'content-type': 'application/json',
+        'authorization': 'Bearer ${session.walletToken}',
+      },
+      body: jsonEncode(
+        error != null
+            ? {'error': error}
+            : {'result': result ?? const <String, dynamic>{}},
+      ),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Result submission failed (${response.statusCode}).');
+    }
+  }
+
+  Future<void> disconnect(LinkActiveSession session) async {
+    try {
+      await _client.post(
+        Uri.parse('${session.relayBaseUrl}/link/sessions/${session.sessionId}/disconnect'),
+        headers: {'authorization': 'Bearer ${session.walletToken}'},
+      );
+    } catch (_) {
+      // Best effort; the relay expires abandoned sessions anyway.
+    }
+  }
+
+  Future<String> citizenAddressForVerifyingKey(String verifyingKeyHex) async {
+    final normalized = verifyingKeyHex.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) {
+      throw Exception('Signer verifying key must be 32 bytes of hex.');
+    }
+    final bytes = <int>[
+      for (var index = 0; index < normalized.length; index += 2)
+        int.parse(normalized.substring(index, index + 2), radix: 16),
+    ];
+    final digest = await Sha256().hash(bytes);
+    final hex = digest.bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+    return 'ctzn:${hex.substring(0, 40)}';
+  }
+}

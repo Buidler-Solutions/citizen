@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
-import '../../providers/walletconnect_provider.dart';
+import '../../data/services/citizen_link_service.dart';
+import '../../providers/citizen_link_provider.dart';
+import '../../providers/wallet_provider.dart';
 
 class ConnectScreen extends ConsumerStatefulWidget {
   const ConnectScreen({super.key});
@@ -14,7 +16,6 @@ class ConnectScreen extends ConsumerStatefulWidget {
 class _ConnectScreenState extends ConsumerState<ConnectScreen> {
   final _uriController = TextEditingController();
   bool _showScanner = false;
-  bool _processing = false;
 
   @override
   void dispose() {
@@ -26,23 +27,20 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Connect to dApp')),
-      body: _showScanner ? _buildScanner() : _buildManualInput(),
+      body: _showScanner ? _buildScanner() : _buildBody(context),
     );
   }
 
-  Widget _buildManualInput() {
-    final wcState = ref.watch(walletConnectProvider);
+  Widget _buildBody(BuildContext context) {
+    final linkState = ref.watch(citizenLinkProvider);
+    final wallet = ref.watch(walletProvider).activeWallet;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(
-            Icons.link,
-            size: 64,
-            color: Theme.of(context).colorScheme.primary,
-          ),
+          Icon(Icons.link, size: 64, color: Theme.of(context).colorScheme.primary),
           const SizedBox(height: 16),
           Text(
             'Connect to a dApp',
@@ -51,67 +49,123 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            'Paste a WalletConnect URI or scan a QR code from a dApp that supports Citizen Protocol.',
+            'Scan the Citizen Link QR code from the dApp, or paste its pairing URL '
+            '(http://relay/pair/<session>). No third-party relay is involved.',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5),
               fontSize: 14,
             ),
           ),
-          const SizedBox(height: 32),
-          if (wcState.error != null)
+          const SizedBox(height: 24),
+          if (linkState.error != null)
             Card(
               color: Colors.red.withValues(alpha: 0.15),
               child: Padding(
                 padding: const EdgeInsets.all(12),
-                child: Text(wcState.error!, style: const TextStyle(color: Colors.redAccent, fontSize: 13)),
+                child: Text(linkState.error!, style: const TextStyle(color: Colors.redAccent, fontSize: 13)),
               ),
             ),
-          if (wcState.error != null) const SizedBox(height: 16),
-          TextField(
-            controller: _uriController,
-            maxLines: 3,
-            decoration: const InputDecoration(
-              labelText: 'WalletConnect URI',
-              hintText: 'wc:...',
-              prefixIcon: Icon(Icons.paste),
-            ),
-          ),
-          const SizedBox(height: 16),
-          if (_processing)
-            const Center(child: CircularProgressIndicator())
+          if (linkState.error != null) const SizedBox(height: 16),
+          if (linkState.pendingMeta != null)
+            _buildApprovalCard(context, linkState.pendingMeta!, wallet)
+          else if (linkState.activeSession != null)
+            _buildActiveCard(context, linkState.activeSession!)
           else ...[
-            FilledButton.icon(
-              onPressed: _connectWithUri,
-              icon: const Icon(Icons.link),
-              label: const Text('Connect'),
+            TextField(
+              controller: _uriController,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Pairing URL',
+                hintText: 'http://192.168.1.20:4499/pair/<session-id>',
+                prefixIcon: Icon(Icons.paste),
+              ),
             ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () => setState(() => _showScanner = true),
-              icon: const Icon(Icons.qr_code_scanner),
-              label: const Text('Scan QR Code'),
-            ),
-          ],
-          const SizedBox(height: 24),
-          if (wcState.sessions.isNotEmpty) ...[
-            Text('Active Sessions', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            ...wcState.sessions.map((session) => Card(
-                  child: ListTile(
-                    leading: session.dappIcon.isNotEmpty
-                        ? CircleAvatar(backgroundImage: NetworkImage(session.dappIcon))
-                        : const CircleAvatar(child: Icon(Icons.apps)),
-                    title: Text(session.dappName),
-                    subtitle: Text(session.dappUrl, style: const TextStyle(fontSize: 12)),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.close, color: Colors.red),
-                      onPressed: () => ref.read(walletConnectProvider.notifier).disconnectSession(session.topic),
-                    ),
-                  ),
-                )),
+            const SizedBox(height: 16),
+            if (linkState.busy)
+              const Center(child: CircularProgressIndicator())
+            else ...[
+              FilledButton.icon(
+                onPressed: _connectWithUrl,
+                icon: const Icon(Icons.link),
+                label: const Text('Connect'),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _showScanner = true),
+                icon: const Icon(Icons.qr_code_scanner),
+                label: const Text('Scan QR Code'),
+              ),
+            ],
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildApprovalCard(BuildContext context, LinkSessionMeta meta, dynamic wallet) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Pairing request', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(meta.dappName, style: const TextStyle(fontWeight: FontWeight.w600)),
+            if (meta.dappUrl.isNotEmpty)
+              Text(meta.dappUrl, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            const SizedBox(height: 12),
+            Text('Requested permissions:', style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 4),
+            ...meta.methods.map(
+              (method) => Padding(
+                padding: const EdgeInsets.symmetric(vertical: 1),
+                child: Row(
+                  children: [
+                    const Icon(Icons.check, size: 14, color: Colors.greenAccent),
+                    const SizedBox(width: 6),
+                    Expanded(child: Text(method, style: const TextStyle(fontSize: 12))),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => ref.read(citizenLinkProvider.notifier).cancelPairing(),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: wallet == null
+                      ? null
+                      : () => ref.read(citizenLinkProvider.notifier).approvePending(wallet),
+                  child: const Text('Approve'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActiveCard(BuildContext context, LinkActiveSession session) {
+    return Card(
+      child: ListTile(
+        leading: const CircleAvatar(child: Icon(Icons.apps)),
+        title: Text(session.dappName),
+        subtitle: Text(
+          'Linked · ${session.dappUrl.isEmpty ? session.sessionId.substring(0, 8) : session.dappUrl}',
+          style: const TextStyle(fontSize: 12),
+        ),
+        trailing: IconButton(
+          icon: const Icon(Icons.close, color: Colors.red),
+          onPressed: () => ref.read(citizenLinkProvider.notifier).disconnect(),
+        ),
       ),
     );
   }
@@ -121,11 +175,10 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
       children: [
         MobileScanner(
           onDetect: (capture) {
-            final barcodes = capture.barcodes;
-            for (final barcode in barcodes) {
+            for (final barcode in capture.barcodes) {
               final value = barcode.rawValue;
-              if (value != null && value.startsWith('wc:')) {
-                _handleScanResult(value);
+              if (value != null && CitizenLinkService.isPairingUrl(value)) {
+                _handlePairingUrl(value);
                 return;
               }
             }
@@ -150,7 +203,7 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
             padding: const EdgeInsets.all(24),
             color: Colors.black54,
             child: const Text(
-              'Point your camera at the QR code shown by the dApp',
+              'Point your camera at the Citizen Link QR code shown by the dApp',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white70, fontSize: 14),
             ),
@@ -160,17 +213,18 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
     );
   }
 
-  void _connectWithUri() async {
-    final uri = _uriController.text.trim();
-    if (uri.isEmpty) return;
-    setState(() => _processing = true);
-    await ref.read(walletConnectProvider.notifier).pairWithUri(uri);
-    if (mounted) setState(() => _processing = false);
+  void _connectWithUrl() {
+    final url = _uriController.text.trim();
+    if (url.isEmpty) return;
+    if (!CitizenLinkService.isPairingUrl(url)) {
+      return;
+    }
+    ref.read(citizenLinkProvider.notifier).loadPairing(url);
     _uriController.clear();
   }
 
-  void _handleScanResult(String value) {
+  void _handlePairingUrl(String value) {
     setState(() => _showScanner = false);
-    ref.read(walletConnectProvider.notifier).pairWithUri(value);
+    ref.read(citizenLinkProvider.notifier).loadPairing(value);
   }
 }

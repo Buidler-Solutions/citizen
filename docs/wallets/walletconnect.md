@@ -1,6 +1,6 @@
-# WalletConnect Integration
+# WalletConnect Integration (superseded)
 
-The Citizen mobile wallet supports **WalletConnect v2** for dApp pairing, allowing web applications to request signing and decryption operations from the user's mobile wallet.
+The Citizen mobile wallet no longer ships WalletConnect. Pairing now uses the Citizen-native relay protocol documented in `wallet/docs/CITIZEN_LINK_PROTOCOL.md`, which needs no third-party project id or cloud account. This document is kept as a reference for the shared `ctzn_*` method contract that both transports use.
 
 ## Overview
 

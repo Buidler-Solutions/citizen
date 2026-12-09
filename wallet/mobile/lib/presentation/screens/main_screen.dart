@@ -3,8 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/network_config.dart';
 import '../../providers/network_provider.dart';
-import '../../providers/walletconnect_provider.dart';
-import '../widgets/wc_request_dialog.dart';
+import '../../providers/citizen_link_provider.dart';
+import '../widgets/link_request_dialog.dart';
 
 const _background = Color(0xFF2A2C35);
 
@@ -30,9 +30,9 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen(walletConnectProvider, (previous, next) {
-      if (next.pendingProposal != null || next.pendingRequest != null) {
-        WCRequestDialog.show(context);
+    ref.listen(citizenLinkProvider, (previous, next) {
+      if (next.pendingRequest != null) {
+        LinkRequestDialog.show(context);
       }
     });
 
