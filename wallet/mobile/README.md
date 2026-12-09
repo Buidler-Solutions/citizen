@@ -12,7 +12,7 @@ Flutter-based mobile wallet for the Citizen Protocol. Client-facing wallet app f
 | **Compose** | Sign & submit protocol payloads, sign arbitrary messages, direct submit to Citizen network |
 | **Vault** | Multi-wallet management — generate/import mnemonic wallets (12/24 word choice), mandatory backup screen with acknowledgment, switch active wallet, tap-to-reveal mnemonic and private key |
 | **Security** | Password setup/unlock/lock, network selection with liveness checks, direct submit destination config |
-| **Profile** | User profile (name, email, address, profession, KYC status) |
+| **Profile** | User profile (name, email, address, profession) and a chain-backed identity (KYC) card: submits the PII encrypted with a hybrid X25519 + ML-KEM-768 wrap for the civic administrator, then shows Not verified, Submitted for review, Verified with jurisdiction, or Revoked from the identity.kyc records |
 
 ### WalletConnect Integration
 

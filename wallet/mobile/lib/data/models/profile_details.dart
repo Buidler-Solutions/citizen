@@ -3,14 +3,12 @@ class ProfileDetails {
   final String email;
   final String address;
   final String profession;
-  final bool kycVerified;
 
   const ProfileDetails({
     this.fullName = '',
     this.email = '',
     this.address = '',
     this.profession = '',
-    this.kycVerified = false,
   });
 
   ProfileDetails copyWith({
@@ -18,14 +16,12 @@ class ProfileDetails {
     String? email,
     String? address,
     String? profession,
-    bool? kycVerified,
   }) {
     return ProfileDetails(
       fullName: fullName ?? this.fullName,
       email: email ?? this.email,
       address: address ?? this.address,
       profession: profession ?? this.profession,
-      kycVerified: kycVerified ?? this.kycVerified,
     );
   }
 
@@ -34,7 +30,6 @@ class ProfileDetails {
         'email': email,
         'address': address,
         'profession': profession,
-        'kycVerified': kycVerified,
       };
 
   factory ProfileDetails.fromJson(Map<String, dynamic> json) {
@@ -43,7 +38,6 @@ class ProfileDetails {
       email: json['email'] as String? ?? '',
       address: json['address'] as String? ?? '',
       profession: json['profession'] as String? ?? '',
-      kycVerified: json['kycVerified'] as bool? ?? false,
     );
   }
 }

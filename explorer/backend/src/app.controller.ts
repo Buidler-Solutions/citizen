@@ -50,6 +50,21 @@ export class AppController {
     return this.citizenService.getEntriesByWalletSigner(namespace, decodeURIComponent(signerDid));
   }
 
+  @Get('identity/kyc/:did')
+  async kycStatus(@Param('did') did: string) {
+    return this.citizenService.getKycStatus(did);
+  }
+
+  @Get('civic/admin/kyc-public-key')
+  async kycPublicKey() {
+    return this.citizenService.getKycPublicKey();
+  }
+
+  @Post('entries/submit')
+  async submitEntry(@Body() entry: unknown) {
+    return this.citizenService.submitEntry(entry);
+  }
+
   @Get('receipts/:receiptId')
   async receipt(@Param('receiptId') receiptId: string) {
     return this.citizenService.getReceipt(receiptId);

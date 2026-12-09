@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { generateElectionKeyPair, importElectionPrivateKey, decryptBallot } from "./ballotCrypto";
-import { generateKycKeyPair, kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
+import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
+import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
 
 const NODE_BASE = import.meta.env.VITE_NODE_URL ?? "";
 
@@ -543,27 +544,39 @@ export default function App() {
 
   const ensureKycEncryptionKey = useCallback(async (did: string) => {
     try {
+      type StoredHybridKeys = {
+        x25519PublicKeyHex: string;
+        x25519PrivateKeyHex: string;
+        mlkemSeedHex: string;
+        mlkemPublicKeyHex: string;
+      };
       const stored = localStorage.getItem(KYC_KEY_STORAGE);
-      let keyPair: { publicKeyHex: string; privateKeyHex: string };
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed.publicKeyHex && parsed.privateKeyHex) {
-          keyPair = parsed;
-        } else {
-          localStorage.removeItem(KYC_KEY_STORAGE);
-          keyPair = await generateKycKeyPair();
-          localStorage.setItem(KYC_KEY_STORAGE, JSON.stringify(keyPair));
-        }
+      let keys: StoredHybridKeys;
+      const parsed = stored ? JSON.parse(stored) : null;
+      if (parsed?.x25519PublicKeyHex && parsed?.x25519PrivateKeyHex && parsed?.mlkemSeedHex && parsed?.mlkemPublicKeyHex) {
+        keys = parsed;
       } else {
-        keyPair = await generateKycKeyPair();
-        localStorage.setItem(KYC_KEY_STORAGE, JSON.stringify(keyPair));
+        const keyring = generateReaderKeyring();
+        const publics = readerKeyringPublicKeys(keyring);
+        keys = {
+          x25519PublicKeyHex: publics.x25519PublicKeyHex,
+          x25519PrivateKeyHex: Array.from(keyring.x25519SecretKey).map((b) => b.toString(16).padStart(2, "0")).join(""),
+          mlkemSeedHex: publics.mlkemPrivateKeyHex,
+          mlkemPublicKeyHex: publics.mlkemPublicKeyHex,
+        };
+        localStorage.setItem(KYC_KEY_STORAGE, JSON.stringify(keys));
       }
       const entry = {
         entry_id: crypto.randomUUID(),
         namespace: "civic.admin",
         action: "SET_KYC_PUBLIC_KEY",
         object_id: "kyc-encryption-key",
-        payload: { kyc_encryption_public_key: keyPair.publicKeyHex, key_algorithm: "x25519" },
+        payload: {
+          kyc_encryption_public_key: keys.x25519PublicKeyHex,
+          kyc_mlkem_public_key: keys.mlkemPublicKeyHex,
+          key_algorithm: "x25519",
+          mlkem_key_algorithm: "mlkem768",
+        },
         author: did,
         timestamp: Math.floor(Date.now() / 1000),
       };
@@ -585,6 +598,7 @@ export default function App() {
   const decryptKycEntry = useCallback(async (encryptedData: {
     ciphertext_hex?: string; nonce_hex?: string;
     hybrid_author_x25519_public_key?: string;
+    wrap_context?: string;
     key_wrapped_secrets?: KycWrappedSecret[];
   } | null): Promise<{ full_name: string; address: string } | null> => {
     if (!encryptedData?.ciphertext_hex || !encryptedData?.nonce_hex
@@ -605,15 +619,23 @@ export default function App() {
     }
     try {
       const keyData = JSON.parse(stored);
-      if (!keyData.privateKeyHex || !keyData.publicKeyHex) {
-        console.error('[decryptKycEntry] old key format in localStorage, missing publicKeyHex/privateKeyHex');
+      const x25519PublicKeyHex: string | undefined = keyData.x25519PublicKeyHex ?? keyData.publicKeyHex;
+      const x25519PrivateKeyHex: string | undefined = keyData.x25519PrivateKeyHex ?? keyData.privateKeyHex;
+      if (!x25519PrivateKeyHex || !x25519PublicKeyHex) {
+        console.error('[decryptKycEntry] old key format in localStorage, missing x25519 keys');
         return null;
       }
-      const adminReaderDid = kycReaderDid(keyData.publicKeyHex);
+      const adminReaderDid = kycReaderDid(x25519PublicKeyHex);
       const matching = encryptedData.key_wrapped_secrets.find((s) => s.reader_id === adminReaderDid);
       if (!matching) {
         console.error('[decryptKycEntry] no wrapped secret for admin reader DID:', adminReaderDid,
           'available readers:', encryptedData.key_wrapped_secrets.map((s) => s.reader_id));
+      }
+      const hybridOptions = keyData.mlkemSeedHex
+        ? { mlkemSeedHex: keyData.mlkemSeedHex, wrapContext: encryptedData.wrap_context ?? "" }
+        : undefined;
+      if (hybridOptions && !hybridOptions.wrapContext) {
+        console.error('[decryptKycEntry] hybrid wrap without wrap_context; hybrid decryption will be skipped');
       }
       return await decryptKycHybrid(
         encryptedData.ciphertext_hex,
@@ -621,7 +643,8 @@ export default function App() {
         encryptedData.hybrid_author_x25519_public_key,
         encryptedData.key_wrapped_secrets,
         adminReaderDid,
-        keyData.privateKeyHex,
+        x25519PrivateKeyHex,
+        hybridOptions && hybridOptions.wrapContext ? hybridOptions : undefined,
       );
     } catch {
       return null;
@@ -652,6 +675,7 @@ export default function App() {
   const handleDecryptKyc = useCallback(async (did: string, encryptedData: {
     ciphertext_hex?: string; nonce_hex?: string;
     hybrid_author_x25519_public_key?: string;
+    wrap_context?: string;
     key_wrapped_secrets?: KycWrappedSecret[];
   } | null) => {
     if (!encryptedData?.ciphertext_hex || !encryptedData?.nonce_hex

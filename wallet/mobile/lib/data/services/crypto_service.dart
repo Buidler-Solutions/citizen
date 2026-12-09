@@ -10,7 +10,21 @@ import '../../core/utils/hex_utils.dart';
 import '../models/wallet_models.dart';
 import 'pq_wrap_service.dart';
 
-class CryptoService {
+/// Narrow contract the KYC submission path depends on, so the flow can be
+/// unit tested without the singleton WASM host.
+abstract class KycPayloadCrypto {
+  Future<ProtocolSigner> getOrCreateProtocolSigner(StoredWallet wallet);
+  Future<KycEnvelope> encryptKycPayload({
+    required StoredWallet wallet,
+    required Map<String, dynamic> fields,
+    required String adminX25519PublicKeyHex,
+    required String adminMlkemPublicKeyHex,
+    required String wrapContext,
+  });
+  Future<String> signWithEd25519(StoredWallet wallet, String message);
+}
+
+class CryptoService implements KycPayloadCrypto {
   static final CryptoService _instance = CryptoService._internal();
   factory CryptoService() => _instance;
   CryptoService._internal();
@@ -282,6 +296,62 @@ class CryptoService {
     }
   }
 
+  /// Encrypts a KYC payload for the civic admin reader.
+  ///
+  /// A fresh DEK encrypts the JSON fields with ChaCha20-Poly1305 (12-byte
+  /// nonce), and the DEK is wrapped once for the admin reader with the hybrid
+  /// `x25519-mlkem768-hkdfsha256-xchacha20poly1305` construction. The wrap
+  /// context is `${entry_id}:${reader_did}`, matching the protocol wrap
+  /// convention, so the admin side can rebuild the same derivation input.
+  Future<KycEnvelope> encryptKycPayload({
+    required StoredWallet wallet,
+    required Map<String, dynamic> fields,
+    required String adminX25519PublicKeyHex,
+    required String adminMlkemPublicKeyHex,
+    required String wrapContext,
+  }) async {
+    final readerSecret = await _resolveProtocolSecret(wallet);
+    final keyPair = await _x25519.newKeyPairFromSeed(readerSecret);
+    final authorPublic = await keyPair.extractPublicKey();
+
+    final adminX25519 = hexToBytes(adminX25519PublicKeyHex);
+    if (adminX25519.length != 32) {
+      throw Exception('KYC admin X25519 key must be 32 bytes of hex.');
+    }
+    final adminReaderDid = 'did:key:x25519:${bytesToHex(adminX25519)}';
+
+    final dek = nonceBytes(32);
+    final payloadNonce = nonceBytes(12);
+    final box = await _chacha20.encrypt(
+      utf8.encode(jsonEncode(fields)),
+      secretKey: SecretKey(dek),
+      nonce: payloadNonce,
+    );
+    final cipherBytes = Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
+    final commitment = await _sha256.hash(cipherBytes);
+
+    final service = await _loadPqWrapService();
+    final wrappedDekHex = await service.wrapDek(
+      dekHex: bytesToHex(dek),
+      authorX25519Secret: readerSecret,
+      readerX25519Public: adminX25519,
+      readerMlkemPublicKeyHex: adminMlkemPublicKeyHex.trim().toLowerCase(),
+      wrapContext: wrapContext,
+      readerDid: adminReaderDid,
+      encapsulationRandomness: nonceBytes(32),
+      wrapNonce: nonceBytes(24),
+    );
+
+    return KycEnvelope(
+      ciphertextHex: bytesToHex(cipherBytes),
+      nonceHex: bytesToHex(payloadNonce),
+      payloadCommitment: 'sha256:${bytesToHex(commitment.bytes)}',
+      authorX25519PublicKeyHex: bytesToHex(authorPublic.bytes),
+      readerDid: adminReaderDid,
+      wrappedDekHex: wrappedDekHex,
+    );
+  }
+
   Future<Uint8List> _deriveReaderMlkemSeed(Uint8List secret) async {
     final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 64);
     final derived = await hkdf.deriveKey(
@@ -447,4 +517,23 @@ class CryptoService {
     final rand = bytesToHex(nonceBytes(4));
     return 'wallet-$ts-$rand';
   }
+}
+
+/// Encrypted KYC submission material for a civic admin reader.
+class KycEnvelope {
+  const KycEnvelope({
+    required this.ciphertextHex,
+    required this.nonceHex,
+    required this.payloadCommitment,
+    required this.authorX25519PublicKeyHex,
+    required this.readerDid,
+    required this.wrappedDekHex,
+  });
+
+  final String ciphertextHex;
+  final String nonceHex;
+  final String payloadCommitment;
+  final String authorX25519PublicKeyHex;
+  final String readerDid;
+  final String wrappedDekHex;
 }

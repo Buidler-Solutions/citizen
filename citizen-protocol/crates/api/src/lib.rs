@@ -4453,10 +4453,14 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                 let pk = entry.payload.get("kyc_encryption_public_key")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let mlkem_pk = entry.payload.get("kyc_mlkem_public_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 (
                     StatusCode::OK,
                     Json(serde_json::json!({
                         "public_key": pk,
+                        "kyc_mlkem_public_key": if mlkem_pk.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(mlkem_pk.to_string()) },
                         "set_by": entry.author,
                         "source": "namespace",
                     })),
@@ -4681,6 +4685,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                     "nonce_hex": entry.nonce_hex,
                     "payload_commitment": entry.payload_commitment,
                     "hybrid_author_x25519_public_key": entry.payload.get("hybrid_author_x25519_public_key").and_then(|v| v.as_str()),
+                    "wrap_context": entry.payload.get("wrap_context").and_then(|v| v.as_str()),
                     "key_wrapped_secrets": entry.payload.get("key_wrapped_secrets").unwrap_or(&serde_json::Value::Null),
                 }))
             } else {
@@ -4783,6 +4788,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                     "nonce_hex": &sub.nonce_hex,
                     "payload_commitment": &sub.payload_commitment,
                     "hybrid_author_x25519_public_key": sub.payload.get("hybrid_author_x25519_public_key").and_then(|v| v.as_str()),
+                    "wrap_context": sub.payload.get("wrap_context").and_then(|v| v.as_str()),
                     "key_wrapped_secrets": sub.payload.get("key_wrapped_secrets").unwrap_or(&serde_json::Value::Null),
                 }))
             } else {

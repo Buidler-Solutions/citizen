@@ -523,6 +523,40 @@ export class CitizenService {
     };
   }
 
+  async getKycStatus(did: string): Promise<ApiSource<Record<string, unknown>>> {
+    const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/identity/kyc/${encodeURIComponent(did)}`;
+    return this.fetchJson<Record<string, unknown>>(endpoint);
+  }
+
+  async getKycPublicKey(): Promise<ApiSource<Record<string, unknown>>> {
+    const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/admin/kyc-public-key`;
+    const response = await fetch(endpoint);
+    if (response.status === 404) {
+      const data = (await response.json()) as Record<string, unknown>;
+      return { source: endpoint, data };
+    }
+    if (!response.ok) {
+      throw new Error(`Citizen node responded with ${response.status} for ${endpoint}`);
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    return { source: endpoint, data };
+  }
+
+  async submitEntry(entry: unknown): Promise<ApiSource<Record<string, unknown>>> {
+    const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/entries/submit`;
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(entry),
+    });
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`Citizen node rejected the entry (${response.status}): ${body}`);
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    return { source: endpoint, data };
+  }
+
   private async fetchJson<T>(endpoint: string): Promise<ApiSource<T>> {
     const response = await fetch(endpoint);
     if (!response.ok) {

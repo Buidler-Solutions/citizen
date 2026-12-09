@@ -31,6 +31,9 @@ class PqWrapService {
   static const int _x25519PublicLength = 32;
   static const int _outputCapacity = 512;
   static const int _mlkem768PublicKeyHexLength = 2368;
+  static const int _encapsulationRandomnessLength = 32;
+  static const int _wrapNonceLength = 24;
+  static const int _wrappedDekHexLength = 2322;
 
   static Future<PqWrapService> load(Uint8List wasmBytes) async {
     await _ensureRuntime();
@@ -127,6 +130,96 @@ class PqWrapService {
     }
   }
 
+  /// Wraps a 32-byte DEK for a reader using the hybrid
+  /// `x25519-mlkem768-hkdfsha256-xchacha20poly1305` construction and returns
+  /// the wrapped DEK hex. The caller supplies all randomness.
+  Future<String> wrapDek({
+    required String dekHex,
+    required Uint8List authorX25519Secret,
+    required Uint8List readerX25519Public,
+    required String readerMlkemPublicKeyHex,
+    required String wrapContext,
+    required String readerDid,
+    required Uint8List encapsulationRandomness,
+    required Uint8List wrapNonce,
+  }) async {
+    if (dekHex.length != _dekLength * 2) {
+      throw ArgumentError.value(dekHex.length, 'dekHex', 'expected 64 hex chars');
+    }
+    if (authorX25519Secret.length != _x25519SecretLength) {
+      throw ArgumentError.value(authorX25519Secret.length, 'authorX25519Secret', 'expected 32 raw bytes');
+    }
+    if (readerX25519Public.length != _x25519PublicLength) {
+      throw ArgumentError.value(readerX25519Public.length, 'readerX25519Public', 'expected 32 raw bytes');
+    }
+    if (readerMlkemPublicKeyHex.length != _mlkem768PublicKeyHexLength) {
+      throw ArgumentError.value(
+        readerMlkemPublicKeyHex.length,
+        'readerMlkemPublicKeyHex',
+        'expected $_mlkem768PublicKeyHexLength hex chars',
+      );
+    }
+    if (encapsulationRandomness.length != _encapsulationRandomnessLength) {
+      throw ArgumentError.value(
+        encapsulationRandomness.length,
+        'encapsulationRandomness',
+        'expected $_encapsulationRandomnessLength raw bytes',
+      );
+    }
+    if (wrapNonce.length != _wrapNonceLength) {
+      throw ArgumentError.value(wrapNonce.length, 'wrapNonce', 'expected $_wrapNonceLength raw bytes');
+    }
+
+    final dek = _hexToBytes(dekHex);
+    final mlkem = utf8.encode(readerMlkemPublicKeyHex);
+    final context = utf8.encode(wrapContext);
+    final did = utf8.encode(readerDid);
+
+    final dekPtr = _allocAndWrite(dek);
+    final secretPtr = _allocAndWrite(authorX25519Secret);
+    final readerPtr = _allocAndWrite(readerX25519Public);
+    final mlkemPtr = _allocAndWrite(mlkem);
+    final contextPtr = _allocAndWrite(context);
+    final didPtr = _allocAndWrite(did);
+    final randomnessPtr = _allocAndWrite(encapsulationRandomness);
+    final noncePtr = _allocAndWrite(wrapNonce);
+    final outPtr = _alloc(_wrappedDekHexLength);
+    try {
+      final written = _call('pq_wrap', [
+        dekPtr,
+        secretPtr,
+        readerPtr,
+        mlkemPtr,
+        mlkem.length,
+        contextPtr,
+        context.length,
+        didPtr,
+        did.length,
+        randomnessPtr,
+        noncePtr,
+        outPtr,
+        _wrappedDekHexLength,
+      ]);
+      if (written < 0) {
+        throw PqWrapException(written, _describe(written));
+      }
+      if (written != _wrappedDekHexLength) {
+        throw PqWrapException(-1, 'unexpected wrapped DEK length $written');
+      }
+      return ascii.decode(_read(outPtr, written));
+    } finally {
+      _dealloc(dekPtr, dek.length);
+      _dealloc(secretPtr, _x25519SecretLength);
+      _dealloc(readerPtr, _x25519PublicLength);
+      _dealloc(mlkemPtr, mlkem.length);
+      _dealloc(contextPtr, context.length);
+      _dealloc(didPtr, did.length);
+      _dealloc(randomnessPtr, _encapsulationRandomnessLength);
+      _dealloc(noncePtr, _wrapNonceLength);
+      _dealloc(outPtr, _wrappedDekHexLength);
+    }
+  }
+
   /// Returns the ML-KEM-768 public key hex for a 64-byte hex seed.
   Future<String> mlkemPublicKeyHex(String seedHex) async {
     final seed = utf8.encode(seedHex);
@@ -173,6 +266,14 @@ class PqWrapService {
       throw PqWrapException(-1, 'allocation of $length bytes failed');
     }
     return pointer;
+  }
+
+  static Uint8List _hexToBytes(String hex) {
+    final bytes = Uint8List(hex.length ~/ 2);
+    for (var index = 0; index < bytes.length; index++) {
+      bytes[index] = int.parse(hex.substring(index * 2, index * 2 + 2), radix: 16);
+    }
+    return bytes;
   }
 
   void _dealloc(int pointer, int length) {
