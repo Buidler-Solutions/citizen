@@ -3,9 +3,11 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/utils/hex_utils.dart';
 import '../models/wallet_models.dart';
+import 'pq_wrap_service.dart';
 
 class CryptoService {
   static final CryptoService _instance = CryptoService._internal();
@@ -17,9 +19,22 @@ class CryptoService {
   final _sha256 = Sha256();
   final _hmacSha512 = Hmac.sha512();
   final _chacha20 = Chacha20.poly1305Aead();
+  final _xchacha20 = Xchacha20.poly1305Aead();
   final _aesGcm = AesGcm.with256bits();
 
   static const _defaultDerivationPath = "m/44'/930'/0'/0'/0'";
+  static const readerMlkemSeedInfo = 'citizen.wallet.reader.mlkem.v1';
+  static const _hybridWrapBytes = 1 + 24 + 1088 + 32 + 16;
+  static const _legacyXchachaWrapBytes = 24 + 32 + 16;
+  static const _legacyChachaWrapBytes = 12 + 32 + 16;
+
+  Future<PqWrapService>? _pqWrapService;
+
+  Future<PqWrapService> _loadPqWrapService() {
+    return _pqWrapService ??= rootBundle
+        .load('assets/pq/citizen_pq_wasm.wasm')
+        .then((data) => PqWrapService.load(data.buffer.asUint8List()));
+  }
 
   // ─── Hashing ──────────────────────────────────────────────
 
@@ -168,8 +183,14 @@ class CryptoService {
     required String ciphertextHex,
     required String nonceHex,
     required String wrappedDekHex,
+    String? wrapContext,
+    String? readerDid,
+    String? readerMlkemSeedHex,
+    String? readerX25519SecretHex,
   }) async {
-    final readerSecret = await _resolveProtocolSecret(wallet);
+    final readerSecret = readerX25519SecretHex != null
+        ? hexToBytes(readerX25519SecretHex)
+        : await _resolveProtocolSecret(wallet);
     if (readerSecret.length != 32) {
       throw Exception('Reader key is invalid for X25519 decryption.');
     }
@@ -179,6 +200,106 @@ class CryptoService {
       throw Exception('authorPublicKeyHex must be 32 bytes.');
     }
 
+    final wrappedDek = hexToBytes(wrappedDekHex);
+    final Uint8List dekBytes;
+    if (wrappedDek.length == _hybridWrapBytes) {
+      dekBytes = await _unwrapHybridDek(
+        wrappedDekHex: wrappedDekHex,
+        readerSecret: readerSecret,
+        authorPubBytes: authorPubBytes,
+        wrapContext: wrapContext,
+        readerDid: readerDid,
+        readerMlkemSeedHex: readerMlkemSeedHex,
+      );
+    } else if (wrappedDek.length == _legacyXchachaWrapBytes) {
+      dekBytes = await _unwrapLegacyDek(
+        wrappedDek: wrappedDek,
+        readerSecret: readerSecret,
+        authorPubBytes: authorPubBytes,
+        nonceLength: 24,
+      );
+    } else if (wrappedDek.length == _legacyChachaWrapBytes) {
+      dekBytes = await _unwrapLegacyDek(
+        wrappedDek: wrappedDek,
+        readerSecret: readerSecret,
+        authorPubBytes: authorPubBytes,
+        nonceLength: 12,
+      );
+    } else {
+      throw Exception(
+        'Unsupported wrapped DEK length: ${wrappedDek.length} bytes '
+        '(expected $_hybridWrapBytes hybrid, $_legacyXchachaWrapBytes legacy XChaCha, '
+        'or $_legacyChachaWrapBytes legacy ChaCha).',
+      );
+    }
+    if (dekBytes.length != 32) throw Exception('Unwrapped DEK is not 32 bytes.');
+
+    final payloadNonce = hexToBytes(nonceHex);
+    final payloadCipher = hexToBytes(ciphertextHex);
+    if (payloadNonce.length != 12 && payloadNonce.length != 24) {
+      throw Exception('Payload nonce must be 12 or 24 bytes.');
+    }
+    try {
+      final box = SecretBox(
+        payloadCipher.sublist(0, payloadCipher.length - 16),
+        nonce: payloadNonce,
+        mac: Mac(payloadCipher.sublist(payloadCipher.length - 16)),
+      );
+      final cipher = payloadNonce.length == 24 ? _xchacha20 : _chacha20;
+      final plaintext = await cipher.decrypt(box, secretKey: SecretKey(dekBytes));
+      return utf8.decode(plaintext);
+    } catch (e) {
+      throw Exception('Payload decryption failed: $e');
+    }
+  }
+
+  Future<Uint8List> _deriveReaderMlkemSeed(Uint8List secret) async {
+    final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 64);
+    final derived = await hkdf.deriveKey(
+      secretKey: SecretKey(secret),
+      info: utf8.encode(readerMlkemSeedInfo),
+    );
+    return Uint8List.fromList(await derived.extractBytes());
+  }
+
+  Future<Uint8List> _unwrapHybridDek({
+    required String wrappedDekHex,
+    required Uint8List readerSecret,
+    required Uint8List authorPubBytes,
+    String? wrapContext,
+    String? readerDid,
+    String? readerMlkemSeedHex,
+  }) async {
+    if (wrapContext == null || wrapContext.trim().isEmpty) {
+      throw Exception(
+        'wrapContext (entry_id:reader_id from key_wrapped_secrets) is required to decrypt a hybrid wrapped DEK.',
+      );
+    }
+    final keyPair = await _x25519.newKeyPairFromSeed(readerSecret);
+    final publicKey = await keyPair.extractPublicKey();
+    final resolvedReaderDid =
+        readerDid?.trim().isNotEmpty == true ? readerDid!.trim() : 'did:key:x25519:${bytesToHex(publicKey.bytes)}';
+    final seedHex = readerMlkemSeedHex != null && readerMlkemSeedHex.trim().isNotEmpty
+        ? readerMlkemSeedHex.trim()
+        : bytesToHex(await _deriveReaderMlkemSeed(readerSecret));
+    final service = await _loadPqWrapService();
+    final dekHex = await service.unwrapDek(
+      wrappedDekHex: wrappedDekHex.trim(),
+      readerX25519Secret: readerSecret,
+      readerMlkemSeedHex: seedHex,
+      authorX25519Public: authorPubBytes,
+      wrapContext: wrapContext.trim(),
+      readerDid: resolvedReaderDid,
+    );
+    return Uint8List.fromList(hexToBytes(dekHex));
+  }
+
+  Future<Uint8List> _unwrapLegacyDek({
+    required Uint8List wrappedDek,
+    required Uint8List readerSecret,
+    required Uint8List authorPubBytes,
+    required int nonceLength,
+  }) async {
     final readerKeyPair = await _x25519.newKeyPairFromSeed(readerSecret);
     final authorPubKey = SimplePublicKey(authorPubBytes, type: KeyPairType.x25519);
     final sharedSecret = await _x25519.sharedSecretKey(
@@ -186,53 +307,22 @@ class CryptoService {
       remotePublicKey: authorPubKey,
     );
     final sharedSecretBytes = await sharedSecret.extractBytes();
-
     final wrapKeyDigest = await _sha256.hash(sharedSecretBytes);
     final wrapKey = wrapKeyDigest.bytes;
 
-    final wrappedDek = hexToBytes(wrappedDekHex);
-    if (wrappedDek.length <= 12) {
-      throw Exception('wrappedDekHex must include nonce + ciphertext.');
-    }
-
-    Uint8List? dekBytes;
-    for (final nonceLen in [12, 24]) {
-      if (wrappedDek.length <= nonceLen + 16) continue;
-      final dekNonce = wrappedDek.sublist(0, nonceLen);
-      final dekCipher = wrappedDek.sublist(nonceLen);
-      if (nonceLen == 12) {
-        try {
-          final box = SecretBox(
-            dekCipher.sublist(0, dekCipher.length - 16),
-            nonce: dekNonce,
-            mac: Mac(dekCipher.sublist(dekCipher.length - 16)),
-          );
-          final unwrapped = await _chacha20.decrypt(box, secretKey: SecretKey(wrapKey));
-          dekBytes = Uint8List.fromList(unwrapped);
-          break;
-        } catch (_) {
-          // try next configuration
-        }
-      }
-    }
-    if (dekBytes == null) throw Exception('Unable to unwrap transaction DEK.');
-    if (dekBytes.length != 32) throw Exception('Unwrapped DEK is not 32 bytes.');
-
-    final payloadNonce = hexToBytes(nonceHex);
-    if (payloadNonce.length != 12) {
-      throw Exception('Only 12-byte ChaCha20-Poly1305 nonce is supported.');
-    }
-    final payloadCipher = hexToBytes(ciphertextHex);
+    final dekNonce = wrappedDek.sublist(0, nonceLength);
+    final dekCipher = wrappedDek.sublist(nonceLength);
+    final box = SecretBox(
+      dekCipher.sublist(0, dekCipher.length - 16),
+      nonce: dekNonce,
+      mac: Mac(dekCipher.sublist(dekCipher.length - 16)),
+    );
+    final cipher = nonceLength == 24 ? _xchacha20 : _chacha20;
     try {
-      final box = SecretBox(
-        payloadCipher.sublist(0, payloadCipher.length - 16),
-        nonce: payloadNonce,
-        mac: Mac(payloadCipher.sublist(payloadCipher.length - 16)),
-      );
-      final plaintext = await _chacha20.decrypt(box, secretKey: SecretKey(dekBytes));
-      return utf8.decode(plaintext);
+      final unwrapped = await cipher.decrypt(box, secretKey: SecretKey(wrapKey));
+      return Uint8List.fromList(unwrapped);
     } catch (e) {
-      throw Exception('Payload decryption failed: $e');
+      throw Exception('Unable to unwrap transaction DEK with provided reader key/material.');
     }
   }
 

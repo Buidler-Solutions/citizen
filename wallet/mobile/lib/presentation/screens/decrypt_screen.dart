@@ -17,6 +17,10 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
   final _ciphertextController = TextEditingController();
   final _nonceController = TextEditingController();
   final _wrappedDekController = TextEditingController();
+  final _wrapContextController = TextEditingController();
+  final _readerDidController = TextEditingController();
+  final _readerMlkemSeedController = TextEditingController();
+  final _readerSecretController = TextEditingController();
 
   ProtocolKeyMaterial? _keyMaterial;
   bool _loadingKeys = false;
@@ -27,6 +31,10 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
     _ciphertextController.dispose();
     _nonceController.dispose();
     _wrappedDekController.dispose();
+    _wrapContextController.dispose();
+    _readerDidController.dispose();
+    _readerMlkemSeedController.dispose();
+    _readerSecretController.dispose();
     super.dispose();
   }
 
@@ -74,6 +82,14 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
               _buildField(_nonceController, 'Nonce (hex)'),
               const SizedBox(height: 12),
               _buildField(_ciphertextController, 'Ciphertext (hex)', maxLines: 4),
+              const SizedBox(height: 12),
+              _buildField(_wrapContextController, 'Wrap Context (entry_id:reader_id, hybrid wraps)'),
+              const SizedBox(height: 12),
+              _buildField(_readerDidController, 'Reader DID (optional, defaults to this wallet)'),
+              const SizedBox(height: 12),
+              _buildField(_readerMlkemSeedController, 'Reader ML-KEM seed (hex, optional override)'),
+              const SizedBox(height: 12),
+              _buildField(_readerSecretController, 'Reader X25519 secret (hex, optional override)'),
               const SizedBox(height: 20),
               if (state.decrypting)
                 const Center(child: CircularProgressIndicator())
@@ -197,11 +213,20 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
   }
 
   void _decrypt() {
+    String? optional(TextEditingController controller) {
+      final value = controller.text.trim();
+      return value.isEmpty ? null : value;
+    }
+
     ref.read(decryptProvider.notifier).decrypt(
           authorPublicKeyHex: _authorKeyController.text,
           ciphertextHex: _ciphertextController.text,
           nonceHex: _nonceController.text,
           wrappedDekHex: _wrappedDekController.text,
+          wrapContext: optional(_wrapContextController),
+          readerDid: optional(_readerDidController),
+          readerMlkemSeedHex: optional(_readerMlkemSeedController),
+          readerX25519SecretHex: optional(_readerSecretController),
         );
   }
 }

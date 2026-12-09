@@ -21,7 +21,7 @@ const LEGACY_XCHACHA_WRAP_BYTES = XCHACHA_NONCE_BYTES + DEK_BYTES + POLY1305_TAG
 const HYBRID_WRAP_BYTES =
   1 + XCHACHA_NONCE_BYTES + MLKEM768_CIPHERTEXT_BYTES + DEK_BYTES + POLY1305_TAG_BYTES;
 
-export const READER_MLKEM_SEED_INFO = "citizen.browser.reader.mlkem.v1";
+export const READER_MLKEM_SEED_INFO = "citizen.wallet.reader.mlkem.v1";
 
 export type OwnedTransactionWrapKind =
   | "hybrid-x25519-mlkem768"

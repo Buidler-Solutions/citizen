@@ -36,3 +36,6 @@ flutter:
   assets:
     - assets/pq/citizen_pq_wasm.wasm
     - assets/pq/dek_wrap_hybrid.json
+
+dependency_overrides:
+  package_info_plus: ^8.3.1

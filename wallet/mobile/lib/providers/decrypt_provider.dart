@@ -39,6 +39,10 @@ class DecryptNotifier extends StateNotifier<DecryptState> {
     required String ciphertextHex,
     required String nonceHex,
     required String wrappedDekHex,
+    String? wrapContext,
+    String? readerDid,
+    String? readerMlkemSeedHex,
+    String? readerX25519SecretHex,
   }) async {
     final walletState = _ref.read(walletProvider);
     final wallet = walletState.activeWallet;
@@ -55,6 +59,10 @@ class DecryptNotifier extends StateNotifier<DecryptState> {
         ciphertextHex: ciphertextHex.trim(),
         nonceHex: nonceHex.trim(),
         wrappedDekHex: wrappedDekHex.trim(),
+        wrapContext: wrapContext,
+        readerDid: readerDid,
+        readerMlkemSeedHex: readerMlkemSeedHex,
+        readerX25519SecretHex: readerX25519SecretHex,
       );
       state = DecryptState(plaintext: plaintext);
     } catch (e) {
