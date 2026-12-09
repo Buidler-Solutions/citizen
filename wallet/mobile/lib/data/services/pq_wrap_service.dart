@@ -30,6 +30,7 @@ class PqWrapService {
   static const int _x25519SecretLength = 32;
   static const int _x25519PublicLength = 32;
   static const int _outputCapacity = 512;
+  static const int _mlkem768PublicKeyHexLength = 2368;
 
   static Future<PqWrapService> load(Uint8List wasmBytes) async {
     await _ensureRuntime();
@@ -130,21 +131,24 @@ class PqWrapService {
   Future<String> mlkemPublicKeyHex(String seedHex) async {
     final seed = utf8.encode(seedHex);
     final seedPtr = _allocAndWrite(seed);
-    final outPtr = _alloc(_outputCapacity);
+    final outPtr = _alloc(_mlkem768PublicKeyHexLength);
     try {
       final written = _call('pq_mlkem_public_key', [
         seedPtr,
         seed.length,
         outPtr,
-        _outputCapacity,
+        _mlkem768PublicKeyHexLength,
       ]);
       if (written < 0) {
         throw PqWrapException(written, _describe(written));
       }
+      if (written != _mlkem768PublicKeyHexLength) {
+        throw PqWrapException(-1, 'unexpected ML-KEM public key length $written');
+      }
       return ascii.decode(_read(outPtr, written));
     } finally {
       _dealloc(seedPtr, seed.length);
-      _dealloc(outPtr, _outputCapacity);
+      _dealloc(outPtr, _mlkem768PublicKeyHexLength);
     }
   }
 

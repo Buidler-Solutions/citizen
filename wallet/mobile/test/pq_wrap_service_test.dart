@@ -38,6 +38,15 @@ void main() {
     expect(dekHex, vector['dek_hex']);
   });
 
+  test('derives the ML-KEM-768 public key from the reader seed', () async {
+    final vector = firstVector();
+    final publicKeyHex = await service.mlkemPublicKeyHex(
+      vector['reader_mlkem_seed_hex'] as String,
+    );
+    expect(publicKeyHex, vector['reader_mlkem_public_key_hex']);
+    expect(publicKeyHex.length, 2368);
+  });
+
   test('rejects a wrap under a different context', () async {
     final vector = firstVector();
     await expectLater(

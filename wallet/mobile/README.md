@@ -89,6 +89,20 @@ wrap context is rejected. The same vector runs on real hardware through the inte
 flutter test integration_test/pq_wrap_test.dart -d <device-id>
 ```
 
+Note: any `flutter test integration_test/*` run rebuilds and installs a
+test-listener harness over `build/app/outputs/flutter-apk/app-debug.apk`. That
+harness has no app UI, so launching the app afterwards hangs on the splash
+screen forever. Before manual testing, rebuild the real debug artifact and
+reinstall it:
+
+```bash
+flutter build apk --debug
+adb install -r build/app/outputs/flutter-apk/app-debug.apk
+```
+
+A fresh install also clears app data, including any generated wallets, so the
+vault must be recreated through the UI.
+
 Some devices cannot be reached by Flutter's VM service, which makes `flutter test` time out after install.
 For those, `lib/main_pq_probe.dart` is a headless entrypoint that runs the same vector in a release build and
 records the verdict inside the app container, where it can be copied off with `devicectl`:

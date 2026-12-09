@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/utils/hex_utils.dart';
@@ -191,7 +192,8 @@ class CryptoService {
       final seed = await _deriveReaderMlkemSeed(secret);
       final service = await _loadPqWrapService();
       return await service.mlkemPublicKeyHex(bytesToHex(seed));
-    } catch (_) {
+    } catch (error) {
+      debugPrint('reader ML-KEM public key unavailable: $error');
       return null;
     }
   }
