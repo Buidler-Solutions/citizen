@@ -1319,6 +1319,24 @@ export function App() {
           ? payload.key_wrapped_secrets as Array<Record<string, unknown>>
           : [];
       const activeReaderDid = protocolKeyMaterial?.reader.readerDid;
+      const hasWrapForActiveReader = wrappedSecrets.some(
+        (entry) => typeof entry.reader_id === 'string' && entry.reader_id === activeReaderDid,
+      );
+      if (activeReaderDid && wrappedSecrets.length > 0 && !hasWrapForActiveReader) {
+        const otherReaders = Array.from(
+          new Set(
+            wrappedSecrets
+              .map((entry) => (typeof entry.reader_id === 'string' ? entry.reader_id : ''))
+              .filter(Boolean),
+          ),
+        );
+        setStatus(
+          `This transaction has no wrapped key for this wallet reader (${activeReaderDid}). `
+          + `It was wrapped for: ${otherReaders.join(', ') || 'unknown readers'}. `
+          + 'Transactions created before the wallet published its ML-KEM reader key cannot be decrypted by this wallet.',
+        );
+        return;
+      }
       const matchingWrap = wrappedSecrets.find((entry) => typeof entry.reader_id === 'string' && entry.reader_id === activeReaderDid)
         ?? wrappedSecrets.find((entry) => typeof entry.wrapped_dek === 'string');
       const authorPublicKeyHex = typeof payload.hybrid_author_x25519_public_key === 'string'

@@ -32,9 +32,11 @@ import {
 import { canonicalJson } from './canonical';
 import {
   decryptOwnedTransactionPayload,
+  deriveReaderMlkemSeed,
   ownedTransactionWrapKind,
   unwrapOwnedTransactionDek,
 } from './ownedTransactionDecrypt';
+import { readerKeyringFromSecrets, readerKeyringPublicKeys } from './pqkem';
 import { encryptKycDataHybrid, decryptKycAsHolderHybrid } from './kycCrypto';
 
 type WalletRequest = {
@@ -1233,6 +1235,7 @@ async function getCitizenKeyMaterial(walletId: string): Promise<{
   reader: {
     readerDid: string;
     publicKeyHex: string;
+    mlkemPublicKeyHex: string;
     algorithm: 'x25519';
     createdAt: string;
   };
@@ -1243,6 +1246,11 @@ async function getCitizenKeyMaterial(walletId: string): Promise<{
   }
   const signer = await getOrCreateProtocolSigner(walletRecord);
   const reader = await getOrCreateEncryptionReaderKey(walletRecord);
+  const readerSecret = await resolveProtocolSecretForWallet(walletRecord);
+  const hybridReaderKeyring = readerKeyringFromSecrets({
+    x25519SecretKeyHex: toHex(readerSecret),
+    mlkemSeedHex: toHex(deriveReaderMlkemSeed(readerSecret)),
+  });
   return {
     signer: {
       did: signer.did,
@@ -1253,6 +1261,7 @@ async function getCitizenKeyMaterial(walletId: string): Promise<{
     reader: {
       readerDid: reader.did,
       publicKeyHex: reader.publicKeyHex,
+      mlkemPublicKeyHex: readerKeyringPublicKeys(hybridReaderKeyring).mlkemPublicKeyHex,
       algorithm: 'x25519',
       createdAt: reader.createdAt,
     },

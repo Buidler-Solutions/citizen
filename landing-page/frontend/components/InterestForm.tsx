@@ -102,6 +102,7 @@ type CitizenPayloadSignature = {
 type WalletEncryptionReader = {
   readerDid?: string;
   publicKeyHex?: string;
+  mlkemPublicKeyHex?: string;
 };
 
 type SignedSubmissionEnvelope = {
@@ -127,6 +128,7 @@ type SignedSubmissionEnvelope = {
   walletSignatureScope: 'payload_hash_v1' | 'canonical_payload_v1';
   walletReaderDid?: string;
   walletReaderX25519PublicKey?: string;
+  walletReaderMlkemPublicKey?: string;
 };
 
 type SubmissionCreateResponse = {
@@ -651,6 +653,7 @@ export function InterestForm() {
         walletSignatureScope: signResult.signatureScope === 'canonical_payload_v1' ? 'canonical_payload_v1' : 'payload_hash_v1',
         walletReaderDid: walletReaderResult?.readerDid,
         walletReaderX25519PublicKey: walletReaderResult?.publicKeyHex,
+        walletReaderMlkemPublicKey: walletReaderResult?.mlkemPublicKeyHex,
       };
 
       setSignedSubmission(signedEnvelope);
@@ -700,6 +703,7 @@ export function InterestForm() {
           walletSignatureScope: envelopeToSubmit.walletSignatureScope,
           walletReaderDid: envelopeToSubmit.walletReaderDid,
           walletReaderX25519PublicKey: envelopeToSubmit.walletReaderX25519PublicKey,
+          walletReaderMlkemPublicKey: envelopeToSubmit.walletReaderMlkemPublicKey,
           attachmentName: envelopeToSubmit.payload.attachmentName,
           attachmentMimeType: envelopeToSubmit.payload.attachmentMimeType,
           attachmentSha256: envelopeToSubmit.payload.attachmentSha256,
