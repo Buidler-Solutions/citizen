@@ -16,6 +16,7 @@ const _kMethodSignTx = 'ctzn_signCitizenTx';
 const _kMethodDecrypt = 'ctzn_decryptTransaction';
 const _kMethodGetKeyMaterial = 'ctzn_getKeyMaterial';
 const _kMethodGetEncryptionPubKey = 'ctzn_getEncryptionPublicKey';
+const _kMethodGetSigner = 'ctzn_getCitizenSigner';
 
 const _kAllMethods = [
   _kMethodSignAuth,
@@ -23,11 +24,12 @@ const _kAllMethods = [
   _kMethodDecrypt,
   _kMethodGetKeyMaterial,
   _kMethodGetEncryptionPubKey,
+  _kMethodGetSigner,
 ];
 
 const _kAllEvents = <String>[];
 
-enum WCRequestType { signAuth, signTx, decrypt, getKeyMaterial, getEncryptionPubKey, unknown }
+enum WCRequestType { signAuth, signTx, decrypt, getKeyMaterial, getEncryptionPubKey, getSigner, unknown }
 
 class WCRequest {
   final String topic;
@@ -60,6 +62,8 @@ class WCRequest {
         return WCRequestType.getKeyMaterial;
       case _kMethodGetEncryptionPubKey:
         return WCRequestType.getEncryptionPubKey;
+      case _kMethodGetSigner:
+        return WCRequestType.getSigner;
       default:
         return WCRequestType.unknown;
     }
@@ -347,8 +351,17 @@ class WalletConnectService {
           'reader': {
             'readerDid': material.reader.did,
             'publicKeyHex': material.reader.publicKeyHex,
+            'mlkemPublicKeyHex': material.reader.mlkemPublicKeyHex,
             'algorithm': 'x25519',
           },
+        };
+
+      case WCRequestType.getSigner:
+        final signer = await crypto.getOrCreateProtocolSigner(wallet);
+        return {
+          'did': signer.did,
+          'verifyingKey': signer.verifyingKeyHex,
+          'algorithm': 'ed25519',
         };
 
       case WCRequestType.getEncryptionPubKey:
@@ -356,6 +369,7 @@ class WalletConnectService {
         return {
           'readerDid': reader.did,
           'publicKeyHex': reader.publicKeyHex,
+          'mlkemPublicKeyHex': reader.mlkemPublicKeyHex,
           'algorithm': 'x25519',
         };
 

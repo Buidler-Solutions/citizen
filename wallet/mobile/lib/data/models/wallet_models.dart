@@ -124,11 +124,13 @@ class ProtocolSigner {
 class EncryptionReaderKey {
   final String did;
   final String publicKeyHex;
+  final String? mlkemPublicKeyHex;
   final String algorithm;
 
   const EncryptionReaderKey({
     required this.did,
     required this.publicKeyHex,
+    this.mlkemPublicKeyHex,
     this.algorithm = 'x25519',
   });
 }

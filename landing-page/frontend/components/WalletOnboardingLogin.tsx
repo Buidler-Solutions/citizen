@@ -1,6 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import QRCode from 'qrcode';
+
+import {
+  connectMobileWallet,
+  disconnectMobileWallet,
+  isWalletConnectConfigured,
+  walletConnectRequest,
+} from '../lib/walletconnect';
 
 type WalletProvider = {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -26,7 +35,15 @@ type CitizenChallengeSignature = {
   algorithm?: string;
 };
 
+type WalletTransport = {
+  label: string;
+  getSigner: () => Promise<CitizenSigner>;
+  signChallenge: (message: string) => Promise<string>;
+  close?: () => Promise<void>;
+};
+
 const DID_KEY_PREFIX = 'did:key:ed25519:';
+const AUTH_SESSION_KEY = 'citizen.wallet.auth.session';
 
 const detectProvider = (): WalletProvider | null => {
   const candidate = (window as typeof window & { citizen?: WalletProvider; ctzn?: WalletProvider });
@@ -37,6 +54,11 @@ export function WalletOnboardingLogin() {
   const [walletPublicKey, setWalletPublicKey] = useState<string | null>(null);
   const [status, setStatus] = useState('Connect your wallet to continue onboarding.');
   const [busy, setBusy] = useState(false);
+  const [chooserOpen, setChooserOpen] = useState(false);
+  const [mobileStep, setMobileStep] = useState<'idle' | 'pairing' | 'approving'>('idle');
+  const [mobileUri, setMobileUri] = useState<string | null>(null);
+  const [mobileQr, setMobileQr] = useState<string | null>(null);
+  const [mobileError, setMobileError] = useState<string | null>(null);
 
   const authApiUrl = useMemo(
     () => process.env.NEXT_PUBLIC_WALLET_AUTH_API_URL ?? 'http://127.0.0.1:4499',
@@ -84,16 +106,15 @@ export function WalletOnboardingLogin() {
 
   const syncWalletHandshakeState = useCallback(async () => {
     const provider = detectProvider();
-    if (!provider) {
-      setWalletPublicKey(null);
-      setStatus('Citizen wallet extension not detected. Install and unlock to continue.');
-      return;
-    }
-
-    const token = window.localStorage.getItem('citizen.wallet.auth.session');
+    const token = window.localStorage.getItem(AUTH_SESSION_KEY);
     if (!token) {
       setWalletPublicKey(null);
       setStatus('Connect your wallet to continue onboarding.');
+      return;
+    }
+    if (!provider) {
+      setWalletPublicKey(null);
+      setStatus('Wallet session found, but no wallet extension is detected in this browser.');
       return;
     }
 
@@ -123,99 +144,251 @@ export function WalletOnboardingLogin() {
     void syncWalletHandshakeState();
   }, [syncWalletHandshakeState]);
 
-  const connectAndLogin = async () => {
-    setBusy(true);
-    setStatus('Connecting wallet and requesting one-time login challenge...');
+  const runAuthFlow = useCallback(async (transport: WalletTransport) => {
+    const signerResult = await transport.getSigner();
+    const signerDid = typeof signerResult?.did === 'string' ? signerResult.did.trim() : '';
+    const signerPublicKey = normalizeSignerPublicKey(signerResult?.verifyingKey);
+    if (!signerDid || !signerPublicKey) {
+      throw new Error('Wallet did not return a protocol signer DID/public key.');
+    }
+    if (signerResult.algorithm && signerResult.algorithm.toLowerCase() !== 'ed25519') {
+      throw new Error('Wallet signer algorithm must be Ed25519.');
+    }
+    const citizenAddress = await deriveCitizenAddress(signerPublicKey);
+    setWalletPublicKey(`${DID_KEY_PREFIX}${signerPublicKey}`);
 
+    const challengeResponse = await fetch(`${authApiUrl}/auth/challenge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        address: citizenAddress,
+        domain: window.location.host,
+        uri: `${window.location.origin}/onboarding`,
+        chainId: 3096,
+        scheme: 'citizen_ed25519',
+        publicKey: signerPublicKey,
+      }),
+    });
+    if (!challengeResponse.ok) {
+      throw new Error(`Challenge request failed with status ${challengeResponse.status}.`);
+    }
+    const challenge = (await challengeResponse.json()) as WalletAuthChallengeResponse;
+
+    const signature = await transport.signChallenge(challenge.message);
+    if (!signature) {
+      throw new Error('Wallet returned an invalid auth challenge signature.');
+    }
+
+    const verifyResponse = await fetch(`${authApiUrl}/auth/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        challengeId: challenge.challengeId,
+        message: challenge.message,
+        address: citizenAddress,
+        signature,
+        scheme: 'citizen_ed25519',
+        publicKey: signerPublicKey,
+      }),
+    });
+    if (!verifyResponse.ok) {
+      throw new Error(`Signature verification failed with status ${verifyResponse.status}.`);
+    }
+    const verified = (await verifyResponse.json()) as WalletAuthVerifyResponse;
+    const token = typeof verified.token === 'string' ? verified.token.trim() : '';
+    if (!token) {
+      throw new Error('Wallet auth backend did not return a session token.');
+    }
+    window.localStorage.setItem(AUTH_SESSION_KEY, token);
+    await syncWalletHandshakeState();
+    setStatus(`Wallet login successful via ${transport.label}. Your onboarding session is active.`);
+  }, [authApiUrl, deriveCitizenAddress, normalizeSignerPublicKey, syncWalletHandshakeState]);
+
+  const loginWithExtension = useCallback(async () => {
+    setChooserOpen(false);
+    setBusy(true);
+    setStatus('Connecting browser extension and requesting one-time login challenge...');
     try {
       const provider = detectProvider();
       if (!provider) {
         throw new Error('Citizen wallet extension was not detected in this browser.');
       }
-
-      const signerResult = await provider.request({ method: 'ctzn_getCitizenSigner' }) as CitizenSigner;
-      const signerDid = typeof signerResult?.did === 'string' ? signerResult.did.trim() : '';
-      const signerPublicKey = normalizeSignerPublicKey(signerResult?.verifyingKey);
-      if (!signerDid || !signerPublicKey) {
-        throw new Error('Wallet did not return a protocol signer DID/public key.');
-      }
-      if (signerResult.algorithm && signerResult.algorithm.toLowerCase() !== 'ed25519') {
-        throw new Error('Wallet signer algorithm must be Ed25519.');
-      }
-      const citizenAddress = await deriveCitizenAddress(signerPublicKey);
-      setWalletPublicKey(`${DID_KEY_PREFIX}${signerPublicKey}`);
-
-      const challengeResponse = await fetch(`${authApiUrl}/auth/challenge`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          address: citizenAddress,
-          domain: window.location.host,
-          uri: `${window.location.origin}/onboarding`,
-          chainId: 3096,
-          scheme: 'citizen_ed25519',
-          publicKey: signerPublicKey,
-        }),
+      await runAuthFlow({
+        label: 'browser extension',
+        getSigner: async () => (await provider.request({ method: 'ctzn_getCitizenSigner' })) as CitizenSigner,
+        signChallenge: async (message) => {
+          const result = await provider.request({
+            method: 'ctzn_signAuthChallenge',
+            params: [message],
+          }) as CitizenChallengeSignature;
+          return typeof result?.signature === 'string' ? result.signature.trim() : '';
+        },
       });
-      if (!challengeResponse.ok) {
-        throw new Error(`Challenge request failed with status ${challengeResponse.status}.`);
-      }
-      const challenge = (await challengeResponse.json()) as WalletAuthChallengeResponse;
-
-      const signatureResult = await provider.request({
-        method: 'ctzn_signAuthChallenge',
-        params: [challenge.message],
-      }) as CitizenChallengeSignature;
-      const signature = typeof signatureResult?.signature === 'string' ? signatureResult.signature.trim() : '';
-      if (!signature) {
-        throw new Error('Wallet returned an invalid auth challenge signature.');
-      }
-
-      const verifyResponse = await fetch(`${authApiUrl}/auth/verify`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          challengeId: challenge.challengeId,
-          message: challenge.message,
-          address: citizenAddress,
-          signature,
-          scheme: 'citizen_ed25519',
-          publicKey: signerPublicKey,
-        }),
-      });
-      if (!verifyResponse.ok) {
-        throw new Error(`Signature verification failed with status ${verifyResponse.status}.`);
-      }
-      const verified = (await verifyResponse.json()) as WalletAuthVerifyResponse;
-      const token = typeof verified.token === 'string' ? verified.token.trim() : '';
-      if (!token) {
-        throw new Error('Wallet auth backend did not return a session token.');
-      }
-      window.localStorage.setItem('citizen.wallet.auth.session', token);
-
-      await syncWalletHandshakeState();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown wallet login error.';
-      setStatus(`Handshake with wallet a success, has issue with: ${message}`);
+      setStatus(`Wallet login failed: ${message}`);
     } finally {
       setBusy(false);
     }
-  };
+  }, [runAuthFlow]);
+
+  const loginWithMobile = useCallback(async () => {
+    setChooserOpen(true);
+    setBusy(true);
+    setMobileStep('pairing');
+    setMobileQr(null);
+    setMobileUri(null);
+    setMobileError(
+      isWalletConnectConfigured()
+        ? null
+        : 'WalletConnect is not configured: set NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID on this site and relaunch the mobile wallet with the same WALLETCONNECT_PROJECT_ID dart-define.',
+    );
+    setStatus('Scan the QR code with the Citizen mobile wallet to pair.');
+
+    let topic: string | null = null;
+    try {
+      const connection = await connectMobileWallet();
+      const qr = await QRCode.toDataURL(connection.uri, { margin: 1, width: 260 });
+      setMobileQr(qr);
+      setMobileUri(connection.uri);
+      setMobileStep('approving');
+      setStatus('Waiting for the mobile wallet to approve the pairing...');
+      topic = await connection.approved;
+      setMobileStep('idle');
+      setMobileQr(null);
+      setMobileUri(null);
+      setStatus('Mobile wallet paired. Requesting login signature...');
+
+      const sessionTopic = topic;
+      await runAuthFlow({
+        label: 'mobile app',
+        getSigner: async () => (await walletConnectRequest(
+          sessionTopic,
+          'ctzn_getCitizenSigner',
+          [],
+        )) as CitizenSigner,
+        signChallenge: async (message) => {
+          const result = await walletConnectRequest(
+            sessionTopic,
+            'ctzn_signAuthChallenge',
+            [message],
+          ) as CitizenChallengeSignature;
+          return typeof result?.signature === 'string' ? result.signature.trim() : '';
+        },
+        close: () => disconnectMobileWallet(sessionTopic),
+      });
+      setChooserOpen(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown mobile wallet login error.';
+      setMobileError(message);
+      setStatus(`Mobile wallet login failed: ${message}`);
+    } finally {
+      setBusy(false);
+      setMobileStep('idle');
+    }
+  }, [runAuthFlow]);
+
+  const extensionAvailable = useMemo(
+    () => typeof window !== 'undefined' && Boolean(detectProvider()),
+    [],
+  );
 
   return (
     <div className="flex flex-col items-end gap-2">
       <button
         type="button"
         className="rounded-full border border-cyan-300/40 px-4 py-1.5 text-center text-xs font-semibold tracking-[0.08em] text-cyan-200 transition-colors hover:border-cyan-200 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-70"
-        onClick={() => {
-          void connectAndLogin();
-        }}
+        onClick={() => setChooserOpen(true)}
         disabled={busy}
         title={walletPublicKey ?? 'Connect Wallet'}
       >
         {busy ? 'Connecting…' : formatWalletButtonLabel(walletPublicKey)}
       </button>
       <p className="max-w-[20rem] text-right text-[0.65rem] leading-relaxed tracking-[0.04em] text-slate-300/80">{status}</p>
+
+      {chooserOpen && typeof document !== 'undefined' ? createPortal(
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => {
+            setChooserOpen(false);
+            setMobileQr(null);
+            setMobileUri(null);
+            setMobileStep('idle');
+            setMobileError(null);
+          }}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-cyan-300/25 bg-slate-900 p-5 text-left shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold tracking-[0.08em] text-cyan-100">CONNECT WALLET</h2>
+              <button
+                type="button"
+                className="text-slate-400 hover:text-slate-200"
+                onClick={() => {
+                  setChooserOpen(false);
+                  setMobileQr(null);
+                  setMobileUri(null);
+                  setMobileStep('idle');
+                  setMobileError(null);
+                }}
+                aria-label="Close wallet chooser"
+              >
+                ✕
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="mb-2 w-full rounded-xl border border-cyan-300/30 bg-slate-950/70 px-4 py-3 text-left text-sm text-slate-100 transition-colors hover:border-cyan-200 disabled:opacity-50"
+              onClick={() => {
+                void loginWithExtension();
+              }}
+              disabled={busy || mobileStep !== 'idle'}
+            >
+              <span className="block font-semibold">Browser extension</span>
+              <span className="block text-xs text-slate-400">
+                {extensionAvailable ? 'Sign in with the Citizen browser wallet.' : 'Extension not detected in this browser.'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="w-full rounded-xl border border-cyan-300/30 bg-slate-950/70 px-4 py-3 text-left text-sm text-slate-100 transition-colors hover:border-cyan-200 disabled:opacity-50"
+              onClick={() => {
+                void loginWithMobile();
+              }}
+              disabled={busy || mobileStep !== 'idle'}
+            >
+              <span className="block font-semibold">Mobile app</span>
+              <span className="block text-xs text-slate-400">Pair the Citizen mobile wallet with WalletConnect.</span>
+            </button>
+
+            {mobileQr ? (
+              <div className="mt-4 flex flex-col items-center gap-2">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={mobileQr} alt="WalletConnect pairing QR code" width={220} height={220} className="rounded-lg bg-white p-2" />
+                {mobileUri ? (
+                  <p className="w-full break-all rounded bg-slate-950/70 p-2 text-center text-[0.6rem] text-slate-400">
+                    {mobileUri}
+                  </p>
+                ) : null}
+                <p className="text-xs text-cyan-200">
+                  {mobileStep === 'approving' ? 'Waiting for wallet approval…' : 'Preparing pairing…'}
+                </p>
+              </div>
+            ) : null}
+
+            {mobileError ? (
+              <p className="mt-3 rounded bg-rose-500/10 p-2 text-xs text-rose-200">{mobileError}</p>
+            ) : null}
+          </div>
+        </div>,
+        document.body,
+      ) : null}
     </div>
   );
 }

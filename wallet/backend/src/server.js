@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
@@ -178,6 +178,47 @@ function normalizeWallet(wallet) {
   }
   const value = wallet.trim().toLowerCase();
   return /^0x[a-f0-9]{40}$/.test(value) ? value : null;
+}
+
+function normalizeCitizenAddress(address) {
+  if (typeof address !== "string") {
+    return null;
+  }
+  const value = address.trim().toLowerCase();
+  return /^ctzn:[0-9a-f]{40}$/.test(value) ? value : null;
+}
+
+function normalizeEd25519PublicKey(publicKey) {
+  if (typeof publicKey !== "string") {
+    return null;
+  }
+  const value = publicKey.trim().toLowerCase().replace(/^did:key:ed25519:/, "");
+  return /^[0-9a-f]{64}$/.test(value) ? value : null;
+}
+
+function decodeEd25519Signature(signature) {
+  const trimmed = signature.trim();
+  if (/^[0-9a-fA-F]{128}$/.test(trimmed)) {
+    return Buffer.from(trimmed, "hex");
+  }
+  const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
+  return Buffer.from(padded, "base64");
+}
+
+function verifyEd25519ChallengeSignature(publicKeyHex, message, signature) {
+  try {
+    const raw = Buffer.from(publicKeyHex, "hex");
+    const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+    const key = createPublicKey({
+      key: Buffer.concat([spkiPrefix, raw]),
+      format: "der",
+      type: "spki",
+    });
+    return verifySignature(null, Buffer.from(message, "utf8"), key, decodeEd25519Signature(signature));
+  } catch {
+    return false;
+  }
 }
 
 function normalizeNetwork(network) {
@@ -408,9 +449,27 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const wallet = normalizeWallet(body.wallet);
+    const scheme = typeof body.scheme === "string" ? body.scheme.trim().toLowerCase() : "";
+    const citizenScheme = scheme === "citizen_ed25519";
+    const wallet = citizenScheme
+      ? normalizeCitizenAddress(body.address)
+      : normalizeWallet(body.wallet);
     if (!wallet) {
-      writeJson(res, 422, { error: "wallet must be a 0x-prefixed 20-byte hex address" }, origin);
+      writeJson(
+        res,
+        422,
+        {
+          error: citizenScheme
+            ? "address must be a ctzn:<40 hex> citizen address for scheme citizen_ed25519"
+            : "wallet must be a 0x-prefixed 20-byte hex address",
+        },
+        origin,
+      );
+      return;
+    }
+    const publicKey = citizenScheme ? normalizeEd25519PublicKey(body.publicKey) : null;
+    if (citizenScheme && !publicKey) {
+      writeJson(res, 422, { error: "publicKey must be a 32-byte Ed25519 public key hex" }, origin);
       return;
     }
 
@@ -418,6 +477,8 @@ const server = http.createServer(async (req, res) => {
     const challenge = {
       id: randomUUID(),
       wallet,
+      scheme: citizenScheme ? "citizen_ed25519" : "evm",
+      publicKey,
       domain: typeof body.domain === "string" && body.domain.trim() ? body.domain.trim() : "unknown-domain",
       uri: typeof body.uri === "string" && body.uri.trim() ? body.uri.trim() : "unknown-uri",
       network: normalizeNetwork(body.network),
@@ -471,14 +532,28 @@ const server = http.createServer(async (req, res) => {
     const signatureMethod = typeof body.signatureMethod === "string"
       ? body.signatureMethod
       : "personal_sign";
-    const wallet = normalizeWallet(body.wallet);
+    const storedChallenge = challenges.get(challengeId);
+    const citizenScheme = storedChallenge?.scheme === "citizen_ed25519"
+      || body.scheme === "citizen_ed25519";
+    const wallet = citizenScheme
+      ? normalizeCitizenAddress(body.address)
+      : normalizeWallet(body.wallet);
 
     if (!challengeId || !signature || !wallet) {
-      writeJson(res, 422, { error: "challengeId, wallet, and signature are required" }, origin);
+      writeJson(
+        res,
+        422,
+        {
+          error: citizenScheme
+            ? "challengeId, address, and signature are required"
+            : "challengeId, wallet, and signature are required",
+        },
+        origin,
+      );
       return;
     }
 
-    const challenge = challenges.get(challengeId);
+    const challenge = storedChallenge;
     if (!challenge) {
       writeJson(res, 404, { error: "unknown auth challenge" }, origin);
       return;
@@ -503,22 +578,36 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    let recovered;
-    try {
-      if (signatureMethod === "ctzn_signTypedData_v4") {
-        const typedData = createAuthTypedData(challenge);
-        const { domain, types, message } = typedData;
-        recovered = verifyTypedData(domain, types, message, signature).toLowerCase();
-      } else {
-        recovered = verifyMessage(challenge.message, signature).toLowerCase();
+    let signatureValid;
+    if (challenge.scheme === "citizen_ed25519") {
+      if (!challenge.publicKey) {
+        writeJson(res, 422, { error: "challenge is missing its Ed25519 public key" }, origin);
+        return;
       }
-    } catch {
-      challenge.verifyAttempts += 1;
-      persistState();
-      writeJson(res, 422, { error: "invalid signature payload" }, origin);
-      return;
+      signatureValid = verifyEd25519ChallengeSignature(
+        challenge.publicKey,
+        challenge.message,
+        signature,
+      );
+    } else {
+      let recovered;
+      try {
+        if (signatureMethod === "ctzn_signTypedData_v4") {
+          const typedData = createAuthTypedData(challenge);
+          const { domain, types, message } = typedData;
+          recovered = verifyTypedData(domain, types, message, signature).toLowerCase();
+        } else {
+          recovered = verifyMessage(challenge.message, signature).toLowerCase();
+        }
+      } catch {
+        challenge.verifyAttempts += 1;
+        persistState();
+        writeJson(res, 422, { error: "invalid signature payload" }, origin);
+        return;
+      }
+      signatureValid = recovered === challenge.wallet;
     }
-    if (recovered !== challenge.wallet) {
+    if (!signatureValid) {
       challenge.verifyAttempts += 1;
       persistState();
       writeJson(res, 422, { error: "signature does not recover to challenge wallet" }, origin);

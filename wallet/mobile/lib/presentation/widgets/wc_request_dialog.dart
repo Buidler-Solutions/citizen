@@ -223,6 +223,7 @@ class _RequestDialog extends StatelessWidget {
 
       case WCRequestType.getKeyMaterial:
       case WCRequestType.getEncryptionPubKey:
+      case WCRequestType.getSigner:
         return const Text('dApp is requesting your public key material.');
 
       case WCRequestType.unknown:

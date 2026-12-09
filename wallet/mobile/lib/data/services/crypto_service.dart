@@ -162,11 +162,23 @@ class CryptoService {
     final keyPair = await _x25519.newKeyPairFromSeed(secret);
     final pubKey = await keyPair.extractPublicKey();
     final publicKeyHex = bytesToHex(pubKey.bytes);
+    final mlkemPublicKeyHex = await _readerMlkemPublicKeyHex(secret);
 
     return EncryptionReaderKey(
       did: 'did:key:x25519:$publicKeyHex',
       publicKeyHex: publicKeyHex,
+      mlkemPublicKeyHex: mlkemPublicKeyHex,
     );
+  }
+
+  Future<String?> _readerMlkemPublicKeyHex(Uint8List secret) async {
+    try {
+      final seed = await _deriveReaderMlkemSeed(secret);
+      final service = await _loadPqWrapService();
+      return await service.mlkemPublicKeyHex(bytesToHex(seed));
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<ProtocolKeyMaterial> getKeyMaterial(StoredWallet wallet) async {

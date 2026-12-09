@@ -126,6 +126,28 @@ class PqWrapService {
     }
   }
 
+  /// Returns the ML-KEM-768 public key hex for a 64-byte hex seed.
+  Future<String> mlkemPublicKeyHex(String seedHex) async {
+    final seed = utf8.encode(seedHex);
+    final seedPtr = _allocAndWrite(seed);
+    final outPtr = _alloc(_outputCapacity);
+    try {
+      final written = _call('pq_mlkem_public_key', [
+        seedPtr,
+        seed.length,
+        outPtr,
+        _outputCapacity,
+      ]);
+      if (written < 0) {
+        throw PqWrapException(written, _describe(written));
+      }
+      return ascii.decode(_read(outPtr, written));
+    } finally {
+      _dealloc(seedPtr, seed.length);
+      _dealloc(outPtr, _outputCapacity);
+    }
+  }
+
   int _call(String name, List<Object?> args) {
     final function = _instance.getFunction(name);
     if (function == null) {
