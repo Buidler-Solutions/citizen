@@ -1798,9 +1798,13 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             .storage
             .namespace_entries(&entry.namespace)
             .map_err(|err| fail(format!("storage error: {err}")))?;
+        // Re-validating an anchor that is already stored (gossip receipt, block
+        // replay, restart) must not trip the monotonic rule, so compare against
+        // anchors other than this very entry.
         if let Some(previous) = namespace_entries
             .iter()
             .filter(|prior| prior.action == "ANCHOR_CHECKPOINT")
+            .filter(|prior| prior.entry_id != entry.entry_id)
             .filter_map(|prior| prior.payload.get("height").and_then(Value::as_u64))
             .max()
         {
@@ -5946,6 +5950,10 @@ mod tests {
         );
         let entry = anchor_entry(1, &block_hash, &public_key, &signature);
         ledger.apply_entry(entry.clone()).expect("valid anchor");
+
+        ledger
+            .validate_entry(&entry)
+            .expect("re-validating the stored anchor must be idempotent");
 
         let mut duplicate = entry.clone();
         duplicate.entry_id = Uuid::new_v4();
