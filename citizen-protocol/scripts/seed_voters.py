@@ -250,32 +250,30 @@ voter_jurisdictions = {
     "carol-makati": ["PH", "NCR", "Makati"],
 }
 
-# ── 2. Submit encrypted KYC (admin must publish key first via console) ─
-print("\n2. Submitting encrypted KYC and approving...")
+# ── 2. Attest voters in the civic registry ─────────────────────────
+# Attested enrolment: the registrar has seen the person, so no identity
+# document is uploaded. The person reference stands in for the verified
+# identity, which keeps one person to one voter record even if they hold
+# several wallets.
+print("\n2. Attesting voters in civic.registry...")
 for name, v in voters.items():
     if name not in voter_jurisdictions:
         print(f"  [SKIP] {name}: no jurisdiction (unregistered)")
         continue
-    # Voter signs SUBMIT_KYC — cleartext for seed data
-    sign_entry(v["did"], v["key"], "identity.kyc", "SUBMIT_KYC", v["did"], {
-        "full_name": f"{name.title().replace('-', ' ')} Citizen",
-        "address": f"123 {name.title().replace('-', ' ')} St",
-    })
-    time.sleep(2)
-    # Admin approves KYC. The person reference stands in for the verified
-    # identity document, so re-running this script cannot hand one person two
-    # approved identities, and ballots stay one-per-person, not one-per-wallet.
     person_ref = hashlib.sha256(
         f"seed-voter|{name}|{v['did']}".encode()
     ).hexdigest()[:32]
-    sign_entry(SIGNER_DID, SIGNER_KEY, "identity.kyc", "APPROVE_KYC", v["did"], {
+    sign_entry(SIGNER_DID, SIGNER_KEY, "civic.registry", "REGISTER_VOTER", v["did"], {
+        "voter_did": v["did"],
         "jurisdiction_path": voter_jurisdictions[name],
         "person_ref": person_ref,
+        "registered_by": SIGNER_DID,
+        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     })
     time.sleep(1)
 
 # ── 3. Open election and verify eligibility ──────────────────────────
-# Note: KYC approval (step 2) IS voter registration. No separate REGISTER_VOTER needed.
+# Attested registration IS voter registration; no KYC record is required.
 print("\n3. Opening mixed-jurisdiction election...")
 ELECTION_ID = "elec-2028-jurisdictional"
 sign_entry(

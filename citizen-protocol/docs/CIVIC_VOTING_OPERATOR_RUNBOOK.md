@@ -38,6 +38,58 @@ Because the person reference appears on-chain, wallets of the same person are
 linkable by design; that linkage is the price of person-level uniqueness without
 zero-knowledge nullifiers. Registrar salts limit cross-jurisdiction correlation.
 
+## Attested enrolment (no identity document)
+
+Document KYC is not the only way into the electorate. A registrar who has seen
+the person in the field can attest them in `civic.registry`, and that record is
+enough for `require_registration` and for jurisdiction matching. Nothing about
+the person's documents is submitted, encrypted, or stored.
+
+| Action | Author | Payload | Effect |
+|--------|--------|---------|--------|
+| `REGISTER_VOTER` | civic admin | `voter_did`, `jurisdiction_path`, `person_ref` | Enrols the wallet as a voter |
+| `UPDATE_JURISDICTION` | civic admin | `voter_did`, `new_jurisdiction_path` | Moves an existing voter |
+| `REVOKE_VOTER` | civic admin | `voter_did` | Withdraws the enrolment, ballots stop counting |
+
+Rules the ledger enforces:
+
+- Only an authorised admin may post any of the three actions
+  (`voter_registration_policy` calls the same admin gate as election creation).
+- `REGISTER_VOTER` requires at least one jurisdiction level, and `person_ref`
+  when `require_person_ref = true` is set on the registry policy.
+- One person, one record: a `person_ref` already used by another registration or
+  by an `APPROVE_KYC` identity is rejected.
+- A voter is registered once; later changes go through `UPDATE_JURISDICTION`.
+- Attested jurisdiction wins over a KYC jurisdiction when a wallet holds both,
+  because the registrar recorded it for election purposes.
+
+```toml
+[[namespaces.validators]]
+name = "allowed_actions"
+config.actions = ["REGISTER_VOTER", "UPDATE_JURISDICTION", "REVOKE_VOTER"]
+
+[[namespaces.validators]]
+name = "voter_registration_policy"
+config.admin_namespace = "civic.admin"
+config.kyc_namespace = "identity.kyc"
+config.require_person_ref = true
+
+[[namespaces.validators]]
+name = "voter_jurisdiction_policy"
+config.election_namespace = "civic.election"
+config.registry_namespace = "civic.registry"
+config.kyc_namespace = "identity.kyc"
+```
+
+Enrolment data is public on-chain: the DID, the jurisdiction path, the person
+reference, and which registrar attested it. No name, address, or document
+number is involved, so this path can be used where collecting documents is
+disproportionate or not legally possible.
+
+Operators can read the registry with `GET /api/v1/civic/registry` and
+`GET /api/v1/civic/registry/:did`; the console's Voters tab attests and revokes
+from the same records.
+
 
 ## Architecture Overview
 

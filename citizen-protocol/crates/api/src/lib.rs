@@ -533,6 +533,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         let civic_admin_check_ledger = Arc::clone(&self.ledger);
         let civic_kyc_pk_ledger = Arc::clone(&self.ledger);
         let civic_registry_ledger = Arc::clone(&self.ledger);
+        let civic_registry_list_ledger = Arc::clone(&self.ledger);
         let civic_eligibility_ledger = Arc::clone(&self.ledger);
         let identity_kyc_ledger = Arc::clone(&self.ledger);
         let identity_kyc_list_ledger = Arc::clone(&self.ledger);
@@ -871,6 +872,13 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                 get(move |Path(did): Path<String>| {
                     let ledger = Arc::clone(&civic_registry_ledger);
                     async move { Self::handle_civic_registry_check(ledger, did).await }
+                }),
+            )
+            .route(
+                "/api/v1/civic/registry",
+                get(move || {
+                    let ledger = Arc::clone(&civic_registry_list_ledger);
+                    async move { Self::handle_civic_registry_list(ledger).await }
                 }),
             )
             .route(
@@ -4480,48 +4488,12 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         ledger: Arc<Ledger<S>>,
         did: String,
     ) -> (StatusCode, Json<serde_json::Value>) {
-        let entries = ledger
-            .storage()
-            .namespace_entries(&"civic.registry".to_string())
-            .unwrap_or_default();
-
-        let registration = entries.iter().rev()
-            .filter(|e| {
-                (e.action == "REGISTER_VOTER" || e.action == "UPDATE_JURISDICTION")
-                    && e.payload.get("voter_did").and_then(|v| v.as_str()) == Some(&did)
-            })
-            .last();
-
-        match registration {
-            Some(entry) => {
-                let (path_key, action_label) = if entry.action == "UPDATE_JURISDICTION" {
-                    ("new_jurisdiction_path", "updated")
-                } else {
-                    ("jurisdiction_path", "registered")
-                };
-
-                let jurisdiction: Vec<String> = entry.payload.get(path_key)
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect())
-                    .unwrap_or_default();
-
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "did": did,
-                        "registered": true,
-                        "status": action_label,
-                        "jurisdiction_path": jurisdiction,
-                        "registered_by": entry.payload.get("verified_by")
-                            .or_else(|| entry.payload.get("registered_by"))
-                            .and_then(|v| v.as_str()),
-                        "registered_at": entry.payload.get("registered_at")
-                            .and_then(|v| v.as_str()),
-                    })),
-                )
-            }
+        let records = Self::civic_registry_records(&ledger);
+        match records
+            .iter()
+            .find(|record| record.get("did").and_then(|v| v.as_str()) == Some(did.as_str()))
+        {
+            Some(record) => (StatusCode::OK, Json(record.clone())),
             None => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -4533,28 +4505,112 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         }
     }
 
+    /// Active attested voters, replayed in insertion order: REVOKE_VOTER removes
+    /// the record and a jurisdiction update amends it in place.
+    fn civic_registry_records(ledger: &Ledger<S>) -> Vec<serde_json::Value> {
+        let mut entries = ledger
+            .storage()
+            .namespace_entries(&"civic.registry".to_string())
+            .unwrap_or_default();
+        entries.sort_by_key(|e| e.timestamp);
+        let mut active: Vec<serde_json::Value> = Vec::new();
+        for entry in entries {
+            let did = entry
+                .payload
+                .get("voter_did")
+                .and_then(|v| v.as_str())
+                .unwrap_or(entry.object_id.as_str())
+                .to_string();
+            match entry.action.as_str() {
+                "REGISTER_VOTER" | "UPDATE_JURISDICTION" => {
+                    let jurisdiction: Vec<String> = entry
+                        .payload
+                        .get("new_jurisdiction_path")
+                        .or_else(|| entry.payload.get("jurisdiction_path"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let record = serde_json::json!({
+                        "did": did,
+                        "registered": true,
+                        "status": if entry.action == "UPDATE_JURISDICTION" { "updated" } else { "registered" },
+                        "jurisdiction_path": jurisdiction,
+                        "person_ref": entry.payload.get("person_ref").and_then(|v| v.as_str()),
+                        "attested_by": entry.author,
+                        "registered_at": entry.payload.get("registered_at").and_then(|v| v.as_str()),
+                    });
+                    active.retain(|existing| {
+                        existing.get("did").and_then(|v| v.as_str()) != Some(record["did"].as_str().unwrap_or_default())
+                    });
+                    active.push(record);
+                }
+                "REVOKE_VOTER" => {
+                    active.retain(|existing| {
+                        existing.get("did").and_then(|v| v.as_str()) != Some(did.as_str())
+                    });
+                }
+                _ => {}
+            }
+        }
+        active
+    }
+
+    async fn handle_civic_registry_list(
+        ledger: Arc<Ledger<S>>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let voters = Self::civic_registry_records(&ledger);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "voters": voters,
+                "total": voters.len(),
+            })),
+        )
+    }
+
     async fn handle_voter_eligibility(
         ledger: Arc<Ledger<S>>,
         election_id: String,
         did: String,
     ) -> (StatusCode, Json<serde_json::Value>) {
-        let kyc_entries = ledger
-            .storage()
-            .namespace_entries(&"identity.kyc".to_string())
+        // An attested registration is the registrar's own record for election
+        // purposes, so it wins over a KYC approval when both exist.
+        let registry_path: Vec<String> = Self::civic_registry_records(&ledger)
+            .into_iter()
+            .find(|record| record.get("did").and_then(|v| v.as_str()) == Some(did.as_str()))
+            .and_then(|record| record.get("jurisdiction_path").and_then(|v| v.as_array()).cloned())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
 
-        let voter_path: Vec<String> = kyc_entries.iter().rev()
-            .filter(|e| {
-                e.action == "APPROVE_KYC" && e.object_id == did
-            })
-            .find(|_| true)
-            .and_then(|e| {
-                e.payload.get("jurisdiction_path").and_then(|v| v.as_array())
-            })
-            .map(|arr| arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect())
-            .unwrap_or_default();
+        let voter_path: Vec<String> = if registry_path.is_empty() {
+            let kyc_entries = ledger
+                .storage()
+                .namespace_entries(&"identity.kyc".to_string())
+                .unwrap_or_default();
+
+            kyc_entries.iter().rev()
+                .filter(|e| {
+                    e.action == "APPROVE_KYC" && e.object_id == did
+                })
+                .find(|_| true)
+                .and_then(|e| {
+                    e.payload.get("jurisdiction_path").and_then(|v| v.as_array())
+                })
+                .map(|arr| arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect())
+                .unwrap_or_default()
+        } else {
+            registry_path
+        };
 
         let is_registered = !voter_path.is_empty();
 

@@ -69,7 +69,10 @@ export default function App() {
   // Voter registration state
   const [voterDid, setVoterDid] = useState("");
   const [voterJurisdiction, setVoterJurisdiction] = useState("");
+  const [voterPersonRef, setVoterPersonRef] = useState("");
   const [registering, setRegistering] = useState(false);
+  const [registeredVoters, setRegisteredVoters] = useState<any[]>([]);
+  const [revokingVoterDid, setRevokingVoterDid] = useState<string | null>(null);
 
   // KYC state
   const [kycSubmissions, setKycSubmissions] = useState<any[]>([]);
@@ -592,8 +595,20 @@ export default function App() {
 
   // ── Register voter ──────────────────────────────────────────
 
+  const fetchRegisteredVoters = useCallback(async () => {
+    try {
+      const res = await fetch(`${NODE_BASE}/api/v1/civic/registry`);
+      if (!res.ok) return;
+      const body = await res.json();
+      setRegisteredVoters(Array.isArray(body.voters) ? body.voters : []);
+    } catch {
+      // the registry list is informational; a registry read failure must not
+      // break the rest of the console
+    }
+  }, []);
+
   const registerVoter = async () => {
-    if (!voterDid.trim() || !voterJurisdiction.trim()) return;
+    if (!voterDid.trim() || !voterJurisdiction.trim() || !voterPersonRef.trim()) return;
     setRegistering(true);
     setError(null);
     setSuccess(null);
@@ -613,14 +628,17 @@ export default function App() {
       payload: {
         voter_did: voterDid.trim(),
         jurisdiction_path: jurisdictionPath,
-        verified_by: walletDid,
+        // Attested enrolment: the registrar vouches for the person in place of
+        // an identity document, and this reference is what links every wallet
+        // the person holds to a single ballot.
+        person_ref: voterPersonRef.trim(),
+        registered_by: walletDid,
         registered_at: new Date().toISOString(),
       },
       author: walletDid,
       timestamp: Math.floor(Date.now() / 1000),
-      privacy_flag: true,
-      privacy_mode: "passphrase",
-      payload_commitment: crypto.randomUUID(),
+      privacy_flag: false,
+      privacy_mode: "none",
     };
 
     try {
@@ -632,13 +650,46 @@ export default function App() {
       }).then(async (res) => {
         if (!res.ok) throw new Error(`Registration failed (${res.status}): ${await res.text()}`);
       });
-      setSuccess(`Voter ${voterDid} registered at ${jurisdictionPath.join(" / ")}.`);
+      setSuccess(`Voter ${voterDid} attested at ${jurisdictionPath.join(" / ")}.`);
       setVoterDid("");
       setVoterJurisdiction("");
+      setVoterPersonRef("");
+      await fetchRegisteredVoters();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
     } finally {
       setRegistering(false);
+    }
+  };
+
+  const revokeVoter = async (did: string) => {
+    setError(null);
+    setSuccess(null);
+    setRevokingVoterDid(did);
+    const entry = {
+      entry_id: crypto.randomUUID(),
+      namespace: "civic.registry",
+      action: "REVOKE_VOTER",
+      object_id: did,
+      payload: { voter_did: did },
+      author: walletDid,
+      timestamp: Math.floor(Date.now() / 1000),
+    };
+    try {
+      const signature = await signEntry(entry);
+      await fetch(`${NODE_BASE}/api/v1/entries/submit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...entry, signature }),
+      }).then(async (res) => {
+        if (!res.ok) throw new Error(`Revocation failed (${res.status}): ${await res.text()}`);
+      });
+      setSuccess(`Voter ${did} revoked; their wallets can no longer vote.`);
+      await fetchRegisteredVoters();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unknown error");
+    } finally {
+      setRevokingVoterDid(null);
     }
   };
 
@@ -1152,7 +1203,7 @@ export default function App() {
             </button>
             <button
               className={`btn btn-sm ${view === "voters" ? "btn-primary" : "btn-ghost"}`}
-              onClick={() => { setView("voters"); setPage(1); }}
+              onClick={() => { setView("voters"); fetchRegisteredVoters(); setPage(1); }}
             >
               Voters
             </button>
@@ -1392,10 +1443,11 @@ export default function App() {
           <div className="card">
             <h3>Register Voter</h3>
             <p className="muted" style={{ marginBottom: 16 }}>
-              Register a voter with their DID and jurisdiction path.
-              The voter must hold a CTZN citizenship token and be registered here
-              before they can cast a ballot. Jurisdiction path is slash-separated,
-              e.g. <code className="mono">PH/NCR/Quezon City/District 1</code>
+              Attest a voter in person: DID, jurisdiction, and a reference to the
+              person. No identity document is uploaded, and the person reference is
+              what keeps a holder to one ballot no matter how many wallets they
+              create. Jurisdiction path is slash-separated, e.g.{" "}
+              <code className="mono">PH/NCR/Quezon City/District 1</code>
             </p>
             <div className="form-row">
               <label className="field">
@@ -1421,15 +1473,53 @@ export default function App() {
                 />
               </label>
             </div>
+            <div className="form-row">
+              <label className="field field-grow">
+                <span className="field-label">Person reference (hashed ID seen in person)</span>
+                <input
+                  type="text"
+                  value={voterPersonRef}
+                  onChange={(e) => setVoterPersonRef(e.target.value)}
+                  placeholder="sha256 of the identity document, salted by the registrar"
+                  className="input mono"
+                  title="The ledger refuses a second voter record or KYC approval that reuses this reference, so one person cannot enrol several wallets."
+                />
+              </label>
+            </div>
             <div className="builder-actions">
               <button
                 className="btn btn-primary btn-lg"
                 onClick={registerVoter}
-                disabled={registering || !voterDid.trim() || !voterJurisdiction.trim()}
+                disabled={registering || !voterDid.trim() || !voterJurisdiction.trim() || !voterPersonRef.trim()}
               >
-                {registering ? "Registering..." : "Register Voter"}
+                {registering ? "Attesting..." : "Attest Voter"}
               </button>
             </div>
+          </div>
+
+          <div className="card">
+            <h4>Attested voters ({registeredVoters.length})</h4>
+            {registeredVoters.length === 0 && (
+              <p className="muted">No attested voters in civic.registry yet.</p>
+            )}
+            {registeredVoters.map((voter) => (
+              <div key={voter.did} className="election-row-actions" style={{ justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <code className="mono" style={{ fontSize: "0.75rem" }}>{voter.did}</code>
+                  <span className="meta-text">
+                    {(voter.jurisdiction_path || []).join(" / ") || "no jurisdiction"}
+                    {voter.person_ref ? ` · person: ${voter.person_ref}` : " · no person reference"}
+                  </span>
+                </div>
+                <button
+                  className="btn btn-danger btn-sm"
+                  onClick={() => revokeVoter(voter.did)}
+                  disabled={revokingVoterDid === voter.did}
+                >
+                  {revokingVoterDid === voter.did ? "Revoking..." : "Revoke"}
+                </button>
+              </div>
+            ))}
           </div>
 
           <div className="card">

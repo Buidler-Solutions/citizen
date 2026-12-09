@@ -38,6 +38,16 @@ pub struct Ledger<S: LedgerStorage + 'static> {
     wasm_engine: Option<Arc<ExecutionEngine>>,
 }
 
+/// Voter enrolment recorded by a registrar in `civic.registry`. Attested
+/// enrolment is the alternative to document-based KYC: a registrar who has seen
+/// the person attests the DID, the jurisdiction, and a reference to the person,
+/// and the wallet can vote without ever submitting identity documents.
+#[derive(Default, Clone)]
+struct VoterRegistration {
+    jurisdiction: Vec<String>,
+    person_ref: Option<String>,
+}
+
 impl<S: LedgerStorage + 'static> Ledger<S> {
     pub fn new(storage: Arc<S>, key_registry: KeyRegistry) -> Self {
         Self {
@@ -2297,21 +2307,26 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         }
 
         // One vote per verified person, not per wallet. A voter who holds
-        // several wallets shares one administrator-issued person reference,
-        // so the second ballot fails even from a different wallet.
+        // several wallets shares one registrar-issued person reference, from a
+        // KYC approval or an attested registration, so the second ballot fails
+        // even from a different wallet.
         let kyc_ns = config
             .get("kyc_namespace")
             .and_then(Value::as_str)
             .unwrap_or("identity.kyc");
+        let registry_ns = config
+            .get("registry_namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("civic.registry");
         let require_registration = config
             .get("require_registration")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let person_refs = self.approved_person_refs(kyc_ns)?;
+        let person_refs = self.verified_person_refs(kyc_ns, registry_ns)?;
         let voter_person_ref = person_refs.get(&entry.author);
         if voter_person_ref.is_none() && require_registration {
             return Err(ProtocolError::ValidationFailed(format!(
-                "civic_voting_policy: wallet {} has no approved identity; only verified voters may vote",
+                "civic_voting_policy: wallet {} has no approved identity or attested registration; only verified voters may vote",
                 entry.author
             )));
         }
@@ -2543,6 +2558,23 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             .collect())
     }
 
+    /// Person references the ledger can hold to one vote, from document KYC
+    /// approvals and attested registry enrolments alike. A DID present in both
+    /// keeps its KYC reference, which is the stricter of the two.
+    fn verified_person_refs(
+        &self,
+        kyc_ns: &str,
+        registry_ns: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut refs = self.approved_person_refs(kyc_ns)?;
+        for (did, registration) in self.active_voter_registrations(registry_ns)? {
+            if let Some(person_ref) = registration.person_ref {
+                refs.entry(did).or_insert(person_ref);
+            }
+        }
+        Ok(refs)
+    }
+
     fn kyc_verification_policy(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
         let admin_ns = config.get("admin_namespace")
             .and_then(Value::as_str)
@@ -2726,14 +2758,195 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         }
         Ok(())
     }
+    /// Active voter enrolments from the civic registry. A registration stays
+    /// active until a REVOKE_VOTER for the same DID follows it, and jurisdiction
+    /// updates amend the record in place.
+    fn active_voter_registrations(
+        &self,
+        registry_ns: &str,
+    ) -> Result<std::collections::HashMap<String, VoterRegistration>> {
+        let entries = self
+            .storage
+            .namespace_entries(&registry_ns.to_string())
+            .map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
+        let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
+        ordered.sort_by_key(|e| e.timestamp);
+        let mut active: std::collections::HashMap<String, VoterRegistration> =
+            std::collections::HashMap::new();
+        for current in ordered {
+            let voter_did = current
+                .payload
+                .get("voter_did")
+                .and_then(Value::as_str)
+                .unwrap_or(current.object_id.as_str())
+                .to_owned();
+            match current.action.as_str() {
+                "REGISTER_VOTER" | "UPDATE_JURISDICTION" => {
+                    let mut registration = active.remove(&voter_did).unwrap_or_default();
+                    let path = current
+                        .payload
+                        .get("new_jurisdiction_path")
+                        .or_else(|| current.payload.get("jurisdiction_path"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect::<Vec<_>>()
+                        });
+                    if let Some(path) = path {
+                        registration.jurisdiction = path;
+                    }
+                    if let Some(person_ref) = current
+                        .payload
+                        .get("person_ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        registration.person_ref = Some(person_ref.to_owned());
+                    }
+                    active.insert(voter_did, registration);
+                }
+                "REVOKE_VOTER" => {
+                    active.remove(&voter_did);
+                }
+                _ => {}
+            }
+        }
+        Ok(active)
+    }
+
+    /// The jurisdiction a wallet votes in. An attested registration wins over a
+    /// KYC approval because the registrar recorded it for election purposes;
+    /// wallets that went through document KYC keep working unchanged.
+    fn voter_jurisdiction(
+        &self,
+        kyc_ns: &str,
+        registry_ns: &str,
+        did: &str,
+    ) -> Result<Option<Vec<String>>> {
+        if let Some(registration) = self.active_voter_registrations(registry_ns)?.get(did) {
+            if !registration.jurisdiction.is_empty() {
+                return Ok(Some(registration.jurisdiction.clone()));
+            }
+        }
+        let kyc_entries = self
+            .storage
+            .namespace_entries(&kyc_ns.to_string())
+            .map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
+        Ok(kyc_entries
+            .iter()
+            .rev()
+            .find(|e| e.action == "APPROVE_KYC" && e.object_id == did)
+            .and_then(|e| e.payload.get("jurisdiction_path").and_then(Value::as_array))
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|path| !path.is_empty()))
+    }
+
     fn voter_registration_policy(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
         let kyc_ns = config.get("kyc_namespace").and_then(Value::as_str).unwrap_or("identity.kyc").to_string();
+        let registry_ns = entry.namespace.clone();
+        // Attested enrolment replaces the identity document, so the attestation
+        // itself has to come from an authorised registrar.
+        self.civic_admin_gate(entry, config)?;
+        let registrations = self.active_voter_registrations(&registry_ns)?;
+        let voter_did = entry
+            .payload
+            .get("voter_did")
+            .and_then(Value::as_str)
+            .unwrap_or(entry.object_id.as_str())
+            .trim()
+            .to_owned();
+        if voter_did.is_empty() {
+            return Err(ProtocolError::ValidationFailed(
+                "voter_registration_policy: payload.voter_did is required".into(),
+            ));
+        }
+        let require_person_ref = config
+            .get("require_person_ref")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         match entry.action.as_str() {
-            "REGISTER_VOTER" | "UPDATE_JURISDICTION" => {
-                let kyc_entries = self.storage.namespace_entries(&kyc_ns).map_err(|e| ProtocolError::ValidationFailed(format!("kyc check: {}", e)))?;
-                let voter_did = entry.payload.get("voter_did").and_then(Value::as_str).unwrap_or(&entry.object_id);
-                if !kyc_entries.iter().any(|e| e.action == "APPROVE_KYC" && e.object_id == voter_did) {
-                    return Err(ProtocolError::ValidationFailed(format!("voter_registration_policy: '{}' has no approved KYC; KYC approval IS voter registration", voter_did)));
+            "REGISTER_VOTER" => {
+                let jurisdiction: Vec<&str> = entry
+                    .payload
+                    .get("jurisdiction_path")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if jurisdiction.is_empty() {
+                    return Err(ProtocolError::ValidationFailed(
+                        "voter_registration_policy: payload.jurisdiction_path must list at least one level".into(),
+                    ));
+                }
+                if registrations.contains_key(&voter_did) {
+                    return Err(ProtocolError::ValidationFailed(format!(
+                        "voter_registration_policy: '{}' is already registered; use UPDATE_JURISDICTION instead",
+                        voter_did
+                    )));
+                }
+                let person_ref = entry
+                    .payload
+                    .get("person_ref")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if person_ref.is_none() && require_person_ref {
+                    return Err(ProtocolError::ValidationFailed(
+                        "voter_registration_policy: REGISTER_VOTER requires payload.person_ref (a registrar-issued reference to the attested person)".into(),
+                    ));
+                }
+                if let Some(person_ref) = person_ref {
+                    let kyc_refs = self.approved_person_refs(&kyc_ns)?;
+                    if kyc_refs.iter().any(|(did, existing)| did != &voter_did && existing == person_ref) {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "voter_registration_policy: person reference '{}' already holds an approved KYC identity",
+                            person_ref
+                        )));
+                    }
+                    if registrations.iter().any(|(did, registration)| {
+                        did != &voter_did && registration.person_ref.as_deref() == Some(person_ref)
+                    }) {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "voter_registration_policy: person reference '{}' is already registered to another DID; one person holds one voter record",
+                            person_ref
+                        )));
+                    }
+                }
+            }
+            "UPDATE_JURISDICTION" => {
+                if !registrations.contains_key(&voter_did) {
+                    let kyc_entries = self.storage.namespace_entries(&kyc_ns).map_err(|e| ProtocolError::ValidationFailed(format!("kyc check: {}", e)))?;
+                    if !kyc_entries.iter().any(|e| e.action == "APPROVE_KYC" && e.object_id == voter_did) {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "voter_registration_policy: '{}' is not registered; attest the voter first",
+                            voter_did
+                        )));
+                    }
+                }
+                let new_path: Vec<&str> = entry
+                    .payload
+                    .get("new_jurisdiction_path")
+                    .or_else(|| entry.payload.get("jurisdiction_path"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if new_path.is_empty() {
+                    return Err(ProtocolError::ValidationFailed(
+                        "voter_registration_policy: payload.new_jurisdiction_path must list at least one level".into(),
+                    ));
+                }
+            }
+            "REVOKE_VOTER" => {
+                if !registrations.contains_key(&voter_did) {
+                    return Err(ProtocolError::ValidationFailed(format!(
+                        "voter_registration_policy: '{}' has no active registration to revoke",
+                        voter_did
+                    )));
                 }
             }
             other => return Err(ProtocolError::ValidationFailed(format!("voter_registration_policy: unsupported action '{}'", other))),
@@ -2742,17 +2955,18 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     }
     fn voter_jurisdiction_policy(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
         let kyc_ns = config.get("kyc_namespace").and_then(Value::as_str).unwrap_or("identity.kyc").to_string();
+        let registry_ns = config.get("registry_namespace").and_then(Value::as_str).unwrap_or("civic.registry").to_string();
         let election_ns = config.get("election_namespace").and_then(Value::as_str).unwrap_or("civic.election").to_string();
-        let kyc_entries = self.storage.namespace_entries(&kyc_ns).map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
-        let voter_path: Vec<String> = kyc_entries.iter().rev()
-            .filter(|e| e.action == "APPROVE_KYC" && e.object_id == entry.author)
-            .find(|_| true)
-            .and_then(|e| e.payload.get("jurisdiction_path").and_then(Value::as_array))
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        if voter_path.is_empty() {
-            return Err(ProtocolError::ValidationFailed(format!("voter_jurisdiction_policy: voter '{}' has no approved KYC with jurisdiction in {}", entry.author, kyc_ns)));
-        }
+        let voter_path = self.voter_jurisdiction(&kyc_ns, &registry_ns, &entry.author)?;
+        let voter_path = match voter_path {
+            Some(path) => path,
+            None => {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "voter_jurisdiction_policy: voter '{}' has no attested registration with jurisdiction in {} and no approved KYC with jurisdiction in {}",
+                    entry.author, registry_ns, kyc_ns
+                )))
+            }
+        };
         let election_id = entry.payload.get("election_id").and_then(Value::as_str).ok_or_else(|| ProtocolError::ValidationFailed("voter_jurisdiction_policy: payload.election_id is required".into()))?;
         let election_entries = self.storage.namespace_entries(&election_ns).map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
         election_entries.iter().find(|e| e.action == "OPEN_ELECTION" && e.object_id == election_id).ok_or_else(|| ProtocolError::ValidationFailed(format!("voter_jurisdiction_policy: election '{}' not found", election_id)))?;
@@ -2760,7 +2974,14 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         let race_ids: Vec<String> = if entry.payload.get("enc_ballot").is_some() {
             entry.payload.get("race_ids").and_then(Value::as_array).map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
         } else {
-            entry.payload.get("selections").and_then(Value::as_array).map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
+            // Cleartext selections are objects: {"race_id": ..., "candidate_ids": [...]}.
+            // Reading them as strings left the list empty, which skipped the
+            // jurisdiction check entirely.
+            entry.payload.get("selections").and_then(Value::as_array)
+                .map(|arr| arr.iter()
+                    .filter_map(|selection| selection.get("race_id").and_then(Value::as_str).map(String::from))
+                    .collect())
+                .unwrap_or_default()
         };
         for race_id in &race_ids {
             let race = races.iter().find(|r| r.get("race_id").and_then(Value::as_str) == Some(race_id));
@@ -2937,14 +3158,18 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             .get("kyc_namespace")
             .and_then(Value::as_str)
             .unwrap_or("identity.kyc");
+        let registry_ns = config
+            .get("registry_namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("civic.registry");
         let require_registration = config
             .get("require_registration")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let person_refs = self.approved_person_refs(kyc_ns)?;
+        let person_refs = self.verified_person_refs(kyc_ns, registry_ns)?;
         if require_registration && !person_refs.contains_key(&entry.author) {
             return Err(ProtocolError::ValidationFailed(format!(
-                "election_ballot_policy: wallet {} has no approved identity; only verified voters may vote",
+                "election_ballot_policy: wallet {} has no approved identity or attested registration; only verified voters may vote",
                 entry.author
             )));
         }
@@ -6231,6 +6456,345 @@ mod tests {
         assert!(
             err.to_string().contains("already approved"),
             "expected the identity to stay single-approval, got: {err}"
+        );
+    }
+
+    // Attested enrolment tests
+
+    fn registry_namespaces() -> Vec<NamespaceRuleset> {
+        vec![
+            namespace_with_rules(
+                "civic.admin",
+                vec![NamespaceRule {
+                    name: "admin_assignment_policy".into(),
+                    config: json!({}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.registry",
+                vec![NamespaceRule {
+                    name: "voter_registration_policy".into(),
+                    config: json!({
+                        "admin_namespace": "civic.admin",
+                        "kyc_namespace": "identity.kyc",
+                        "require_person_ref": true
+                    }),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.proposal",
+                vec![NamespaceRule {
+                    name: "allowed_actions".into(),
+                    config: json!({"actions":["OPEN_PROPOSAL","CLOSE_PROPOSAL"]}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.ballot",
+                vec![NamespaceRule {
+                    name: "civic_voting_policy".into(),
+                    config: json!({
+                        "proposal_namespace": "civic.proposal",
+                        "valid_choices": ["yes", "no", "abstain"],
+                        "registry_namespace": "civic.registry",
+                        "require_registration": true
+                    }),
+                }],
+            ),
+        ]
+    }
+
+    fn assign_registrar<S: LedgerStorage>(ledger: &Ledger<S>, admin_did: &str) {
+        let mut entry = test_entry("civic.admin");
+        entry.action = "ASSIGN_ADMIN".into();
+        entry.object_id = "admin-roster".into();
+        entry.author = admin_did.into();
+        entry.payload = json!({ "admin_did": admin_did });
+        ledger.apply_entry(entry).unwrap();
+    }
+
+    fn attestation_entry(
+        voter_did: &str,
+        jurisdiction: &[&str],
+        person_ref: &str,
+        author: &str,
+    ) -> LedgerEntry {
+        let mut entry = test_entry("civic.registry");
+        entry.action = "REGISTER_VOTER".into();
+        entry.object_id = voter_did.into();
+        entry.author = author.into();
+        entry.payload = json!({
+            "voter_did": voter_did,
+            "jurisdiction_path": jurisdiction,
+            "person_ref": person_ref,
+        });
+        entry
+    }
+
+    #[test]
+    fn attested_registration_requires_a_registrar() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(registry_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+
+        let rogue = attestation_entry(
+            "did:citizen:alice",
+            &["PH", "NCR"],
+            "person-hash-alice",
+            "did:citizen:rogue",
+        );
+        let err = ledger.apply_entry(rogue).unwrap_err();
+        assert!(
+            err.to_string().contains("not an authorized admin"),
+            "expected registrar gate, got: {err}"
+        );
+
+        let attested = attestation_entry(
+            "did:citizen:alice",
+            &["PH", "NCR"],
+            "person-hash-alice",
+            "did:admin:registrar",
+        );
+        ledger
+            .apply_entry(attested)
+            .expect("registrar attestation should be accepted");
+    }
+
+    #[test]
+    fn attested_registration_requires_jurisdiction_and_person_reference() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(registry_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+
+        let no_ref = attestation_entry("did:citizen:bob", &["PH"], "", "did:admin:registrar");
+        let err = ledger.apply_entry(no_ref).unwrap_err();
+        assert!(
+            err.to_string().contains("requires payload.person_ref"),
+            "expected person reference requirement, got: {err}"
+        );
+
+        let no_jurisdiction =
+            attestation_entry("did:citizen:bob", &[], "person-hash-bob", "did:admin:registrar");
+        let err = ledger.apply_entry(no_jurisdiction).unwrap_err();
+        assert!(
+            err.to_string().contains("jurisdiction_path must list"),
+            "expected jurisdiction requirement, got: {err}"
+        );
+    }
+
+    #[test]
+    fn attested_registration_rejects_the_same_person_twice() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(registry_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:alice-wallet-1",
+                &["PH", "NCR"],
+                "person-hash-alice",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        let duplicate = attestation_entry(
+            "did:citizen:alice-wallet-2",
+            &["PH", "NCR"],
+            "person-hash-alice",
+            "did:admin:registrar",
+        );
+        let err = ledger.apply_entry(duplicate).unwrap_err();
+        assert!(
+            err.to_string().contains("already registered to another DID"),
+            "expected person-level rejection, got: {err}"
+        );
+
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:bob",
+                &["PH", "NCR"],
+                "person-hash-bob",
+                "did:admin:registrar",
+            ))
+            .expect("a different person should register independently");
+    }
+
+    #[test]
+    fn attested_registration_lets_a_kyc_free_wallet_vote() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(registry_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+        ledger
+            .apply_entry(open_proposal_entry("prop-attested", "governance:vote"))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:alice",
+                &["PH", "NCR"],
+                "person-hash-alice",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        ledger
+            .apply_entry(ballot_entry("prop-attested", "yes", "did:citizen:alice"))
+            .expect("an attested voter should vote without any KYC record");
+
+        let stranger = ballot_entry("prop-attested", "no", "did:citizen:stranger");
+        let err = ledger.apply_entry(stranger).unwrap_err();
+        assert!(
+            err.to_string().contains("only verified voters may vote"),
+            "expected registration gate, got: {err}"
+        );
+    }
+
+    #[test]
+    fn voter_registration_revocation_removes_voting_rights() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(registry_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+        ledger
+            .apply_entry(open_proposal_entry("prop-revoke", "governance:vote"))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:alice",
+                &["PH", "NCR"],
+                "person-hash-alice",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        let mut revoke = test_entry("civic.registry");
+        revoke.action = "REVOKE_VOTER".into();
+        revoke.object_id = "did:citizen:alice".into();
+        revoke.author = "did:admin:registrar".into();
+        revoke.payload = json!({ "voter_did": "did:citizen:alice" });
+        ledger.apply_entry(revoke).unwrap();
+
+        let err = ledger
+            .apply_entry(ballot_entry("prop-revoke", "yes", "did:citizen:alice"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only verified voters may vote"),
+            "expected a revoked voter to lose the ballot, got: {err}"
+        );
+    }
+
+    fn jurisdictional_namespaces() -> Vec<NamespaceRuleset> {
+        vec![
+            namespace_with_rules(
+                "civic.admin",
+                vec![NamespaceRule {
+                    name: "admin_assignment_policy".into(),
+                    config: json!({}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.registry",
+                vec![NamespaceRule {
+                    name: "voter_registration_policy".into(),
+                    config: json!({
+                        "admin_namespace": "civic.admin",
+                        "require_person_ref": true
+                    }),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.election",
+                vec![NamespaceRule {
+                    name: "allowed_actions".into(),
+                    config: json!({"actions":["OPEN_ELECTION","CLOSE_ELECTION"]}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.election.ballot",
+                vec![
+                    NamespaceRule {
+                        name: "voter_jurisdiction_policy".into(),
+                        config: json!({
+                            "election_namespace": "civic.election",
+                            "registry_namespace": "civic.registry"
+                        }),
+                    },
+                    NamespaceRule {
+                        name: "election_ballot_policy".into(),
+                        config: json!({
+                            "election_namespace": "civic.election",
+                            "registry_namespace": "civic.registry",
+                            "require_registration": true
+                        }),
+                    },
+                ],
+            ),
+        ]
+    }
+
+    fn jurisdictional_election(election_id: &str) -> LedgerEntry {
+        let mut entry = test_entry("civic.election");
+        entry.action = "OPEN_ELECTION".into();
+        entry.object_id = election_id.into();
+        entry.author = "governance:vote".into();
+        entry.payload = json!({
+            "title": "Attested Election",
+            "election_id": election_id,
+            "races": [{
+                "race_id": "mayor",
+                "title": "Mayor",
+                "seat_type": "single",
+                "max_selections": 1,
+                "jurisdiction": ["PH", "NCR"],
+                "candidates": [
+                    {"candidate_id": "m1", "name": "Ana Cruz", "party": "Party A"},
+                    {"candidate_id": "m2", "name": "Ben Cruz", "party": "Party B"}
+                ]
+            }]
+        });
+        entry
+    }
+
+    #[test]
+    fn attested_jurisdiction_drives_race_eligibility() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(jurisdictional_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+        ledger
+            .apply_entry(jurisdictional_election("elec-attested"))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:manila",
+                &["PH", "NCR"],
+                "person-hash-manila",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:cebu",
+                &["PH", "CEB"],
+                "person-hash-cebu",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        ledger
+            .apply_entry(election_ballot_entry(
+                "elec-attested",
+                json!([{"race_id": "mayor", "candidate_ids": ["m1"]}]),
+                "did:citizen:manila",
+            ))
+            .expect("attested jurisdiction should match the race");
+
+        let err = ledger
+            .apply_entry(election_ballot_entry(
+                "elec-attested",
+                json!([{"race_id": "mayor", "candidate_ids": ["m2"]}]),
+                "did:citizen:cebu",
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not match race"),
+            "expected jurisdiction mismatch, got: {err}"
         );
     }
 
