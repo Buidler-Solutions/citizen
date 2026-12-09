@@ -16,6 +16,7 @@ class ConnectScreen extends ConsumerStatefulWidget {
 class _ConnectScreenState extends ConsumerState<ConnectScreen> {
   final _uriController = TextEditingController();
   bool _showScanner = false;
+  String? _inputError;
 
   @override
   void dispose() {
@@ -75,12 +76,24 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
             TextField(
               controller: _uriController,
               maxLines: 3,
+              keyboardType: TextInputType.url,
+              textCapitalization: TextCapitalization.none,
+              autocorrect: false,
+              enableSuggestions: false,
               decoration: const InputDecoration(
                 labelText: 'Pairing URL',
                 hintText: 'http://192.168.1.20:4499/pair/<session-id>',
                 prefixIcon: Icon(Icons.paste),
               ),
             ),
+            if (_inputError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  _inputError!,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                ),
+              ),
             const SizedBox(height: 16),
             if (linkState.busy)
               const Center(child: CircularProgressIndicator())
@@ -130,6 +143,14 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
                 ),
               ),
             ),
+            if (wallet == null)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Create or import a wallet in the Vault screen before approving a pairing.',
+                  style: TextStyle(color: Colors.orangeAccent, fontSize: 12),
+                ),
+              ),
             const SizedBox(height: 16),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -217,8 +238,12 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
     final url = _uriController.text.trim();
     if (url.isEmpty) return;
     if (!CitizenLinkService.isPairingUrl(url)) {
+      setState(() {
+        _inputError = 'That is not a Citizen Link pairing URL. Expected <relay>/pair/<session-id>.';
+      });
       return;
     }
+    setState(() => _inputError = null);
     ref.read(citizenLinkProvider.notifier).loadPairing(url);
     _uriController.clear();
   }

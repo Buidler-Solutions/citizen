@@ -379,6 +379,12 @@ export function WalletOnboardingLogin() {
                     {mobileUri}
                   </p>
                 ) : null}
+                {mobileUri && /\/\/(127\.0\.0\.1|localhost)[:/]/.test(mobileUri) ? (
+                  <p className="w-full rounded bg-amber-500/10 p-2 text-xs text-amber-200">
+                    This pairing URL points at 127.0.0.1, which a phone cannot reach. Start the relay
+                    with AUTH_PUBLIC_BASE_URL set to a host the phone can reach.
+                  </p>
+                ) : null}
                 <p className="text-xs text-cyan-200">
                   {mobileStep === 'approving' ? 'Waiting for wallet approval…' : 'Preparing pairing…'}
                 </p>

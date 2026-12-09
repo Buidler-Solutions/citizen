@@ -83,7 +83,10 @@ class CitizenLinkService {
   final http.Client _client;
   final CryptoService _crypto;
 
-  static final _pairingUriPattern = RegExp(r'^(https?://.+)/pair/([0-9a-fA-F-]{36})$');
+  static final _pairingUriPattern = RegExp(
+    r'^(https?://.+)/pair/([0-9a-fA-F-]{36})$',
+    caseSensitive: false,
+  );
 
   static bool isPairingUrl(String value) => _pairingUriPattern.hasMatch(value.trim());
 
@@ -94,6 +97,14 @@ class CitizenLinkService {
     }
     final baseUrl = match.group(1)!;
     final sessionId = match.group(2)!;
+    final host = Uri.parse(baseUrl).host;
+    if (host == '127.0.0.1' || host == 'localhost' || host == '::1') {
+      throw Exception(
+        'This pairing URL points at the phone itself ($host). '
+        'Set AUTH_PUBLIC_BASE_URL on the relay to a host the phone can reach, '
+        'for example http://<your-computer-ip>:4499.',
+      );
+    }
     final response = await _client.get(Uri.parse('$baseUrl/pair/$sessionId'));
     if (response.statusCode != 200) {
       throw Exception('Pairing session lookup failed (${response.statusCode}).');
