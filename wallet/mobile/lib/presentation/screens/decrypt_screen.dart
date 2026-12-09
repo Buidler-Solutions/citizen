@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/wallet_models.dart';
@@ -89,10 +90,24 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: _loadFieldsFromEntryJson,
-                icon: const Icon(Icons.auto_fix_high),
-                label: const Text('Load fields from JSON'),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _pasteFromClipboard,
+                      icon: const Icon(Icons.content_paste),
+                      label: const Text('Paste JSON'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: _loadFieldsFromEntryJson,
+                      icon: const Icon(Icons.auto_fix_high),
+                      label: const Text('Load fields'),
+                    ),
+                  ),
+                ],
               ),
               if (_prefillStatus != null)
                 Padding(
@@ -235,6 +250,21 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
       maxLines: maxLines,
       decoration: InputDecoration(labelText: label),
     );
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text?.trim() ?? '';
+      if (text.isEmpty) {
+        setState(() => _prefillStatus = 'The clipboard is empty. Copy the entry JSON first.');
+        return;
+      }
+      _rawEntryController.text = text;
+      setState(() => _prefillStatus = 'Entry JSON pasted from the clipboard.');
+    } catch (error) {
+      setState(() => _prefillStatus = 'Could not read the clipboard: $error');
+    }
   }
 
   void _loadFieldsFromEntryJson() {
