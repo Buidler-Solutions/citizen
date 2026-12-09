@@ -351,7 +351,7 @@ async function getSelectedNetwork(): Promise<NetworkId> {
   if (isNetworkId(network)) {
     return network;
   }
-  return 'mainnet';
+  return 'localnode';
 }
 
 async function setSelectedNetwork(network: NetworkId): Promise<void> {
@@ -1701,6 +1701,18 @@ async function approvePendingDappRequest(requestId: string): Promise<WalletRespo
   await expireStaleDappRequests();
   const selectedNetwork = await getSelectedNetwork();
   if (!(await isSelectedNetworkAlive(selectedNetwork))) {
+    await transitionDappRequestState(requestId, 'rejected', 'network_unavailable_on_approve');
+    const blockedResolution = pendingDappResolutions.get(requestId);
+    if (blockedResolution) {
+      clearTimeout(blockedResolution.timeoutId);
+      pendingDappResolutions.delete(requestId);
+      blockedResolution.resolve(
+        walletError(
+          'ERR_NETWORK_UNAVAILABLE',
+          `Selected network (${selectedNetwork}) is unreachable. Switch the wallet network, then submit again.`,
+        ),
+      );
+    }
     return walletError(
       'ERR_NETWORK_UNAVAILABLE',
       `Selected network (${selectedNetwork}) is unreachable. Wallet signing is blocked until it is online.`,

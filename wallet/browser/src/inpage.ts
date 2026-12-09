@@ -9,7 +9,7 @@ type PendingRequest = {
 const pending = new Map<string, PendingRequest>();
 const CONTENT_REQUEST_TARGET = 'citizen-wallet-content';
 const INPAGE_RESPONSE_TARGET = 'citizen-wallet-inpage';
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 5 * 60 * 1000 + 30_000;
 
 function request(method: string, params?: unknown[]): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -18,8 +18,8 @@ function request(method: string, params?: unknown[]): Promise<unknown> {
       pending.delete(id);
       reject(
         new Error(
-          'Citizen Wallet request timed out waiting for extension response. '
-          + 'Reload the page and confirm the extension is installed, unlocked, and enabled for this site.',
+          'Citizen Wallet request timed out waiting for approval. '
+          + 'Open the Citizen Wallet side panel, approve or reject the pending request, then retry.',
         ),
       );
     }, REQUEST_TIMEOUT_MS);
