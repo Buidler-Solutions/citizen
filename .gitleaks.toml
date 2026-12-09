@@ -10,6 +10,7 @@ paths = [
     '''(?:^|/)citizen-protocol/config(?:/.*)?$''',
     '''(?:^|/)citizen-protocol/docs/artifacts(?:/.*)?$''',
     '''(?:^|/)citizen-protocol/docs/test-vectors(?:/.*)?$''',
+    '''(?:^|/)wallet/mobile/assets/pq(?:/.*)?$''',
     '''(?:^|/)seed_voters\.py$''',
     '''(?:^|/)(?:storage|reminders)\.ts$''',
     '''(?:^|/)VALIDATOR_BUILDER_API_KEY_ISSUANCE_RUNBOOK\.md$''',
@@ -24,4 +25,11 @@ regexes = [
     '''key_prefix''',
     '''STORAGE_KEY''',
     '''REMINDER_STORAGE_KEY''',
+]
+
+[[allowlists]]
+description = "Patterned test seeds used in unit tests (00112233... repeated)"
+regexTarget = "line"
+regexes = [
+    '''00112233445566778899aabbccddeeff''',
 ]
