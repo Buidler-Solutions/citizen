@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum LinkNotificationStatus { pending, approved, rejected }
+enum LinkNotificationStatus { pending, approved, rejected, submitted }
 
 class LinkNotification {
   const LinkNotification({
@@ -11,6 +11,10 @@ class LinkNotification {
     required this.receivedAt,
     this.status = LinkNotificationStatus.pending,
     this.resolvedAt,
+    this.entryId,
+    this.ledgerReceiptId,
+    this.blockHeight,
+    this.explorerUrl,
   });
 
   final String requestId;
@@ -20,10 +24,18 @@ class LinkNotification {
   final DateTime receivedAt;
   final LinkNotificationStatus status;
   final DateTime? resolvedAt;
+  final String? entryId;
+  final String? ledgerReceiptId;
+  final int? blockHeight;
+  final String? explorerUrl;
 
   LinkNotification copyWith({
     LinkNotificationStatus? status,
     DateTime? resolvedAt,
+    String? entryId,
+    String? ledgerReceiptId,
+    int? blockHeight,
+    String? explorerUrl,
   }) {
     return LinkNotification(
       requestId: requestId,
@@ -33,6 +45,10 @@ class LinkNotification {
       receivedAt: receivedAt,
       status: status ?? this.status,
       resolvedAt: resolvedAt ?? this.resolvedAt,
+      entryId: entryId ?? this.entryId,
+      ledgerReceiptId: ledgerReceiptId ?? this.ledgerReceiptId,
+      blockHeight: blockHeight ?? this.blockHeight,
+      explorerUrl: explorerUrl ?? this.explorerUrl,
     );
   }
 
@@ -54,6 +70,10 @@ class LinkNotification {
         'receivedAt': receivedAt.toIso8601String(),
         'status': status.name,
         'resolvedAt': resolvedAt?.toIso8601String(),
+        'entryId': entryId,
+        'ledgerReceiptId': ledgerReceiptId,
+        'blockHeight': blockHeight,
+        'explorerUrl': explorerUrl,
       };
 
   static LinkNotification? fromJson(Map<String, dynamic> json) {
@@ -74,6 +94,10 @@ class LinkNotification {
       receivedAt: receivedAt,
       status: status,
       resolvedAt: DateTime.tryParse(json['resolvedAt'] as String? ?? ''),
+      entryId: json['entryId'] as String?,
+      ledgerReceiptId: json['ledgerReceiptId'] as String?,
+      blockHeight: json['blockHeight'] as int?,
+      explorerUrl: json['explorerUrl'] as String?,
     );
   }
 

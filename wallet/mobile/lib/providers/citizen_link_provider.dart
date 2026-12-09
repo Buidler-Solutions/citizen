@@ -160,6 +160,19 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
       if (requests.isNotEmpty) {
         var firstProcessed = false;
         for (final request in requests) {
+          if (request.method == 'ctzn_confirmCitizenTxSubmission') {
+            await _recordSubmissionReceipt(request);
+            try {
+              await _service.resolveRequest(
+                session: session,
+                request: request,
+                result: const {'status': 'recorded'},
+              );
+            } catch (error) {
+              state = state.copyWith(error: error.toString());
+            }
+            continue;
+          }
           await _recordNotification(request, session);
           if (!firstProcessed) {
             state = state.copyWith(pendingRequest: request, clearError: true);
@@ -193,16 +206,65 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
     state = state.copyWith(clearPendingRequest: true);
   }
 
+  Future<void> _recordSubmissionReceipt(LinkPendingRequest request) async {
+    final params = request.params;
+    final map = (params is List && params.isNotEmpty ? params.first : params) as Map? ?? const {};
+    final signRequestId = map['requestId']?.toString() ?? '';
+    final explorerUrl = map['explorerUrl']?.toString();
+    final entryId = map['entryId']?.toString();
+    final ledgerReceiptId = map['ledgerReceiptId']?.toString();
+    final blockHeight = map['blockHeight'] is num ? (map['blockHeight'] as num).toInt() : null;
+    final next = [
+      for (final entry in state.notifications)
+        if (entry.requestId == signRequestId)
+          entry.copyWith(
+            status: LinkNotificationStatus.submitted,
+            resolvedAt: DateTime.now(),
+            entryId: entryId,
+            ledgerReceiptId: ledgerReceiptId,
+            blockHeight: blockHeight,
+            explorerUrl: explorerUrl,
+          )
+        else
+          entry,
+    ];
+    state = state.copyWith(notifications: next);
+    await _persistNotifications(next);
+    await NotificationService.instance.showRequestNotification(
+      dappName: 'Citizen network',
+      title: 'Transaction submitted',
+      body: blockHeight != null
+          ? 'Finalized in block $blockHeight. Tap to review the explorer.'
+          : 'Submission receipt received from the dApp.',
+      notificationId: signRequestId.hashCode & 0x7fffffff,
+    );
+  }
+
   Future<void> _resolveRequest({required StoredWallet wallet}) async {
     final request = state.pendingRequest;
     final session = state.activeSession;
     if (request == null || session == null) return;
+    if (request.method == 'ctzn_confirmCitizenTxSubmission') {
+      await _recordSubmissionReceipt(request);
+      try {
+        await _service.resolveRequest(
+          session: session,
+          request: request,
+          result: const {'status': 'recorded'},
+        );
+      } catch (error) {
+        state = state.copyWith(error: error.toString());
+      }
+      state = state.copyWith(clearPendingRequest: true);
+      return;
+    }
     try {
       final result = await _processor.process(
         method: request.method,
         params: request.params,
         wallet: wallet,
       );
+      result['requestId'] ??= request.requestId;
       await _service.resolveRequest(session: session, request: request, result: result);
     } catch (error) {
       await _service.resolveRequest(

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/link_notification.dart';
@@ -98,13 +99,16 @@ class ActivityScreen extends ConsumerWidget {
                             : Icons.cancel,
                     color: switch (notification.status) {
                       LinkNotificationStatus.pending => Colors.orangeAccent,
-                      LinkNotificationStatus.approved => Colors.greenAccent,
+                      LinkNotificationStatus.approved => Colors.blueAccent,
                       LinkNotificationStatus.rejected => Colors.redAccent,
+                      LinkNotificationStatus.submitted => Colors.greenAccent,
                     },
                   ),
                   title: Text(notification.title, style: const TextStyle(fontSize: 14)),
                   subtitle: Text(
-                    '${notification.dappName} - ${notification.receivedAt.toLocal().toString().substring(0, 19)}',
+                    notification.status == LinkNotificationStatus.submitted && notification.blockHeight != null
+                        ? 'Finalized in block ${notification.blockHeight}. Tap the icon to verify in the explorer.'
+                        : '${notification.dappName} - ${notification.receivedAt.toLocal().toString().substring(0, 19)}',
                     style: const TextStyle(fontSize: 12),
                   ),
                   trailing: notification.status == LinkNotificationStatus.pending
@@ -112,10 +116,19 @@ class ActivityScreen extends ConsumerWidget {
                           label: const Text('pending', style: TextStyle(fontSize: 10)),
                           visualDensity: VisualDensity.compact,
                         )
-                      : Text(
-                          notification.status.name,
-                          style: const TextStyle(fontSize: 11, color: Colors.grey),
-                        ),
+                      : notification.status == LinkNotificationStatus.submitted && notification.explorerUrl != null
+                          ? IconButton(
+                              tooltip: 'Open in explorer',
+                              icon: const Icon(Icons.open_in_new, size: 18),
+                              onPressed: () => launchUrl(
+                                Uri.parse(notification.explorerUrl!),
+                                mode: LaunchMode.externalApplication,
+                              ),
+                            )
+                          : Text(
+                              notification.status.name,
+                              style: const TextStyle(fontSize: 11, color: Colors.grey),
+                            ),
                 ),
               ),
             ),

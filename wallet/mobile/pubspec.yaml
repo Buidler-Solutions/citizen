@@ -25,6 +25,7 @@ dependencies:
   wasm_run_flutter: ^0.1.0
   wasm_run: ^0.1.0+2
   flutter_local_notifications: ^19.4.2
+  url_launcher: ^6.3.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

@@ -34,6 +34,7 @@ const LINK_ALLOWED_METHODS = new Set([
   "ctzn_getEncryptionPublicKey",
   "ctzn_getKeyMaterial",
   "ctzn_decryptTransaction",
+  "ctzn_confirmCitizenTxSubmission",
 ]);
 
 const dataDir = path.resolve(process.cwd(), "data");

@@ -3,6 +3,7 @@
 import { CSSProperties, ChangeEvent, FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { AsciinemaModal } from '@/components/AsciinemaModal';
 import { ensureGsap } from '@/lib/gsapLoader';
+import { requestWallet, WalletTransportError } from '@/lib/walletTransport';
 
 type RoleId = string;
 type MotionDirection = 'forward' | 'backward';
@@ -133,6 +134,11 @@ type SignedSubmissionEnvelope = {
 
 type SubmissionCreateResponse = {
   walletPayloadHash?: string;
+  network_receipt?: {
+    entry_id?: string | null;
+    receipt_id?: string | null;
+    block_height?: number | null;
+  } | null;
 };
 
 const normalizeShortcodeToken = (token: string): string => token
@@ -607,25 +613,14 @@ export function InterestForm() {
     try {
       setLoading(true);
       setStatus('Waiting for wallet signature approval...');
-      const providerCandidate = window as typeof window & { citizen?: WalletProvider; ctzn?: WalletProvider };
-      const provider = providerCandidate.citizen ?? providerCandidate.ctzn;
-      if (!provider || typeof provider.request !== 'function') {
-        setStatus('Citizen wallet extension not detected. Install/unlock wallet to submit securely.');
-        return null;
-      }
 
-      const signResult = await provider.request({
-        method: 'ctzn_signCitizenTx',
-        params: [protocolSigningPayload],
-      }) as CitizenPayloadSignature;
+      const signResult = await requestWallet('ctzn_signCitizenTx', [protocolSigningPayload]) as CitizenPayloadSignature;
 
-      const walletReaderResult = await provider.request({
-        method: 'ctzn_getEncryptionPublicKey',
-      }).catch(() => null) as WalletEncryptionReader | null;
+      const walletReaderResult = await requestWallet('ctzn_getEncryptionPublicKey')
+        .catch(() => null) as WalletEncryptionReader | null;
 
       if (
         !signResult
-        || typeof signResult.requestId !== 'string'
         || typeof signResult.signer !== 'string'
         || typeof signResult.verifyingKey !== 'string'
         || typeof signResult.signature !== 'string'
@@ -642,7 +637,9 @@ export function InterestForm() {
       }
 
       const signedEnvelope: SignedSubmissionEnvelope = {
-        walletRequestId: signResult.requestId,
+        walletRequestId: typeof signResult.requestId === 'string' && signResult.requestId
+          ? signResult.requestId
+          : `wallet-request-${Date.now().toString(36)}`,
         payload,
         walletSignerDid: signResult.signer,
         walletVerifyingKey: signResult.verifyingKey,
@@ -729,22 +726,25 @@ export function InterestForm() {
       }
       const submitted = await response.json().catch(() => null) as SubmissionCreateResponse | null;
       const receiptHash = submitted?.walletPayloadHash ?? envelopeToSubmit.walletPayloadHash;
+      const networkReceipt = submitted?.network_receipt ?? null;
+      const explorerBase = process.env.NEXT_PUBLIC_EXPLORER_URL
+        ?? `${window.location.protocol}//${window.location.hostname}:8885`;
+      const explorerUrl = networkReceipt?.block_height != null
+        ? `${explorerBase}/blocks/${networkReceipt.block_height}`
+        : explorerBase;
       let walletConfirmationSynced = false;
-      const providerCandidate = window as typeof window & { citizen?: WalletProvider; ctzn?: WalletProvider };
-      const provider = providerCandidate.citizen ?? providerCandidate.ctzn;
-      if (provider && typeof provider.request === 'function') {
-        try {
-          await provider.request({
-            method: 'ctzn_confirmCitizenTxSubmission',
-            params: [{
-              requestId: envelopeToSubmit.walletRequestId,
-              receiptHash,
-            }],
-          });
-          walletConfirmationSynced = true;
-        } catch {
-          walletConfirmationSynced = false;
-        }
+      try {
+        await requestWallet('ctzn_confirmCitizenTxSubmission', [{
+          requestId: envelopeToSubmit.walletRequestId,
+          receiptHash,
+          entryId: networkReceipt?.entry_id ?? null,
+          ledgerReceiptId: networkReceipt?.receipt_id ?? null,
+          blockHeight: networkReceipt?.block_height ?? null,
+          explorerUrl,
+        }]);
+        walletConfirmationSynced = true;
+      } catch {
+        walletConfirmationSynced = false;
       }
 
       const selectedRole = selectedRoleOption?.label ?? roleId;

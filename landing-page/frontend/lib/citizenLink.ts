@@ -23,6 +23,7 @@ export type CitizenLinkSession = {
   pairingUrl: string;
   dappToken: string;
   baseUrl: string;
+  expiresAt?: string;
 };
 
 const RELAY_URL =
@@ -37,6 +38,7 @@ export const LINK_METHODS = [
   'ctzn_getEncryptionPublicKey',
   'ctzn_getKeyMaterial',
   'ctzn_decryptTransaction',
+  'ctzn_confirmCitizenTxSubmission',
 ];
 
 export async function createLinkSession(): Promise<CitizenLinkSession> {
@@ -60,6 +62,7 @@ export async function createLinkSession(): Promise<CitizenLinkSession> {
     pairingUrl: body.pairingUrl,
     dappToken: body.dappToken,
     baseUrl: RELAY_URL,
+    expiresAt: body.expiresAt,
   };
 }
 

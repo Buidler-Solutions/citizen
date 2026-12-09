@@ -92,6 +92,16 @@ const DEFAULT_ROLE_OPTIONS = [
 
 type AttachmentMode = 'optional' | 'required';
 
+export type NetworkReceipt = {
+  entry_id: string | null;
+  receipt_id: string | null;
+  block_height: number | null;
+};
+
+function emptyNetworkReceipt(): NetworkReceipt {
+  return { entry_id: null, receipt_id: null, block_height: null };
+}
+
 @Injectable()
 export class LeadService {
   private readonly logger = new Logger(LeadService.name);
@@ -126,7 +136,7 @@ export class LeadService {
     this.assertAttachmentSettings(payload, formSettings.attachmentMode);
     this.assertWalletSignedPayload(payload, normalizedRole);
 
-    await this.relaySignedSubmissionToCitizenNetwork(payload, normalizedRole);
+    const networkReceipt = await this.relaySignedSubmissionToCitizenNetwork(payload, normalizedRole);
 
     const lead = this.leadRepository.create({
       ...payload,
@@ -141,7 +151,7 @@ export class LeadService {
 
     const savedLead = await this.leadRepository.save(lead);
     await this.onboardingNotificationService.sendLeadSubmissionNotifications(savedLead, formSettings);
-    return savedLead;
+    return Object.assign(savedLead, { network_receipt: networkReceipt });
   }
 
   getSignedSubmissionContract(): {
@@ -326,10 +336,10 @@ export class LeadService {
   private async relaySignedSubmissionToCitizenNetwork(
     payload: CreateLeadDto,
     normalizedRole: string,
-  ): Promise<void> {
+  ): Promise<NetworkReceipt> {
     const relayUrl = this.getValidatedRelayUrl();
     if (!relayUrl) {
-      return;
+      return emptyNetworkReceipt();
     }
 
     const signatureScope = payload.walletSignatureScope === 'canonical_payload_v1'
@@ -367,7 +377,7 @@ export class LeadService {
             + `status=${response.status} latency_ms=${latencyMs} payload_hash=${payload.walletPayloadHash} `
             + `attempt=${attempt} deduplication_key=${relayDeduplicationKey}`,
           );
-          return;
+          return await this.parseNetworkReceipt(response);
         }
 
         const retryableStatus = response.status >= 500 || response.status === 429;
@@ -417,6 +427,7 @@ export class LeadService {
       );
       await this.delay(backoffMs);
     }
+    return emptyNetworkReceipt();
   }
 
   private async buildRelayPayload(
@@ -604,6 +615,69 @@ export class LeadService {
     };
   }
 
+  private async parseNetworkReceipt(response: Response): Promise<NetworkReceipt> {
+    try {
+      const body = (await response.json()) as {
+        entry_id?: string;
+        receipt?: {
+          receipt_id?: string;
+          finality?: { block_height?: number } | null;
+        };
+      };
+      const finality = body.receipt?.finality;
+      const entryId = typeof body.entry_id === 'string' ? body.entry_id : null;
+      const receiptId = typeof body.receipt?.receipt_id === 'string' ? body.receipt.receipt_id : null;
+      const finalizedHeight = typeof finality?.block_height === 'number' ? finality.block_height : null;
+      const blockHeight = finalizedHeight ?? (entryId ? await this.findEntryBlockHeight(entryId) : null);
+      return { entry_id: entryId, receipt_id: receiptId, block_height: blockHeight };
+    } catch {
+      return emptyNetworkReceipt();
+    }
+  }
+
+  private async findEntryBlockHeight(entryId: string): Promise<number | null> {
+    const relayUrl = this.getValidatedRelayUrl();
+    if (!relayUrl) {
+      return null;
+    }
+    const origin = `${relayUrl.protocol}//${relayUrl.host}`;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      try {
+        const response = await fetch(`${origin}/blocks?limit=40`, {
+          headers: { accept: 'application/json' },
+        });
+        if (response.ok) {
+          const body = (await response.json()) as {
+            data?: { items?: Array<{ height?: number; entry_count?: number }> };
+            items?: Array<{ height?: number; entry_count?: number }>;
+          };
+          const items = (body.data?.items ?? body.items ?? [])
+            .filter((block) => typeof block.height === 'number' && (block.entry_count ?? 0) > 0)
+            .slice(0, 8);
+          for (const block of items) {
+            const detailResponse = await fetch(`${origin}/blocks/${block.height}`, {
+              headers: { accept: 'application/json' },
+            });
+            if (!detailResponse.ok) {
+              continue;
+            }
+            const detail = (await detailResponse.json()) as {
+              block?: { entries?: Array<{ entry_id?: string }> };
+            };
+            const found = (detail.block?.entries ?? []).some((entry) => entry.entry_id === entryId);
+            if (found) {
+              return block.height as number;
+            }
+          }
+        }
+      } catch {
+        // keep polling
+      }
+      await this.delay(800);
+    }
+    return null;
+  }
+
   private deriveRuntimeEnvelopeObjectId(payloadHash: string): string {
     const normalizedHash = payloadHash.trim().toLowerCase();
     const hashBody = normalizedHash.startsWith('sha256:')
@@ -753,7 +827,7 @@ export class LeadService {
       );
     }
 
-    const keyWrappedSecrets = await Promise.all(wrappedReaders.map(async (readerId) => {
+    const wrappedSecretResults = await Promise.allSettled(wrappedReaders.map(async (readerId) => {
       const readerPublicKeyHex = readerPublicKeys[readerId];
       const wrapContext = `${entryId}:${readerId}`;
       if (hybridKemWrap) {
@@ -786,6 +860,23 @@ export class LeadService {
       };
     }));
 
+    const keyWrappedSecrets: Array<{ reader_id: string; wrapped_dek: string; wrap_algorithm: string }> = [];
+    for (const result of wrappedSecretResults) {
+      if (result.status === 'fulfilled') {
+        keyWrappedSecrets.push(result.value);
+      } else {
+        this.logger.warn(
+          `Skipping a reader wrap that could not be produced: ${this.toErrorMessage(result.reason)}`,
+        );
+      }
+    }
+    if (keyWrappedSecrets.length === 0) {
+      throw new BadRequestException(
+        'No hybrid DEK wrap could be produced for the configured readers. Check the reader ML-KEM public keys.',
+      );
+    }
+    const wrappedReadersWithKeys = keyWrappedSecrets.map((secret) => secret.reader_id);
+
     const now = Math.floor(Date.now() / 1000);
     const ttlSeconds = Number.parseInt(
       process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_HYBRID_CONSENT_TTL_SECONDS?.trim() ?? '31536000',
@@ -802,7 +893,7 @@ export class LeadService {
         payload_commitment: payloadCommitment,
         ciphertext_hex: payloadCiphertextHex,
         nonce_hex: payloadNonceHex,
-        authorized_readers: wrappedReaders,
+        authorized_readers: wrappedReadersWithKeys,
         key_wrapped_secrets: keyWrappedSecrets,
         consent_receipt: {
           subject_did: subjectDid,
@@ -810,7 +901,7 @@ export class LeadService {
           policy_ref: policyRef,
           granted_at: now,
           expires_at: now + normalizedTtlSeconds,
-          authorized_readers: wrappedReaders,
+          authorized_readers: wrappedReadersWithKeys,
           field_reader_acls: {},
         },
       },
