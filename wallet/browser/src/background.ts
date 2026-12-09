@@ -1,5 +1,4 @@
 import { HDNodeWallet, Mnemonic, Wallet } from 'ethers';
-import { chacha20Poly1305Decrypt } from './chacha20poly1305';
 import { normalizePassphrase, validateDistinctPassphrases } from './backupPassphrasePolicy';
 import {
   DAPP_SIGNING_METHOD,
@@ -31,6 +30,11 @@ import {
   type SignedSubmissionArtifact,
 } from './directSubmitClient';
 import { canonicalJson } from './canonical';
+import {
+  decryptOwnedTransactionPayload,
+  ownedTransactionWrapKind,
+  unwrapOwnedTransactionDek,
+} from './ownedTransactionDecrypt';
 import { encryptKycDataHybrid, decryptKycAsHolderHybrid } from './kycCrypto';
 
 type WalletRequest = {
@@ -71,6 +75,9 @@ type HybridDecryptInput = {
   ciphertextHex: string;
   nonceHex: string;
   wrappedDekHex: string;
+  wrapContext?: string;
+  readerDid?: string;
+  readerMlkemSeedHex?: string;
 };
 
 
@@ -986,41 +993,6 @@ function toHex(bytes: ArrayBuffer | Uint8Array): string {
     .join('');
 }
 
-const X25519_PKCS8_PREFIX = new Uint8Array([
-  0x30, 0x2e, 0x02, 0x01, 0x00,
-  0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e,
-  0x04, 0x22, 0x04, 0x20,
-]);
-
-const X25519_SPKI_PREFIX = new Uint8Array([
-  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e,
-  0x03, 0x21, 0x00,
-]);
-
-async function x25519DeriveBits(
-  privateKeyBytes: Uint8Array,
-  publicKeyBytes: Uint8Array,
-): Promise<Uint8Array> {
-  const pkcs8 = new Uint8Array(X25519_PKCS8_PREFIX.length + privateKeyBytes.length);
-  pkcs8.set(X25519_PKCS8_PREFIX, 0);
-  pkcs8.set(privateKeyBytes, X25519_PKCS8_PREFIX.length);
-
-  const spki = new Uint8Array(X25519_SPKI_PREFIX.length + publicKeyBytes.length);
-  spki.set(X25519_SPKI_PREFIX, 0);
-  spki.set(publicKeyBytes, X25519_SPKI_PREFIX.length);
-
-  const privKey = await crypto.subtle.importKey(
-    'pkcs8', pkcs8, { name: 'X25519' }, false, ['deriveBits'],
-  );
-  const pubKey = await crypto.subtle.importKey(
-    'spki', spki, { name: 'X25519' }, false, [],
-  );
-  const shared = await crypto.subtle.deriveBits(
-    { name: 'X25519', public: pubKey }, privKey, 256,
-  );
-  return new Uint8Array(shared);
-}
-
 function fromHex(value: string): Uint8Array {
   const normalized = value.startsWith('0x') ? value.slice(2) : value;
   if (!/^[a-f0-9]+$/i.test(normalized) || normalized.length % 2 !== 0) {
@@ -1304,11 +1276,16 @@ function normalizeHybridDecryptInput(payload: unknown): HybridDecryptInput | nul
   ) {
     return null;
   }
+  const optionalString = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
   return {
     authorPublicKeyHex: authorPublicKeyHex.trim(),
     ciphertextHex: ciphertextHex.trim(),
     nonceHex: nonceHex.trim(),
     wrappedDekHex: wrappedDekHex.trim(),
+    wrapContext: optionalString(candidate.wrapContext),
+    readerDid: optionalString(candidate.readerDid),
+    readerMlkemSeedHex: optionalString(candidate.readerMlkemSeedHex),
   };
 }
 
@@ -1331,52 +1308,38 @@ async function decryptOwnedTransactionCiphertext(payload: unknown): Promise<Wall
       return walletError('ERR_DECRYPT_FAILED', 'Reader key is invalid for X25519 decryption.');
     }
 
-    const authorPublicKey = fromHex(decryptInput.authorPublicKeyHex);
-    if (authorPublicKey.length !== 32) {
-      return walletError('ERR_DECRYPT_FAILED', 'authorPublicKeyHex must be 32 bytes.');
+    const wrapKind = ownedTransactionWrapKind(decryptInput.wrappedDekHex);
+    if (wrapKind === 'unsupported') {
+      return walletError(
+        'ERR_DECRYPT_FAILED',
+        'wrappedDekHex does not match a supported wrap length (hybrid 1161 bytes, legacy XChaCha 72 bytes, or legacy ChaCha 60 bytes).',
+      );
+    }
+    if (wrapKind === 'hybrid-x25519-mlkem768' && !decryptInput.wrapContext) {
+      return walletError(
+        'ERR_DECRYPT_FAILED',
+        'wrapContext (entry_id:reader_id from key_wrapped_secrets) is required to decrypt a hybrid wrapped DEK.',
+      );
     }
 
-    const sharedSecret = await x25519DeriveBits(readerSecret, authorPublicKey);
-    const wrapKeyBytes = await crypto.subtle.digest('SHA-256', sharedSecret);
-    const wrapKey = new Uint8Array(wrapKeyBytes);
-
-    const wrappedDek = fromHex(decryptInput.wrappedDekHex);
-    if (wrappedDek.length <= 12) {
-      return walletError('ERR_DECRYPT_FAILED', 'wrappedDekHex must include nonce + ciphertext.');
-    }
-
-    const tryWrappedDekNonceLengths = [12, 24].filter((nonceLen) => wrappedDek.length > nonceLen + 16);
-    let dekBytes: Uint8Array | null = null;
-    for (const nonceLen of tryWrappedDekNonceLengths) {
-      const wrappedDekNonce = wrappedDek.slice(0, nonceLen);
-      const wrappedDekCiphertext = wrappedDek.slice(nonceLen);
-      if (nonceLen === 12) {
-        const unwrapped = chacha20Poly1305Decrypt(wrapKey, wrappedDekNonce, wrappedDekCiphertext);
-        if (unwrapped) {
-          dekBytes = unwrapped;
-          break;
-        }
-      }
-    }
-    if (!dekBytes) {
-      return walletError('ERR_DECRYPT_FAILED', 'Unable to unwrap transaction DEK with provided reader key/material.');
-    }
+    const readerKey = await getOrCreateEncryptionReaderKey(activeWalletRecord);
+    const dekBytes = unwrapOwnedTransactionDek({
+      wrappedDekHex: decryptInput.wrappedDekHex,
+      readerX25519SecretKey: readerSecret,
+      authorX25519PublicKeyHex: decryptInput.authorPublicKeyHex,
+      wrapContext: decryptInput.wrapContext ?? '',
+      readerDid: decryptInput.readerDid ?? readerKey.did,
+      readerMlkemSeedHex: decryptInput.readerMlkemSeedHex,
+    });
     if (dekBytes.length !== 32) {
       return walletError('ERR_DECRYPT_FAILED', 'Unable to unwrap transaction DEK for this wallet.');
     }
 
-    const payloadNonce = fromHex(decryptInput.nonceHex);
-    if (payloadNonce.length !== 12 && payloadNonce.length !== 24) {
-      return walletError('ERR_DECRYPT_FAILED', 'nonceHex must be 12 or 24 bytes.');
-    }
-    const payloadCiphertext = fromHex(decryptInput.ciphertextHex);
-    if (payloadNonce.length !== 12) {
-      return walletError('ERR_DECRYPT_FAILED', 'Only 12-byte ChaCha20-Poly1305 nonce is currently supported in browser decrypt.');
-    }
-    const plaintextBytes = chacha20Poly1305Decrypt(dekBytes, payloadNonce, payloadCiphertext);
-    if (!plaintextBytes) {
-      return walletError('ERR_DECRYPT_FAILED', 'Payload decryption failed (invalid key, nonce, or tag).');
-    }
+    const plaintextBytes = decryptOwnedTransactionPayload({
+      dek: dekBytes,
+      nonceHex: decryptInput.nonceHex,
+      ciphertextHex: decryptInput.ciphertextHex,
+    });
 
     const plaintext = new TextDecoder().decode(plaintextBytes);
     return {

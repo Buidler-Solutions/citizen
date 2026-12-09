@@ -593,6 +593,9 @@ export function App() {
   const [decryptWrappedDekHex, setDecryptWrappedDekHex] = useState('');
   const [decryptNonceHex, setDecryptNonceHex] = useState('');
   const [decryptCiphertextHex, setDecryptCiphertextHex] = useState('');
+  const [decryptWrapContext, setDecryptWrapContext] = useState('');
+  const [decryptReaderDid, setDecryptReaderDid] = useState('');
+  const [decryptReaderMlkemSeedHex, setDecryptReaderMlkemSeedHex] = useState('');
   const [decryptTransactionJson, setDecryptTransactionJson] = useState('');
   const [decryptedPayload, setDecryptedPayload] = useState('');
   const [decryptedAttachment, setDecryptedAttachment] = useState<DecryptedAttachment | null>(null);
@@ -1223,6 +1226,9 @@ export function App() {
       wrappedDekHex: decryptWrappedDekHex,
       nonceHex: decryptNonceHex,
       ciphertextHex: decryptCiphertextHex,
+      wrapContext: decryptWrapContext,
+      readerDid: decryptReaderDid,
+      readerMlkemSeedHex: decryptReaderMlkemSeedHex,
     }]);
     if (!result.ok || !result.result || typeof result.result !== 'object') {
       setStatus(result.error ?? 'Unable to decrypt ciphertext for this wallet.');
@@ -1345,6 +1351,18 @@ export function App() {
       setDecryptWrappedDekHex(wrappedDekHex);
       setDecryptNonceHex(nonceHex);
       setDecryptCiphertextHex(ciphertextHex);
+      const entryId = typeof parsed.entry_id === 'string'
+        ? parsed.entry_id
+        : typeof payload.entry_id === 'string'
+          ? payload.entry_id
+          : '';
+      const matchingReaderId = typeof matchingWrap?.reader_id === 'string' ? matchingWrap.reader_id : '';
+      if (entryId && matchingReaderId) {
+        setDecryptWrapContext(`${entryId}:${matchingReaderId}`);
+      }
+      if (matchingReaderId) {
+        setDecryptReaderDid(matchingReaderId);
+      }
       if (!authorPublicKeyHex || !wrappedDekHex || !nonceHex || !ciphertextHex) {
         setStatus('Loaded JSON, but some decrypt fields are missing. Confirm payload/key_wrapped_secrets fields.');
         return;
@@ -2170,6 +2188,24 @@ export function App() {
                   value={decryptCiphertextHex}
                   onChange={(event) => setDecryptCiphertextHex(event.target.value)}
                   placeholder="ciphertextHex"
+                />
+                <input
+                  type="text"
+                  value={decryptWrapContext}
+                  onChange={(event) => setDecryptWrapContext(event.target.value)}
+                  placeholder="wrapContext (entry_id:reader_id, required for hybrid wraps)"
+                />
+                <input
+                  type="text"
+                  value={decryptReaderDid}
+                  onChange={(event) => setDecryptReaderDid(event.target.value)}
+                  placeholder="readerDid (optional, defaults to the active wallet reader DID)"
+                />
+                <input
+                  type="text"
+                  value={decryptReaderMlkemSeedHex}
+                  onChange={(event) => setDecryptReaderMlkemSeedHex(event.target.value)}
+                  placeholder="readerMlkemSeedHex (optional, only for reader keys not derived from this wallet)"
                 />
                 <button className="primary" onClick={handleDecryptWithReaderKey}>Decrypt</button>
                 {decryptedAttachment ? (
