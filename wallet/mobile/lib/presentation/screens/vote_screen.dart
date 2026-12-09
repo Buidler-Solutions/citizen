@@ -28,7 +28,7 @@ class _VoteScreenState extends ConsumerState<VoteScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Civic Voting'),
+        title: const Text('Ecosystem Voting'),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -93,9 +93,19 @@ class _VoteScreenState extends ConsumerState<VoteScreen> {
   Widget _proposalList(VoteState voteState) {
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: voteState.proposals.length,
+      itemCount: voteState.proposals.length + 1,
       itemBuilder: (context, index) {
-        final p = voteState.proposals[index];
+        if (index == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Text(
+              'Ecosystem proposals opened by the DAO. Government elections are '
+              'cast through a dApp that requests your signature.',
+              style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+            ),
+          );
+        }
+        final p = voteState.proposals[index - 1];
         return Card(
           margin: const EdgeInsets.only(bottom: 12),
           child: ListTile(
@@ -186,31 +196,54 @@ class _VoteScreenState extends ConsumerState<VoteScreen> {
               .map((entry) => _tallyBar(entry.value.key, entry.value.value, maxCount)),
           const SizedBox(height: 24),
         ],
-        Text(
-          'Cast Your Ballot',
-          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.bold,
-              ),
-        ),
-        const SizedBox(height: 12),
-        if (!hasWallet)
-          Text(
-            'Connect a wallet to vote.',
-            style: TextStyle(color: Colors.grey.shade600),
+        if (voteState.votedByMe)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.green.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.how_to_vote, color: Colors.green.shade700),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'You already voted in this proposal. One ballot per wallet.',
+                    style: TextStyle(color: Colors.green.shade800, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
           )
-        else
-          Row(
-            children: [
-              Expanded(child: _voteButton('Yes', 'yes', Colors.green, voteState)),
-              const SizedBox(width: 8),
-              Expanded(child: _voteButton('No', 'no', Colors.red, voteState)),
-              const SizedBox(width: 8),
-              Expanded(child: _voteButton('Abstain', 'abstain', Colors.grey, voteState)),
-            ],
+        else ...[
+          Text(
+            'Cast Your Ballot',
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.bold,
+                ),
           ),
+          const SizedBox(height: 12),
+          if (!hasWallet)
+            Text(
+              'Connect a wallet to vote.',
+              style: TextStyle(color: Colors.grey.shade600),
+            )
+          else
+            Row(
+              children: [
+                Expanded(child: _voteButton('Yes', 'yes', Colors.green, voteState)),
+                const SizedBox(width: 8),
+                Expanded(child: _voteButton('No', 'no', Colors.red, voteState)),
+                const SizedBox(width: 8),
+                Expanded(child: _voteButton('Abstain', 'abstain', Colors.grey, voteState)),
+              ],
+            ),
+        ],
         const SizedBox(height: 24),
         TextButton.icon(
-          onPressed: () => ref.read(voteProvider.notifier).fetchProposals(),
+          onPressed: () => ref.read(voteProvider.notifier).clearSelection(),
           icon: const Icon(Icons.arrow_back, size: 18),
           label: const Text('Back to proposals'),
         ),

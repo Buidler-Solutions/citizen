@@ -71,6 +71,7 @@ class VoteState {
   final CivicTally? tally;
   final bool submitting;
   final String? lastResult;
+  final String? voterDid;
 
   const VoteState({
     this.loading = false,
@@ -80,7 +81,17 @@ class VoteState {
     this.tally,
     this.submitting = false,
     this.lastResult,
+    this.voterDid,
   });
+
+  /// True when the active wallet already cast a ballot on the selected
+  /// proposal. The ledger also rejects a second ballot; this only keeps the
+  /// UI from offering one.
+  bool get votedByMe {
+    final currentTally = tally;
+    final did = voterDid;
+    return currentTally != null && did != null && currentTally.voters.contains(did);
+  }
 
   VoteState copyWith({
     bool? loading,
@@ -93,6 +104,7 @@ class VoteState {
     bool clearSelected = false,
     bool clearTally = false,
     bool clearResult = false,
+    String? voterDid,
   }) {
     return VoteState(
       loading: loading ?? this.loading,
@@ -102,6 +114,7 @@ class VoteState {
       tally: clearTally ? null : (tally ?? this.tally),
       submitting: submitting ?? this.submitting,
       lastResult: clearResult ? null : (lastResult ?? this.lastResult),
+      voterDid: voterDid ?? this.voterDid,
     );
   }
 }
@@ -129,6 +142,10 @@ class VoteNotifier extends StateNotifier<VoteState> {
     }
   }
 
+  void clearSelection() {
+    state = state.copyWith(clearSelected: true, clearTally: true, error: null);
+  }
+
   void selectProposal(CivicProposal proposal) {
     state = state.copyWith(
       selectedProposal: proposal,
@@ -141,10 +158,18 @@ class VoteNotifier extends StateNotifier<VoteState> {
 
   Future<void> fetchTally(String proposalId) async {
     try {
+      final wallet = _ref.read(walletProvider).activeWallet;
+      String? voterDid = state.voterDid;
+      if (wallet != null) {
+        final signer = await _crypto.getOrCreateProtocolSigner(wallet);
+        voterDid = signer.did;
+      }
       final baseUrl = _getBaseUrl();
       final result = await _api.getCivicTally(baseUrl, proposalId);
       if (result != null) {
-        state = state.copyWith(tally: CivicTally.fromJson(result));
+        state = state.copyWith(tally: CivicTally.fromJson(result), voterDid: voterDid);
+      } else if (voterDid != null) {
+        state = state.copyWith(voterDid: voterDid);
       }
     } catch (_) {}
   }
@@ -152,6 +177,10 @@ class VoteNotifier extends StateNotifier<VoteState> {
   Future<void> castBallot(String choice) async {
     final proposal = state.selectedProposal;
     if (proposal == null) return;
+    if (state.votedByMe) {
+      state = state.copyWith(error: 'You already voted in this proposal.');
+      return;
+    }
 
     final walletState = _ref.read(walletProvider);
     final wallet = walletState.activeWallet;
