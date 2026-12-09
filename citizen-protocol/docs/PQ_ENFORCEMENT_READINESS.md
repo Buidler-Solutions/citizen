@@ -2,6 +2,12 @@
 
 Flipping a namespace to hybrid-only is a governance action, and it is gated on four pieces of evidence. This document defines each gate, where its evidence lives, and the staged rollout that follows. The machine-checkable status is `config/pq/enforcement-status.json`; a node test fails if any config enforces a post-quantum scheme while that file still reports `pending`.
 
+## Why the flip is staged and gated
+
+The ledger keeps accepting classical Ed25519 writer signatures until enforcement flips because the risk profile allows it. A classical signature is only forgeable once a CRQC exists, and committed history is already sealed by hybrid validator signatures and SLH-DSA anchors, so an entry's classical signature does not weaken the finality of the block that committed it. The residual risk of a classical writer key is forward impersonation after CRQC arrival, and it is retired by migrating every writer before its namespace flips, not by rushing the flip itself.
+
+The gates below exist so the flip happens only once every writer can emit hybrid entries, the primitives have survived a fuzz soak and external audit, and the rollback path has been rehearsed. `docs/POST_QUANTUM.md` documents the full migration order and the reasoning behind it.
+
 ## Gates
 
 ### A. Audit closed

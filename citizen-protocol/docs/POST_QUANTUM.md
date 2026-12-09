@@ -12,6 +12,7 @@ This document describes the post-quantum work that is implemented in this worksp
 | Hybrid X25519 plus ML-KEM-768 DEK wrapping (Rust) | Implemented | `crates/pqwrap` (re-exported as `wallet::privacy`) |
 | Hybrid DEK wrapping in TypeScript SDK and browser wallet, real XChaCha20-Poly1305 decrypt | Implemented | `sdk/typescript` (`/pqkem`), `wallet/browser` |
 | Hybrid DEK wrapping in election admin and landing page backend | Implemented | `election-admin`, `landing-page/backend` |
+| Hybrid relay signing for onboarding runtime envelopes | Implemented | `landing-page/backend` (`src/lead/pqsign.ts`, reproduces the Rust signature vector byte for byte) |
 | Hybrid Ed25519 plus ML-DSA-65 composite signatures (Rust and TypeScript) | Implemented | `crates/pqsign`, `sdk/typescript` (`/pqsign`), `wallet/browser` |
 | Ledger hybrid submission verification and `require_signature_scheme` namespace rule | Implemented | `crates/ledger` |
 | Governance vote signature verification | Implemented (Ed25519 and hybrid) | `crates/governance` |
@@ -26,6 +27,33 @@ This document describes the post-quantum work that is implemented in this worksp
 | SLH-DSA-128s primitives (keygen, sign, verify over `citizen.checkpoint.v1`) | Implemented | `crates/pqsign`, `tools/validator-keygen` |
 | SLH-DSA-128s checkpoint anchor verification (`checkpoint_anchor_policy`) | Implemented | `crates/ledger` |
 | Periodic anchor emission by the node (`checkpoint_anchor` config block) | Implemented | `crates/node` |
+
+## Migration order and rationale
+
+The migration follows the threat timeline rather than a big-bang switch. Confidentiality breaks retroactively, long-lived trust anchors must survive past CRQC arrival, and ordinary author signatures are only forgeable once a cryptographically relevant quantum computer actually exists. Each class therefore migrates on a different schedule, and enforcement flips only after every writer can sign hybrid.
+
+### Confidentiality is retroactively attackable
+
+Data recorded today under purely classical key exchange can be decrypted later once a CRQC exists (harvest now, decrypt later). Recorded ciphertext cannot be repaired after the fact, only re-encrypted on the next write. This is why hybrid X25519 plus ML-KEM-768 DEK wrapping shipped first across every encrypting surface (Rust, TypeScript SDK, browser reader, mobile, election admin, landing relay), and why the security notes below steer new encrypt-then-commit flows to hybrid wraps.
+
+### The root of trust migrates first and must be uniform
+
+Consensus prevotes, commit proofs, and admission handshakes are hybrid now, checkpoint anchors are signed with stateless hash-based SLH-DSA-128s, and QUIC negotiates X25519MLKEM768. These artifacts are what every dApp and user ultimately anchors trust to, so they carry the strongest requirement: a validator set must be uniformly hybrid (mixed commit proofs cannot finalize, and the node refuses to start on a mixed configuration). A network migrates its validators in one coordinated rollout.
+
+### Committed history is sealed even when an entry signs classically
+
+An entry included in a block is committed by that block's hash, the hybrid validator signatures on the block chain, and the anchor witnesses. A future quantum adversary therefore cannot rewrite or reorganize what was already finalized, even when the entry itself carries a classical Ed25519 signature: the classical entry signature does not weaken the finality of the block that committed it. What a CRQC can still do with a classical writer key is forge new messages under that key after arrival (forward impersonation). That residual risk is bounded, is only realized once a CRQC exists, and is retired by migrating writers before their namespaces flip.
+
+### Why Ed25519 writers are still accepted
+
+Enforcement is per namespace, opt-in through governance, and gated on readiness evidence (`config/pq/enforcement-status.json`). The ledger deliberately keeps accepting classical entries during the transition so writer surfaces can migrate one at a time without coordination. Validators are held to the stricter uniformity rule because they are the trust anchor; ordinary writers are not.
+
+### Migration stages
+
+1. Root of trust: hybrid validator signing, hybrid handshakes, SLH-DSA anchors, PQ TLS. Done and running on the hybrid triolet localnet, including live finalization of hybrid-signed entries.
+2. Data plane: hybrid KEM wrap for encrypted payloads on every encrypting surface. Done.
+3. Writer surfaces opt in: the Rust wallet and the landing page relay sign hybrid now; the TypeScript SDK and browser wallet ship vector-verified hybrid primitives; browser and mobile wallet account signing remains Ed25519 only and is the designated next step.
+4. Enforcement flip: namespaces adopt `require_signature_scheme` one by one under the gates and staged flip in `docs/PQ_ENFORCEMENT_READINESS.md`, with a rehearsed rollback path.
 
 ## Formats
 
@@ -131,5 +159,6 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
+- Browser and mobile wallet account signing surfaces are still Ed25519 only. The hybrid `pqsign` module in `wallet/browser` is implemented and vector-verified but not yet wired into account creation, dApp signing, or direct submit, and mobile derives SLIP-0010 Ed25519 keys. Wiring hybrid account key material into these signing flows is the remaining writer migration step before enforcement can flip; the migration stages above schedule it ahead of the flip.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
 - Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.
