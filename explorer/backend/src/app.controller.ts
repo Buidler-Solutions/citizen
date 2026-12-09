@@ -50,6 +50,31 @@ export class AppController {
     return this.citizenService.getEntriesByWalletSigner(namespace, decodeURIComponent(signerDid));
   }
 
+  @Get(['civic/proposals', 'api/v1/civic/proposals'])
+  async civicProposals() {
+    return this.citizenService.getCivicProposals();
+  }
+
+  @Get(['civic/proposals/:proposalId/tally', 'api/v1/civic/proposals/:proposalId/tally'])
+  async civicProposalTally(@Param('proposalId') proposalId: string) {
+    return this.citizenService.getCivicProposalTally(proposalId);
+  }
+
+  @Get(['civic/elections', 'api/v1/civic/elections'])
+  async civicElections() {
+    return this.citizenService.getCivicElections();
+  }
+
+  @Get(['civic/elections/:electionId/tally', 'api/v1/civic/elections/:electionId/tally'])
+  async civicElectionTally(@Param('electionId') electionId: string) {
+    return this.citizenService.getCivicElectionTally(electionId);
+  }
+
+  @Post('api/v1/entries/submit')
+  async submitEntryCanonical(@Body() entry: unknown) {
+    return this.citizenService.submitEntry(entry);
+  }
+
   @Get('identity/kyc/:did')
   async kycStatus(@Param('did') did: string) {
     return this.citizenService.getKycStatus(did);

@@ -557,6 +557,37 @@ export class CitizenService {
     return { source: endpoint, data };
   }
 
+  // Civic routes pass the node body through unchanged: mobile clients parse
+  // the node API shape directly, without the {source, data} envelope.
+  private async fetchNodeRaw(endpoint: string): Promise<unknown> {
+    const response = await fetch(endpoint);
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`Citizen node responded with ${response.status} for ${endpoint}: ${body}`);
+    }
+    return response.json();
+  }
+
+  async getCivicProposals(): Promise<unknown> {
+    return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/proposals`);
+  }
+
+  async getCivicProposalTally(proposalId: string): Promise<unknown> {
+    return this.fetchNodeRaw(
+      `${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/proposals/${encodeURIComponent(proposalId)}/tally`,
+    );
+  }
+
+  async getCivicElections(): Promise<unknown> {
+    return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/elections`);
+  }
+
+  async getCivicElectionTally(electionId: string): Promise<unknown> {
+    return this.fetchNodeRaw(
+      `${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/elections/${encodeURIComponent(electionId)}/tally`,
+    );
+  }
+
   private async fetchJson<T>(endpoint: string): Promise<ApiSource<T>> {
     const response = await fetch(endpoint);
     if (!response.ok) {

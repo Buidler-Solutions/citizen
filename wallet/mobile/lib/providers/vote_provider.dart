@@ -1,10 +1,11 @@
+import 'dart:math';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/utils/canonical_json.dart';
-import '../data/models/network_config.dart';
 import '../data/services/citizen_api_service.dart';
+import '../data/services/entry_fetch_service.dart';
 import '../data/services/crypto_service.dart';
-import 'network_provider.dart';
 import 'service_providers.dart';
 import 'wallet_provider.dart';
 
@@ -112,10 +113,9 @@ class VoteNotifier extends StateNotifier<VoteState> {
 
   VoteNotifier(this._api, this._crypto, this._ref) : super(const VoteState());
 
-  String _getBaseUrl() {
-    final networkState = _ref.read(networkProvider);
-    return NetworkInfo.fromId(networkState.selectedNetwork).apiBaseUrl;
-  }
+  // Civic reads and ballot submission go through the explorer backend,
+  // which the phone can reach on a LAN and which proxies the node routes.
+  String _getBaseUrl() => EntryFetchService.defaultExplorerBaseUrl;
 
   Future<void> fetchProposals() async {
     state = state.copyWith(loading: true, error: null);
@@ -214,8 +214,13 @@ class VoteNotifier extends StateNotifier<VoteState> {
   }
 
   String _generateUuid() {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    return '${now.toRadixString(16)}-${now.remainder(0xffff).toRadixString(16).padLeft(4, '0')}';
+    final random = Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-'
+        '${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 }
 
