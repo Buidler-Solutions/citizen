@@ -2,6 +2,17 @@
 
 This document describes the post-quantum work that is implemented in this workspace, the formats it introduces, and what remains. It is the committed counterpart to the design notes kept in local session logs.
 
+## Highlights: what the initiative delivers
+
+Post-quantum cryptography is active in this workspace today, in hybrid combination with the classical primitives rather than instead of them. Hybrid means AND semantics: an attacker must break both halves to succeed, and verification fails closed if the post-quantum component is stripped, relabeled, or truncated.
+
+- **Confidentiality of recorded data.** Every encrypting surface (Rust, TypeScript SDK, browser reader, mobile wallet, election admin, landing relay) wraps payload DEKs with `x25519-mlkem768-hkdfsha256-xchacha20poly1305`. Data written today is protected against harvest-now-decrypt-later: a future quantum adversary cannot retroactively decrypt it. Legacy wraps remain readable and are re-wrapped on the next write.
+- **Root of trust.** Consensus prevotes and commit proofs are hybrid ML-DSA-65, checkpoint anchors are SLH-DSA-128s, QUIC negotiates X25519MLKEM768, and admission handshakes reject downgrades back to Ed25519. A validator set runs uniformly hybrid; the node refuses to start on a mixed configuration.
+- **Committed history is sealed.** Finality rests on the block hash, hybrid validator signatures, and anchor witnesses, so an entry signed classically is still committed irreversibly.
+- **Verified end to end, including real devices.** Cross-language vectors, bidirectional Rust and TypeScript interop, nightly libFuzzer soaks, CI interop jobs, and a full on-device mobile loop: a phone wallet signs a submission, the finalized entry carries a hybrid wrap addressed to the wallet's own reader, and the phone decrypts it with its auto-derived reader key material.
+
+What this is not: the implementations are not FIPS 140-3 or CAVP-validated modules, and the external audit gate of `docs/PQ_ENFORCEMENT_READINESS.md` is still open. Hybrid-only enforcement applies only to namespaces that have flipped through the gated rollout, and browser and mobile account signing is still Ed25519 while the writer migration completes. The accurate claim is implemented and device-verified, not certified.
+
 ## Status overview
 
 | Area | Status | Where |
@@ -18,7 +29,7 @@ This document describes the post-quantum work that is implemented in this worksp
 | Governance vote signature verification | Implemented (Ed25519 and hybrid) | `crates/governance` |
 | Wallet ledger-verifiable signing (Ed25519 and hybrid) | Implemented | `crates/wallet` |
 | Zero-import WASM wrap module for mobile | Implemented and verified | `crates/pq-wasm`, `docs/PQ_WASM_MODULE.md` |
-| Mobile Dart host for the WASM module | Implemented and validated on Android and iOS devices | `wallet/mobile` (`pq_wrap_service.dart`) |
+| Mobile Dart host for the WASM module | Implemented and validated on Android and iOS devices; full on-device submission and decrypt loop verified on Android | `wallet/mobile` (`pq_wrap_service.dart`) |
 | Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
 | `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
 | Admission manifest hybrid signatures in the dual-key transition window | Implemented | `crates/node` (`admission/manifest.rs`), `tools/validator-keygen` (`sign-manifest`) |
@@ -108,6 +119,7 @@ The triolet localnet configs bootstrap `checkpoint.anchor` on all three validato
 - `docs/test-vectors/pq/sig_hybrid.json`: deterministic Rust signature vector, verified byte for byte by Rust, the SDK, and the browser wallet.
 - `scripts/pq_wasm_smoke.mjs`: instantiates the built WASM module with no imports and checks the wrap vectors plus deterministic reproduction.
 - `npm run interop:pqkem` and `npm run interop:pqsign` in `sdk/typescript` prove live Rust and TypeScript interop in both directions.
+- On-device mobile loop (2026-12-09, Android): a phone wallet paired through Citizen Link, signed an onboarding payload, the relay wrapped the DEK hybrid for the wallet reader, and the entry finalized with two wraps (the configured reader and the wallet reader). The phone then fetched the entry by id through the explorer backend and decrypted the plaintext with its own reader key material: the X25519 secret derived from the mnemonic, and the ML-KEM seed derived from it via HKDF. The loop closed a real gap: the mobile WASM host previously exported the reader ML-KEM public key into a 512-byte buffer and returned a buffer-too-small error that surfaced as a null key, so relays wrapped entries without a wallet-readable copy. The export now allocates and validates the exact 2368-character key length, and `test/pq_wrap_service_test.dart` derives the reader ML-KEM public key from the vector as a regression test.
 - `fuzz/` holds libFuzzer targets for the highest-risk parsers: `signature_scheme` (scheme label plus signature parsing), `commit_proof_segments` (scheme dispatch over arbitrary proof strings), and `hybrid_wrap` (hybrid DEK unwrap wire format). Run them with `cargo install cargo-fuzz` followed by `cargo fuzz run signature_scheme` from `citizen-protocol`. A 60-second soak ran 4.06M, 2.21M, and 2.98M executions, and a follow-up 300-second soak per target ran 18.7M, 13.7M, and 3.4M executions, with no crashes in either round; `PQ Fuzz` repeats this nightly, and `docs/PQ_ENFORCEMENT_READINESS.md` tracks the required seven consecutive green nights.
 - CI: the `pqkem-interop` job runs the interop scripts, builds the WASM module, and runs its smoke.
 
