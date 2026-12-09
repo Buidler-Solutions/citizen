@@ -1549,6 +1549,8 @@ export default function App() {
             ))}
           </div>
 
+          <PersonRefTool onUse={setVoterPersonRef} />
+
           <div className="card">
             <h4>Quick-fill locations</h4>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
@@ -1573,6 +1575,7 @@ export default function App() {
 
       {view === "kyc" && (
         <div className="elections-list">
+          <PersonRefTool onUse={setKycPersonRefInput} />
           {kycSubmissions.length === 0 && (
             <div className="empty-state"><p>No KYC submissions yet.</p></div>
           )}
@@ -1914,6 +1917,107 @@ export default function App() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+// Registrar helper: derive the person reference from the identity document the
+// registrar saw in person. Same inputs must always produce the same reference,
+// because it is what links a holder's wallets to a single ballot.
+function PersonRefTool({ onUse }: { onUse: (value: string) => void }) {
+  const [documentType, setDocumentType] = useState("passport");
+  const [documentNumber, setDocumentNumber] = useState("");
+  const [jurisdiction, setJurisdiction] = useState("");
+  const [salt, setSalt] = useState(() => localStorage.getItem("citizen.registrar.salt") ?? "");
+  const [derived, setDerived] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const rememberSalt = (value: string) => {
+    setSalt(value);
+    localStorage.setItem("citizen.registrar.salt", value);
+  };
+
+  const derive = async () => {
+    setError(null);
+    const parts = [
+      documentType.trim(),
+      documentNumber.trim().toUpperCase(),
+      jurisdiction.split("/").map((level) => level.trim()).filter(Boolean).join("/"),
+      salt.trim(),
+    ];
+    if (!parts[1] || !parts[2] || !parts[3]) {
+      setError("Document number, jurisdiction, and registrar salt are all required.");
+      return;
+    }
+    const basis = parts.join("|");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(basis));
+    const hex = Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    setDerived(hex.slice(0, 32));
+  };
+
+  return (
+    <div className="card">
+      <h4>Derive person reference</h4>
+      <p className="muted" style={{ marginBottom: 12 }}>
+        sha256(<code className="mono">type|number|jurisdiction|salt</code>) truncated to
+        32 hex characters. Use the same salt for this registrar and the same inputs
+        for the KYC tab, otherwise one person can end up with two references.
+      </p>
+      <div className="form-row">
+        <label className="field">
+          <span className="field-label">Document type</span>
+          <input
+            className="input"
+            value={documentType}
+            onChange={(e) => setDocumentType(e.target.value)}
+            placeholder="passport"
+          />
+        </label>
+        <label className="field field-grow">
+          <span className="field-label">Document number</span>
+          <input
+            className="input mono"
+            value={documentNumber}
+            onChange={(e) => setDocumentNumber(e.target.value)}
+            placeholder="P1234567"
+          />
+        </label>
+      </div>
+      <div className="form-row">
+        <label className="field field-grow">
+          <span className="field-label">Jurisdiction path</span>
+          <input
+            className="input"
+            value={jurisdiction}
+            onChange={(e) => setJurisdiction(e.target.value)}
+            placeholder="PH/NCR/Quezon City/District 1"
+          />
+        </label>
+        <label className="field field-grow">
+          <span className="field-label">Registrar salt (kept on this device)</span>
+          <input
+            className="input mono"
+            value={salt}
+            onChange={(e) => rememberSalt(e.target.value)}
+            placeholder="office-specific secret"
+          />
+        </label>
+      </div>
+      {error && <div className="banner banner-error" style={{ marginBottom: 8 }}>{error}</div>}
+      <div className="builder-actions">
+        <button className="btn btn-ghost" onClick={derive} disabled={!documentNumber.trim() || !jurisdiction.trim() || !salt.trim()}>
+          Compute
+        </button>
+        {derived && (
+          <>
+            <code className="mono" style={{ alignSelf: "center" }}>{derived}</code>
+            <button className="btn btn-primary btn-sm" onClick={() => onUse(derived)}>
+              Use this reference
+            </button>
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -38,6 +38,44 @@ Because the person reference appears on-chain, wallets of the same person are
 linkable by design; that linkage is the price of person-level uniqueness without
 zero-knowledge nullifiers. Registrar salts limit cross-jurisdiction correlation.
 
+### Issuing the person reference
+
+The ledger never derives the reference; the registrar does, from what they saw
+in person, and enters it during approval or attestation. The canonical formula
+is:
+
+```
+person_ref = sha256(document_type | document_number | jurisdiction_path | registrar_salt)[0:32]
+```
+
+`document_number` is upper-cased, `jurisdiction_path` uses the same slash form
+as the enrolment (`PH/NCR/Quezon City/District 1`), and the salt belongs to the
+registrar office. No secrets are published: only the truncated digest reaches
+the chain, and the salt stays with the registrar.
+
+Two ways to produce it:
+
+- **Console.** The Voters and KYC tabs have a **Derive person reference** card.
+  Enter the document type, number, jurisdiction, and salt; it shows the digest
+  and fills the field with one click. The salt is remembered in that browser.
+- **Command line.**
+
+  ```sh
+  printf '%s' 'passport|P1234567|PH/NCR/Quezon City/District 1|registrar-salt-1' \
+    | shasum -a 256 | cut -c1-32
+  ```
+
+Rules that keep the reference meaningful:
+
+- Use the same salt for a given registrar office forever. Change it and the same
+  person gets a second reference, which is exactly the duplicate the ledger is
+  trying to prevent.
+- Use the same inputs for document KYC and attested enrolment of one person, so
+  both paths produce one reference.
+- No document at hand is fine: pass the registrar's own stable identifier for
+  the person (roster number, household id) as `document_number`. The property
+  that matters is that the office never issues two references for one person.
+
 ## Attested enrolment (no identity document)
 
 Document KYC is not the only way into the electorate. A registrar who has seen
