@@ -1,5 +1,13 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import QRCode from "qrcode";
 import { generateElectionKeyPair, importElectionPrivateKey, decryptBallot } from "./ballotCrypto";
+import {
+  createLinkSession,
+  disconnectLinkSession,
+  linkRequest,
+  waitForLinkSession,
+  type CitizenLinkSession,
+} from "./citizenLink";
 import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
 import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
 
@@ -90,6 +98,17 @@ export default function App() {
 
   const isAdmin = authState === "authorized" && adminStatus?.is_admin === true;
 
+  type WalletTransport = {
+    kind: "extension" | "mobile";
+    getSigner: () => Promise<{ did: string }>;
+    signPayload: (payload: Record<string, unknown>) => Promise<string>;
+    close?: () => Promise<void>;
+  };
+  const transportRef = useRef<WalletTransport | null>(null);
+  const mobileSessionRef = useRef<CitizenLinkSession | null>(null);
+  const [mobileQr, setMobileQr] = useState<string | null>(null);
+  const [mobileUri, setMobileUri] = useState<string | null>(null);
+
   // ── Wallet connection + admin verification ───────────────────
 
   const connectWallet = useCallback(async () => {
@@ -117,27 +136,105 @@ export default function App() {
         setAuthState("disconnected");
         return;
       }
-      setWalletDid(did);
-      setAuthState("checking");
-
-      const res = await fetch(`${NODE_BASE}/api/v1/civic/admin/check/${encodeURIComponent(did)}`);
-      if (!res.ok) {
-        setError(`Admin verification failed (${res.status}).`);
-        setAuthState("denied");
-        return;
-      }
-      const status: AdminStatus = await res.json();
-      setAdminStatus(status);
-      if (status.is_admin) {
-        setAuthState("authorized");
-        await fetchElections();
-        await ensureKycEncryptionKey(did);
-      } else {
-        setAuthState("denied");
-      }
+      transportRef.current = {
+        kind: "extension",
+        getSigner: async () => ({ did }),
+        signPayload: async (payload) => {
+          const activeProvider = (window as any).ctzn ?? (window as any).citizen;
+          if (!activeProvider) throw new Error("Wallet extension disconnected.");
+          const result = await activeProvider.request({
+            method: "ctzn_signCitizenTx",
+            params: [payload],
+          });
+          const signature = result?.signature ?? result;
+          if (typeof signature !== "string" || !signature) {
+            throw new Error("Wallet extension returned no signature.");
+          }
+          return signature;
+        },
+      };
+      await authorizeDid(did);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect wallet.");
       setAuthState("disconnected");
+    }
+  }, []);
+
+  const authorizeDid = useCallback(async (did: string) => {
+    setWalletDid(did);
+    setAuthState("checking");
+    const res = await fetch(`${NODE_BASE}/api/v1/civic/admin/check/${encodeURIComponent(did)}`);
+    if (!res.ok) {
+      setError(`Admin verification failed (${res.status}).`);
+      setAuthState("denied");
+      return;
+    }
+    const status: AdminStatus = await res.json();
+    setAdminStatus(status);
+    if (status.is_admin) {
+      setAuthState("authorized");
+      await fetchElections();
+      await ensureKycEncryptionKey(did);
+    } else {
+      setAuthState("denied");
+    }
+  }, []);
+
+  const cancelMobile = useCallback(async () => {
+    const session = mobileSessionRef.current;
+    mobileSessionRef.current = null;
+    setMobileQr(null);
+    setMobileUri(null);
+    if (session) await disconnectLinkSession(session);
+    setAuthState("disconnected");
+  }, []);
+
+  const connectMobile = useCallback(async () => {
+    setAuthState("connecting");
+    setError(null);
+    setMobileQr(null);
+    setMobileUri(null);
+    let session: CitizenLinkSession | null = null;
+    try {
+      session = await createLinkSession();
+      mobileSessionRef.current = session;
+      const qr = await QRCode.toDataURL(session.pairingUrl, { margin: 1, width: 240 });
+      setMobileQr(qr);
+      setMobileUri(session.pairingUrl);
+      await waitForLinkSession(session, 180_000);
+      const signer = (await linkRequest(session, "ctzn_getCitizenSigner", [])) as {
+        did?: string;
+        signer?: string;
+        address?: string;
+      } | null;
+      const did = signer?.did ?? signer?.signer ?? signer?.address;
+      if (!did) throw new Error("Mobile wallet returned no signer DID.");
+      const activeSession = session;
+      transportRef.current = {
+        kind: "mobile",
+        getSigner: async () => ({ did }),
+        signPayload: async (payload) => {
+          const result = (await linkRequest(activeSession, "ctzn_signCitizenTx", [payload])) as {
+            signature?: unknown;
+          } | null;
+          const signature = result?.signature ?? result;
+          if (typeof signature !== "string" || !signature) {
+            throw new Error("Mobile wallet returned no signature.");
+          }
+          return signature;
+        },
+        close: () => disconnectLinkSession(activeSession),
+      };
+      setMobileQr(null);
+      setMobileUri(null);
+      await authorizeDid(did);
+    } catch (err) {
+      if (session) await disconnectLinkSession(session);
+      mobileSessionRef.current = null;
+      setMobileQr(null);
+      setMobileUri(null);
+      setAuthState("disconnected");
+      setError(err instanceof Error ? err.message : "Mobile wallet pairing failed.");
     }
   }, []);
 
@@ -239,8 +336,6 @@ export default function App() {
   // ── Sign entry with wallet private key ───────────────────────
 
   const signEntry = async (entryData: Record<string, any>, authorOverride?: string): Promise<string> => {
-    const provider = (window as any).ctzn ?? (window as any).citizen;
-    if (!provider) throw new Error("Wallet not connected");
     const signingPayload = {
       entry_id: entryData.entry_id,
       namespace: entryData.namespace,
@@ -250,6 +345,12 @@ export default function App() {
       author: authorOverride ?? walletDid,
       timestamp: entryData.timestamp,
     };
+    const transport = transportRef.current;
+    if (transport) {
+      return transport.signPayload(signingPayload);
+    }
+    const provider = (window as any).ctzn ?? (window as any).citizen;
+    if (!provider) throw new Error("Wallet not connected");
     const result = await provider.request({
       method: "ctzn_signCitizenTx",
       params: [signingPayload],
@@ -934,17 +1035,41 @@ export default function App() {
               Connect your Citizen wallet to verify your credentials.
             </p>
             {error && <div className="banner banner-error">{error}</div>}
-            <button
-              className="btn btn-primary btn-lg"
-              onClick={connectWallet}
-              disabled={authState !== "disconnected"}
-            >
-              {authState === "connecting"
-                ? "Connecting to wallet..."
-                : authState === "checking"
-                  ? "Verifying admin credentials..."
-                  : "Connect Citizen Wallet"}
-            </button>
+            <div className="auth-actions">
+              <button
+                className="btn btn-primary btn-lg"
+                onClick={connectWallet}
+                disabled={authState !== "disconnected"}
+              >
+                {authState === "connecting"
+                  ? "Connecting to wallet..."
+                  : authState === "checking"
+                    ? "Verifying admin credentials..."
+                    : "Browser extension wallet"}
+              </button>
+              <button
+                className="btn btn-ghost btn-lg"
+                onClick={connectMobile}
+                disabled={authState !== "disconnected"}
+              >
+                Mobile app (Citizen Link)
+              </button>
+            </div>
+            {mobileQr && (
+              <div className="mobile-link-panel">
+                <p className="muted">
+                  Scan this QR code with the Citizen mobile wallet, or paste the pairing URL.
+                </p>
+                <img src={mobileQr} alt="Citizen Link pairing QR code" />
+                <p className="mono break-all">{mobileUri}</p>
+                <p className="muted">
+                  Waiting for the wallet to pair and approve the signer request...
+                </p>
+                <button className="btn btn-ghost btn-sm" onClick={cancelMobile}>
+                  Cancel
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -968,7 +1093,17 @@ export default function App() {
               this is an error.
             </p>
             {error && <div className="banner banner-error">{error}</div>}
-            <button className="btn btn-ghost" onClick={() => { setAuthState("disconnected"); setError(null); }}>
+            <button
+              className="btn btn-ghost"
+              onClick={() => {
+                const session = mobileSessionRef.current;
+                mobileSessionRef.current = null;
+                if (session) void disconnectLinkSession(session);
+                transportRef.current = null;
+                setAuthState("disconnected");
+                setError(null);
+              }}
+            >
               Try Different Wallet
             </button>
           </div>
