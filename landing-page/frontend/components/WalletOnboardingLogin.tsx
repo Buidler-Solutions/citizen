@@ -106,40 +106,42 @@ export function WalletOnboardingLogin() {
   }, []);
 
   const syncWalletHandshakeState = useCallback(async () => {
-    const provider = detectProvider();
     const token = window.localStorage.getItem(AUTH_SESSION_KEY);
     if (!token) {
       setWalletPublicKey(null);
       setStatus('Connect your wallet to continue onboarding.');
       return;
     }
-    if (!provider) {
-      setWalletPublicKey(null);
-      setStatus('Wallet session found, but no wallet extension is detected in this browser.');
-      return;
-    }
 
     try {
-      const signerResult = await provider.request({ method: 'ctzn_getCitizenSigner' }) as CitizenSigner;
-      const signerDid = typeof signerResult?.did === 'string' ? signerResult.did.trim() : '';
-      const signerPublicKey = normalizeSignerPublicKey(signerResult?.verifyingKey);
-      if (!signerDid) {
+      const response = await fetch(`${authApiUrl}/auth/session/verify`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      if (!response.ok) {
+        window.localStorage.removeItem(AUTH_SESSION_KEY);
         setWalletPublicKey(null);
-        setStatus('Wallet session found, but no active protocol signer. Reconnect your wallet.');
+        setStatus('Wallet session expired. Connect your wallet to continue onboarding.');
         return;
       }
-      if (!signerPublicKey) {
+      const body = (await response.json()) as {
+        session?: { wallet?: string };
+      };
+      const walletAddress = typeof body.session?.wallet === 'string' ? body.session.wallet : '';
+      if (!walletAddress) {
+        window.localStorage.removeItem(AUTH_SESSION_KEY);
         setWalletPublicKey(null);
-        setStatus('Wallet session found, but no active public key is available. Reconnect your wallet.');
+        setStatus('Wallet session could not be verified. Connect your wallet to continue onboarding.');
         return;
       }
-      setWalletPublicKey(`${DID_KEY_PREFIX}${signerPublicKey}`);
-      setStatus('Wallet login successful. Your onboarding session is active.');
+      setWalletPublicKey(walletAddress);
+      setStatus('Wallet login active. Your onboarding session is verified.');
     } catch {
       setWalletPublicKey(null);
-      setStatus('Wallet handshake check failed. Reconnect your wallet to continue.');
+      setStatus('Could not reach the wallet auth service to verify your session.');
     }
-  }, [normalizeSignerPublicKey]);
+  }, [authApiUrl]);
 
   useEffect(() => {
     void syncWalletHandshakeState();
