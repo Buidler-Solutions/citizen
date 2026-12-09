@@ -49,6 +49,21 @@ class CryptoService {
     return 'sha256:$hex';
   }
 
+  /// Derived login identifier shown by dApps: ctzn:<first 40 hex of sha256(key)>
+  Future<String> citizenLoginAddress(String verifyingKeyHex) async {
+    final normalized = verifyingKeyHex.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) {
+      throw Exception('Signer verifying key must be 32 bytes of hex.');
+    }
+    final bytes = <int>[
+      for (var index = 0; index < normalized.length; index += 2)
+        int.parse(normalized.substring(index, index + 2), radix: 16),
+    ];
+    final digest = await Sha256().hash(bytes);
+    final hex = digest.bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+    return 'ctzn:${hex.substring(0, 40)}';
+  }
+
   // ─── SLIP-0010 Ed25519 Derivation ────────────────────────
 
   Future<Uint8List> _hmacSha512Mac(List<int> key, List<int> data) async {

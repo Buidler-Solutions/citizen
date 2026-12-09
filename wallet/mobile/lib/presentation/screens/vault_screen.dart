@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/wallet_models.dart';
+import '../../data/services/crypto_service.dart';
 import '../../providers/wallet_provider.dart';
 
 class VaultScreen extends ConsumerStatefulWidget {
@@ -386,7 +387,7 @@ class _VaultWalletCardState extends ConsumerState<_VaultWalletCard> {
         ),
         title: Text(widget.wallet.name, style: const TextStyle(fontSize: 14)),
         subtitle: Text(
-          'did:key:ed25519:${widget.wallet.id.substring(0, 12)}...',
+          'Created ${widget.wallet.createdAt.substring(0, 10)}',
           style: const TextStyle(fontSize: 12),
         ),
         children: [
@@ -408,6 +409,13 @@ class _VaultWalletCardState extends ConsumerState<_VaultWalletCard> {
                     if (km != null) ...[
                       _detailRow('Signer DID', km.signer.did),
                       _detailRow('Signer PubKey', km.signer.verifyingKeyHex),
+                      FutureBuilder<String>(
+                        future: CryptoService().citizenLoginAddress(km.signer.verifyingKeyHex),
+                        builder: (context, snapshot) => _detailRow(
+                          'Login address (derived)',
+                          snapshot.data ?? 'computing...',
+                        ),
+                      ),
                       _detailRow('Reader DID', km.reader.did),
                       _detailRow('Reader PubKey', km.reader.publicKeyHex),
                       const Divider(height: 24),

@@ -25,7 +25,7 @@ const ALLOWED_ORIGINS = new Set(
     .filter(Boolean)
 );
 
-const LINK_TTL_MS = Number(process.env.AUTH_LINK_TTL_MS ?? 10 * 60 * 1000);
+const LINK_TTL_MS = Number(process.env.AUTH_LINK_TTL_MS ?? 30 * 60 * 1000);
 const LINK_REQUEST_TTL_MS = Number(process.env.AUTH_LINK_REQUEST_TTL_MS ?? 2 * 60 * 1000);
 const LINK_ALLOWED_METHODS = new Set([
   "ctzn_getCitizenSigner",
@@ -622,7 +622,9 @@ const server = http.createServer(async (req, res) => {
         status: session.status,
         dapp: session.dapp,
         methods: session.methods,
-        account: session.account ? { address: session.account.address, did: session.account.did } : null,
+        account: session.account
+          ? { address: session.account.address, did: session.account.did, publicKey: session.account.publicKey }
+          : null,
         expiresAt: new Date(session.expiresAt).toISOString(),
       },
       origin,
@@ -984,6 +986,7 @@ const server = http.createServer(async (req, res) => {
     const session = {
       sessionId: randomUUID(),
       wallet: challenge.wallet,
+      publicKey: challenge.scheme === "citizen_ed25519" ? challenge.publicKey ?? null : null,
       network: challenge.network,
       issuedAt: Date.now(),
       expiresAt: Date.now() + SESSION_TTL_MS,
@@ -1009,6 +1012,7 @@ const server = http.createServer(async (req, res) => {
         session: {
           sessionId: session.sessionId,
           wallet: session.wallet,
+          publicKey: session.publicKey ?? null,
           network: session.network,
           issuedAt: new Date(session.issuedAt).toISOString(),
           expiresAt: new Date(session.expiresAt).toISOString()
@@ -1048,6 +1052,7 @@ const server = http.createServer(async (req, res) => {
         session: {
           sessionId: session.sessionId,
           wallet: session.wallet,
+          publicKey: session.publicKey ?? null,
           network: session.network,
           issuedAt: new Date(session.issuedAt).toISOString(),
           expiresAt: new Date(session.expiresAt).toISOString()

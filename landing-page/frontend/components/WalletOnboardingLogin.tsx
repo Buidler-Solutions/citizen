@@ -11,6 +11,11 @@ import {
   waitForLinkSession,
   type CitizenLinkSession,
 } from '../lib/citizenLink';
+import {
+  clearTransport,
+  loadTransport,
+  saveTransport,
+} from '../lib/walletTransport';
 
 type WalletProvider = {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -126,7 +131,7 @@ export function WalletOnboardingLogin() {
         return;
       }
       const body = (await response.json()) as {
-        session?: { wallet?: string };
+        session?: { wallet?: string; publicKey?: string };
       };
       const walletAddress = typeof body.session?.wallet === 'string' ? body.session.wallet : '';
       if (!walletAddress) {
@@ -135,8 +140,13 @@ export function WalletOnboardingLogin() {
         setStatus('Wallet session could not be verified. Connect your wallet to continue onboarding.');
         return;
       }
-      setWalletPublicKey(walletAddress);
-      setStatus('Wallet login active. Your onboarding session is verified.');
+      const signerPublicKey = typeof body.session?.publicKey === 'string' ? body.session.publicKey : '';
+      setWalletPublicKey(signerPublicKey ? `${DID_KEY_PREFIX}${signerPublicKey}` : walletAddress);
+      setStatus(
+        signerPublicKey
+          ? `Wallet login active. Signer ${DID_KEY_PREFIX}${signerPublicKey.slice(0, 12)}… (derived login id ${walletAddress}).`
+          : `Wallet login active (login id ${walletAddress}).`,
+      );
     } catch {
       setWalletPublicKey(null);
       setStatus('Could not reach the wallet auth service to verify your session.');
@@ -204,7 +214,10 @@ export function WalletOnboardingLogin() {
     }
     window.localStorage.setItem(AUTH_SESSION_KEY, token);
     await syncWalletHandshakeState();
-    setStatus(`Wallet login successful via ${transport.label}. Your onboarding session is active.`);
+    setStatus(
+      `Wallet login successful via ${transport.label}. `
+      + `Signer ${DID_KEY_PREFIX}${signerPublicKey.slice(0, 12)}… (derived login id ${citizenAddress}).`,
+    );
   }, [authApiUrl, deriveCitizenAddress, normalizeSignerPublicKey, syncWalletHandshakeState]);
 
   const loginWithExtension = useCallback(async () => {
@@ -216,6 +229,7 @@ export function WalletOnboardingLogin() {
       if (!provider) {
         throw new Error('Citizen wallet extension was not detected in this browser.');
       }
+      saveTransport({ kind: 'extension' });
       await runAuthFlow({
         label: 'browser extension',
         getSigner: async () => (await provider.request({ method: 'ctzn_getCitizenSigner' })) as CitizenSigner,
@@ -274,9 +288,14 @@ export function WalletOnboardingLogin() {
           ) as CitizenChallengeSignature;
           return typeof result?.signature === 'string' ? result.signature.trim() : '';
         },
-        close: () => disconnectLinkSession(linkedSession),
       });
-      await disconnectLinkSession(linkedSession);
+      saveTransport({
+        kind: 'mobile-link',
+        sessionId: linkedSession.sessionId,
+        relayUrl: linkedSession.baseUrl,
+        dappToken: linkedSession.dappToken,
+        expiresAt: linkedSession.expiresAt ?? '',
+      });
       setChooserOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown mobile wallet login error.';
@@ -296,6 +315,22 @@ export function WalletOnboardingLogin() {
     [],
   );
 
+  const disconnectWallet = useCallback(async () => {
+    const transport = loadTransport();
+    if (transport?.kind === 'mobile-link') {
+      await disconnectLinkSession({
+        sessionId: transport.sessionId,
+        pairingUrl: '',
+        dappToken: transport.dappToken,
+        baseUrl: transport.relayUrl,
+      });
+    }
+    clearTransport();
+    window.localStorage.removeItem(AUTH_SESSION_KEY);
+    setWalletPublicKey(null);
+    setStatus('Wallet disconnected. Connect a wallet to continue onboarding.');
+  }, []);
+
   return (
     <div className="flex flex-col items-end gap-2">
       <button
@@ -308,6 +343,17 @@ export function WalletOnboardingLogin() {
         {busy ? 'Connecting…' : formatWalletButtonLabel(walletPublicKey)}
       </button>
       <p className="max-w-[20rem] text-right text-[0.65rem] leading-relaxed tracking-[0.04em] text-slate-300/80">{status}</p>
+      {walletPublicKey ? (
+        <button
+          type="button"
+          className="text-[0.6rem] font-semibold tracking-[0.08em] text-slate-400 underline decoration-dotted hover:text-slate-200"
+          onClick={() => {
+            void disconnectWallet();
+          }}
+        >
+          Disconnect wallet
+        </button>
+      ) : null}
 
       {chooserOpen && typeof document !== 'undefined' ? createPortal(
         <div
