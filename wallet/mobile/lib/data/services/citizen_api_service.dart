@@ -167,7 +167,22 @@ class CitizenApiService {
       url,
       data: jsonEncode(entry),
       options: Options(headers: {'Content-Type': 'application/json'}),
-    );
+    ).catchError((Object error) {
+      // Surface the ledger's rejection reason (for example a second ballot
+      // from the same verified person) instead of a bare status code.
+      if (error is DioException) {
+        final data = error.response?.data;
+        String? message;
+        if (data is Map) {
+          final candidate = data['message'] ?? data['error'];
+          if (candidate is String) message = candidate;
+        } else if (data is String && data.isNotEmpty) {
+          message = data;
+        }
+        throw Exception(message ?? error.message ?? 'Ballot submission failed.');
+      }
+      throw error;
+    });
     return response.data is String
         ? jsonDecode(response.data as String) as Map<String, dynamic>
         : response.data as Map<String, dynamic>;

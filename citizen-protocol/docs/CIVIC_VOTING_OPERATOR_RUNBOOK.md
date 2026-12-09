@@ -2,6 +2,43 @@
 
 This runbook covers the end-to-end operation of Citizen Protocol's civic voting system — from genesis bootstrap and election creation to ballot submission, tally verification, and post-election audit. It covers both the **proposal model** (simple yes/no/abstain) and the **election model** (multi-position ballots with custom candidates).
 
+## One vote per verified person, not per wallet
+
+Voting rights are bound to the **verified person**, not to a wallet address. A
+wallet is disposable: a voter or token holder can create any number of wallets,
+so counting ballots per wallet would let the same person vote repeatedly.
+
+The anchor is the `person_ref` on the `APPROVE_KYC` entry. The civic
+administrator issues it during identity verification as a hash of the verified
+identity document (for example `sha256(document_type | document_number |
+jurisdiction | registrar_salt)`). The ledger enforces the property twice:
+
+1. **At approval time.** `kyc_verification_policy` rejects an `APPROVE_KYC` whose
+   `person_ref` already belongs to another identity, so one verified person
+   cannot hold several approved Citizen identities in the first place.
+2. **At ballot time.** `civic_voting_policy` and `election_ballot_policy` resolve
+   the author's `person_ref` from `identity.kyc` and reject a ballot when any
+   other wallet with the same person reference already voted on the same
+   proposal or election. This also covers approvals that predate the person
+   reference.
+
+The wallet-level guard stays as a first line of defense (a single wallet cannot
+vote twice), but the person-level guard is the authoritative rule. Operators can
+also set `require_registration = true` on `civic_voting_policy` so wallets with
+no approved identity cannot vote at all.
+
+```
+person_ref  = hash(verified identity)      issued once per person by the registrar
+wallet A    ─┐
+wallet B    ─┼─ same person_ref ──> first CAST_BALLOT accepted, the rest rejected
+wallet C    ─┘
+```
+
+Because the person reference appears on-chain, wallets of the same person are
+linkable by design; that linkage is the price of person-level uniqueness without
+zero-knowledge nullifiers. Registrar salts limit cross-jurisdiction correlation.
+
+
 ## Architecture Overview
 
 ```
@@ -180,6 +217,42 @@ After closure, any further ballots for this proposal will be rejected by `civic_
 | Proposal exists and is open | `not open or does not exist` |
 | Proposal not closed | `been closed` |
 | No prior ballot from same author | `already cast a ballot` |
+| No prior ballot from another wallet of the same verified person | `one vote per verified person` |
+| Author has an approved identity when `require_registration = true` | `only verified voters may vote` |
+
+### Configuring person-level voting
+
+`civic_voting_policy` and `election_ballot_policy` accept two optional keys:
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `kyc_namespace` | `identity.kyc` | Namespace the policy reads `APPROVE_KYC`/`REVOKE_KYC` entries from |
+| `require_registration` | `false` | Rejects ballots from wallets with no approved identity |
+
+Leave `require_registration = false` for public consultations where any wallet
+may cast one ballot. Set it to `true` for government elections: without it an
+unverified person can hold many wallets and vote once from each, because only
+wallets with a person reference are linked together.
+
+```toml
+[[namespaces.validators]]
+name = "civic_voting_policy"
+config.proposal_namespace = "civic.proposal"
+config.valid_choices = ["yes", "no", "abstain"]
+config.kyc_namespace = "identity.kyc"
+config.require_registration = true
+
+[[namespaces.validators]]
+name = "kyc_verification_policy"
+config.admin_namespace = "civic.admin"
+config.require_person_ref = true
+```
+
+`kyc_verification_policy` accepts `require_person_ref` (default `false`). When
+true, an `APPROVE_KYC` without `payload.person_ref` is rejected, so the console
+cannot approve an identity that the ballot policies would be unable to link.
+Enable it after every pending approval in the queue already carries a person
+reference, otherwise those approvals fail until the registrar supplies one.
 
 ---
 
@@ -326,7 +399,7 @@ curl -s -X POST http://127.0.0.1:8081/api/v1/entries/submit \
 **Key behaviors:**
 - Selections not made (missing races) are permitted — the voter abstains on those races
 - All selections in the ballot are validated atomically: either the whole ballot is accepted or rejected
-- A voter cannot submit a second ballot for the same election (double-vote rejection)
+- A voter cannot submit a second ballot for the same election, and a second wallet held by the same verified person is rejected too (double-vote protection is per person, not per wallet)
 - Voters can select fewer candidates than `max_selections` (up-to-N, not exactly-N)
 
 ### 5. Read Live Election Tally
@@ -538,7 +611,7 @@ The mobile wallet includes a Vote tab that browses elections, displays races wit
 
 ### Ballot rejected: "author has already cast a ballot"
 
-Each voter can cast one ballot per proposal or election. To allow revoting, you must submit a governance proposal to change the policy (not recommended — double-voting prevention is a security property).
+Each verified person can cast one ballot per proposal or election, regardless of how many wallets they hold. To allow revoting, you must submit a governance proposal to change the policy (not recommended; double-voting prevention is a security property).
 
 ### Ballot rejected: "not valid for race"
 

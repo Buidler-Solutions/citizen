@@ -74,6 +74,7 @@ export default function App() {
   // KYC state
   const [kycSubmissions, setKycSubmissions] = useState<any[]>([]);
   const [kycJurisdictionInput, setKycJurisdictionInput] = useState("");
+  const [kycPersonRefInput, setKycPersonRefInput] = useState("");
   const [approvingDid, setApprovingDid] = useState<string | null>(null);
   const [decryptedKyc, setDecryptedKyc] = useState<Record<string, { full_name: string; address: string }>>({});
   const [decryptingDid, setDecryptingDid] = useState<string | null>(null);
@@ -801,13 +802,16 @@ export default function App() {
     }
   }, [decryptKycEntry]);
 
-  const approveKyc = async (did: string, jurisdictionPath: string) => {
+  const approveKyc = async (did: string, jurisdictionPath: string, personRef: string) => {
     setError(null);
     setSuccess(null);
     setApprovingDid(did);
     const entryId = crypto.randomUUID();
     const payload: Record<string, unknown> = {
       jurisdiction_path: jurisdictionPath.split("/").map((s) => s.trim()).filter(Boolean),
+      // The registrar-issued person reference is what makes one verified
+      // person equal to one vote, independent of how many wallets they hold.
+      person_ref: personRef.trim(),
     };
     const entry = {
       entry_id: entryId,
@@ -1528,13 +1532,24 @@ export default function App() {
                       onClick={() => { setApprovingDid(k.did); setKycJurisdictionInput(""); }}
                       placeholder="PH/NCR/City/District"
                       className="input"
-                      style={{ width: 200, fontSize: "0.78rem" }}
+                      style={{ width: 180, fontSize: "0.78rem" }}
                       disabled={!decryptedKyc[k.did]}
+                    />
+                    <input
+                      type="text"
+                      value={approvingDid === k.did ? kycPersonRefInput : ""}
+                      onChange={(e) => setKycPersonRefInput(e.target.value)}
+                      onClick={() => { setApprovingDid(k.did); setKycPersonRefInput(""); }}
+                      placeholder="Person ref (hashed ID)"
+                      className="input"
+                      style={{ width: 190, fontSize: "0.78rem" }}
+                      disabled={!decryptedKyc[k.did]}
+                      title="Registrar-issued reference to the verified identity. The ledger refuses a second approval with the same reference, so one person cannot register several wallets."
                     />
                     <button
                       className="btn btn-primary btn-sm"
-                      onClick={() => approveKyc(k.did, kycJurisdictionInput)}
-                      disabled={(approvingDid === k.did && !kycJurisdictionInput.trim()) || !decryptedKyc[k.did]}
+                      onClick={() => approveKyc(k.did, kycJurisdictionInput, kycPersonRefInput)}
+                      disabled={(approvingDid === k.did && (!kycJurisdictionInput.trim() || !kycPersonRefInput.trim())) || !decryptedKyc[k.did]}
                       title={!decryptedKyc[k.did] ? "Decrypt the KYC payload first" : undefined}
                     >
                       {approvingDid === k.did ? "Confirm" : "Approve"}

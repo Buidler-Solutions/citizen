@@ -2291,9 +2291,44 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         });
         if already_voted {
             return Err(ProtocolError::ValidationFailed(format!(
-                "civic_voting_policy: author {} has already cast a ballot for proposal '{}'",
+                "civic_voting_policy: wallet {} has already cast a ballot for proposal '{}'",
                 entry.author, proposal_id
             )));
+        }
+
+        // One vote per verified person, not per wallet. A voter who holds
+        // several wallets shares one administrator-issued person reference,
+        // so the second ballot fails even from a different wallet.
+        let kyc_ns = config
+            .get("kyc_namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("identity.kyc");
+        let require_registration = config
+            .get("require_registration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let person_refs = self.approved_person_refs(kyc_ns)?;
+        let voter_person_ref = person_refs.get(&entry.author);
+        if voter_person_ref.is_none() && require_registration {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "civic_voting_policy: wallet {} has no approved identity; only verified voters may vote",
+                entry.author
+            )));
+        }
+        if let Some(person_ref) = voter_person_ref {
+            let duplicate_person = ballot_entries.iter().any(|prior| {
+                prior.action == "CAST_BALLOT"
+                    && prior.payload.get("proposal_id").and_then(Value::as_str)
+                        == Some(proposal_id)
+                    && prior.author != entry.author
+                    && person_refs.get(&prior.author) == Some(person_ref)
+            });
+            if duplicate_person {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "civic_voting_policy: this person has already voted on proposal '{}' from another wallet; one vote per verified person",
+                    proposal_id
+                )));
+            }
         }
 
         Ok(())
@@ -2466,6 +2501,48 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         }
     }
 
+    /// Builds the verified DID -> person reference map for the identity KYC
+    /// namespace. The latest APPROVE_KYC wins unless a REVOKE_KYC follows it.
+    /// The person reference is issued by the civic administrator and is what
+    /// makes one person equal to one vote, independent of wallet count. Ballot
+    /// policies need every voter's reference, so reading the namespace once
+    /// keeps validation linear instead of one storage scan per ballot.
+    fn approved_person_refs(
+        &self,
+        kyc_ns: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let entries = self
+            .storage
+            .namespace_entries(&kyc_ns.to_string())
+            .map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
+        let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
+        ordered.sort_by_key(|e| e.timestamp);
+        let mut approvals: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for current in ordered {
+            match current.action.as_str() {
+                "APPROVE_KYC" => {
+                    let person_ref = current
+                        .payload
+                        .get("person_ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    approvals.insert(current.object_id.clone(), person_ref);
+                }
+                "REVOKE_KYC" => {
+                    approvals.remove(&current.object_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(approvals
+            .into_iter()
+            .filter_map(|(did, person_ref)| person_ref.map(|person_ref| (did, person_ref)))
+            .collect())
+    }
+
     fn kyc_verification_policy(&self, entry: &LedgerEntry, config: &Value) -> Result<()> {
         let admin_ns = config.get("admin_namespace")
             .and_then(Value::as_str)
@@ -2532,6 +2609,40 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                     let last_approve_pos = existing.iter().rposition(|e| e.action == "APPROVE_KYC" && e.object_id == entry.object_id);
                     if match (last_approve_pos, last_revoke_pos) { (Some(a), Some(r)) => a > r, (Some(_), None) => true, _ => false } {
                         return Err(ProtocolError::ValidationFailed(format!("kyc_verification_policy: KYC already approved for '{}'", entry.object_id)));
+                    }
+                    // One verified person holds one identity, no matter how many
+                    // wallets they create. The administrator issues a person
+                    // reference (a hash of the verified identity document), and
+                    // the ledger refuses a second approval with the same one.
+                    let require_person_ref = config
+                        .get("require_person_ref")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let person_ref = entry
+                        .payload
+                        .get("person_ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    if person_ref.is_none() && require_person_ref {
+                        return Err(ProtocolError::ValidationFailed(
+                            "kyc_verification_policy: APPROVE_KYC requires payload.person_ref (a registrar-issued reference to the verified identity)".into()
+                        ));
+                    }
+                    if let Some(person_ref) = person_ref {
+                        let kyc_ns = entry.namespace.clone();
+                        let kyc_entries = self.storage.namespace_entries(&kyc_ns).map_err(|e| ProtocolError::ValidationFailed(e.to_string()))?;
+                        let duplicate = kyc_entries.iter().any(|other| {
+                            other.action == "APPROVE_KYC"
+                                && other.object_id != entry.object_id
+                                && other.payload.get("person_ref").and_then(Value::as_str).map(str::trim) == Some(person_ref)
+                        });
+                        if duplicate {
+                            return Err(ProtocolError::ValidationFailed(format!(
+                                "kyc_verification_policy: person reference '{}' is already approved for another identity; one verified person holds one Citizen identity",
+                                person_ref
+                            )));
+                        }
                     }
                 }
                 if entry.action == "REVOKE_KYC" {
@@ -2798,9 +2909,42 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         });
         if already_voted {
             return Err(ProtocolError::ValidationFailed(format!(
-                "election_ballot_policy: author {} has already cast a ballot for election '{}'",
+                "election_ballot_policy: wallet {} has already cast a ballot for election '{}'",
                 entry.author, election_id
             )));
+        }
+
+        // One ballot per verified person per election, mirroring the proposal
+        // model: extra wallets held by the same person cannot vote again.
+        let kyc_ns = config
+            .get("kyc_namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("identity.kyc");
+        let require_registration = config
+            .get("require_registration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let person_refs = self.approved_person_refs(kyc_ns)?;
+        if require_registration && !person_refs.contains_key(&entry.author) {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "election_ballot_policy: wallet {} has no approved identity; only verified voters may vote",
+                entry.author
+            )));
+        }
+        if let Some(person_ref) = person_refs.get(&entry.author) {
+            let duplicate_person = ballot_entries.iter().any(|prior| {
+                prior.action == "CAST_BALLOT"
+                    && prior.payload.get("election_id").and_then(Value::as_str)
+                        == Some(election_id)
+                    && prior.author != entry.author
+                    && person_refs.get(&prior.author) == Some(person_ref)
+            });
+            if duplicate_person {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "election_ballot_policy: this person has already voted in election '{}' from another wallet; one vote per verified person",
+                    election_id
+                )));
+            }
         }
 
         Ok(())
@@ -5865,6 +6009,156 @@ mod tests {
             .expect("third distinct citizen should be able to vote");
     }
 
+    fn approved_kyc_entry(did: &str, person_ref: &str) -> LedgerEntry {
+        let mut entry = test_entry("identity.kyc");
+        entry.action = "APPROVE_KYC".into();
+        entry.object_id = did.into();
+        entry.author = "did:admin:kyc".into();
+        entry.payload = json!({
+            "jurisdiction_path": ["ZA"],
+            "person_ref": person_ref,
+        });
+        entry
+    }
+
+    fn seed_kyc_approval<S: LedgerStorage>(ledger: &Ledger<S>, did: &str, person_ref: &str) {
+        let mut entry = test_entry("identity.kyc");
+        entry.action = "APPROVE_KYC".into();
+        entry.object_id = did.into();
+        entry.author = "did:admin:kyc".into();
+        entry.payload = json!({
+            "jurisdiction_path": ["ZA"],
+            "person_ref": person_ref,
+        });
+        ledger.storage().store_entry(entry).unwrap();
+    }
+
+    #[test]
+    fn civic_voting_rejects_second_wallet_of_same_person() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(civic_namespaces());
+        ledger
+            .apply_entry(open_proposal_entry("prop-person-1", "governance:vote"))
+            .unwrap();
+        // Two wallets, one verified person: the same administrator-issued
+        // person reference appears on both approvals.
+        seed_kyc_approval(&ledger, "did:citizen:alice-wallet-1", "person-hash-1");
+        seed_kyc_approval(&ledger, "did:citizen:alice-wallet-2", "person-hash-1");
+
+        ledger
+            .apply_entry(ballot_entry("prop-person-1", "yes", "did:citizen:alice-wallet-1"))
+            .expect("first wallet ballot should pass");
+
+        let err = ledger
+            .apply_entry(ballot_entry("prop-person-1", "no", "did:citizen:alice-wallet-2"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("one vote per verified person"),
+            "expected person-level rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn civic_voting_allows_distinct_persons_with_multiple_wallets() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(civic_namespaces());
+        ledger
+            .apply_entry(open_proposal_entry("prop-person-2", "governance:vote"))
+            .unwrap();
+        seed_kyc_approval(&ledger, "did:citizen:alice", "person-hash-alice");
+        seed_kyc_approval(&ledger, "did:citizen:bob", "person-hash-bob");
+
+        ledger
+            .apply_entry(ballot_entry("prop-person-2", "yes", "did:citizen:alice"))
+            .expect("alice should vote");
+        ledger
+            .apply_entry(ballot_entry("prop-person-2", "no", "did:citizen:bob"))
+            .expect("bob should vote independently");
+    }
+
+    #[test]
+    fn civic_voting_requires_verified_identity_when_configured() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(vec![
+            namespace_with_rules(
+                "civic.proposal",
+                vec![NamespaceRule {
+                    name: "require_signature".into(),
+                    config: json!({}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.ballot",
+                vec![NamespaceRule {
+                    name: "civic_voting_policy".into(),
+                    config: json!({
+                        "proposal_namespace": "civic.proposal",
+                        "valid_choices": ["yes", "no", "abstain"],
+                        "require_registration": true
+                    }),
+                }],
+            ),
+        ]);
+        ledger
+            .apply_entry(open_proposal_entry("prop-gated", "governance:vote"))
+            .unwrap();
+
+        let err = ledger
+            .apply_entry(ballot_entry("prop-gated", "yes", "did:citizen:unverified"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only verified voters may vote"),
+            "expected registration requirement, got: {err}"
+        );
+    }
+
+    #[test]
+    fn kyc_approval_rejects_duplicate_person_reference() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(vec![
+            namespace_with_rules(
+                "identity.kyc",
+                vec![NamespaceRule {
+                    name: "kyc_verification_policy".into(),
+                    config: json!({ "admin_namespace": "civic.admin" }),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.admin",
+                vec![NamespaceRule {
+                    name: "admin_assignment_policy".into(),
+                    config: json!({}),
+                }],
+            ),
+        ]);
+
+        let mut assign = test_entry("civic.admin");
+        assign.action = "ASSIGN_ADMIN".into();
+        assign.object_id = "admin-roster".into();
+        assign.author = "did:admin:kyc".into();
+        assign.payload = json!({ "admin_did": "did:admin:kyc" });
+        ledger.apply_entry(assign).unwrap();
+
+        for did in ["did:citizen:alice-wallet-1", "did:citizen:alice-wallet-2"] {
+            let mut submit = test_entry("identity.kyc");
+            submit.action = "SUBMIT_KYC".into();
+            submit.object_id = did.into();
+            submit.author = did.into();
+            submit.payload = json!({ "full_name": "Alice", "address": "1 Main St" });
+            ledger.apply_entry(submit).unwrap();
+        }
+
+        let approve_first = approved_kyc_entry("did:citizen:alice-wallet-1", "person-hash-alice");
+        ledger.apply_entry(approve_first).unwrap();
+
+        let approve_second = approved_kyc_entry("did:citizen:alice-wallet-2", "person-hash-alice");
+        let err = ledger.apply_entry(approve_second).unwrap_err();
+        assert!(
+            err.to_string().contains("already approved for another identity"),
+            "expected duplicate person rejection, got: {err}"
+        );
+    }
+
     #[test]
     fn civic_voting_rejects_missing_proposal_id() {
         let ledger = Ledger::in_memory();
@@ -6267,6 +6561,75 @@ mod tests {
         );
         let err = ledger.apply_entry(b2).unwrap_err();
         assert!(err.to_string().contains("already cast a ballot"));
+    }
+
+    #[test]
+    fn election_ballot_rejects_second_wallet_of_same_person() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(election_namespaces());
+        ledger
+            .apply_entry(open_election_entry("elec-person", "governance:vote"))
+            .unwrap();
+        seed_kyc_approval(&ledger, "did:citizen:eve-wallet-1", "person-hash-eve");
+        seed_kyc_approval(&ledger, "did:citizen:eve-wallet-2", "person-hash-eve");
+
+        let first = election_ballot_entry(
+            "elec-person",
+            json!([{"race_id": "president", "candidate_ids": ["p1"]}]),
+            "did:citizen:eve-wallet-1",
+        );
+        ledger
+            .apply_entry(first)
+            .expect("first wallet ballot should pass");
+
+        let second = election_ballot_entry(
+            "elec-person",
+            json!([{"race_id": "president", "candidate_ids": ["p2"]}]),
+            "did:citizen:eve-wallet-2",
+        );
+        let err = ledger.apply_entry(second).unwrap_err();
+        assert!(
+            err.to_string().contains("one vote per verified person"),
+            "expected person-level rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn election_ballot_requires_verified_identity_when_configured() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(vec![
+            namespace_with_rules(
+                "civic.election",
+                vec![NamespaceRule {
+                    name: "allowed_actions".into(),
+                    config: json!({"actions":["OPEN_ELECTION","CLOSE_ELECTION"]}),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.election.ballot",
+                vec![NamespaceRule {
+                    name: "election_ballot_policy".into(),
+                    config: json!({
+                        "election_namespace": "civic.election",
+                        "require_registration": true
+                    }),
+                }],
+            ),
+        ]);
+        ledger
+            .apply_entry(open_election_entry("elec-gated", "governance:vote"))
+            .unwrap();
+
+        let ballot = election_ballot_entry(
+            "elec-gated",
+            json!([{"race_id": "president", "candidate_ids": ["p1"]}]),
+            "did:citizen:unverified",
+        );
+        let err = ledger.apply_entry(ballot).unwrap_err();
+        assert!(
+            err.to_string().contains("only verified voters may vote"),
+            "expected registration requirement, got: {err}"
+        );
     }
 
     #[test]

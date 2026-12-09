@@ -41,6 +41,17 @@ The identity fields (`full_name`, `address`, optional `date_of_birth`) exist onl
 - Because the wrap binds the entry id and the reader DID, a wrap copied from one entry cannot be replayed against another context, and a stripped or relabeled post-quantum component fails closed.
 - The hybrid construction means an adversary must break both X25519 and ML-KEM-768 to recover the DEK, so recorded ciphertext resists harvest-now-decrypt-later.
 
+## Person reference and voting
+
+`APPROVE_KYC` carries a `person_ref` issued by the administrator: a hash of the
+verified identity document, salted by the registrar. It is not the document
+number, but it is unique per person, and the ledger refuses a second approval
+that reuses it. Ballot policies resolve the author's `person_ref` and reject a
+second ballot from any other wallet with the same reference, which is what makes
+one person equal to one vote. Wallets controlled by the same person are
+therefore linkable through that reference; the alternative (zero-knowledge
+nullifiers) is not implemented today.
+
 ## Read path
 
 Only the administrator can decrypt: the console unwraps the DEK with its private X25519 secret and ML-KEM seed (`election-admin/src/kycCrypto.ts`), derives the same wrap key from the recorded context, and decrypts the payload locally in the browser. The API and explorer expose ciphertext only.

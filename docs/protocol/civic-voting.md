@@ -128,7 +128,8 @@ Validates every election ballot against:
 4. **Valid candidates** — each `candidate_id` must be in the race's candidate list
 5. **Selection limit** — `candidate_ids.length` must not exceed `max_selections`
 6. **No duplicates** — no duplicate candidate IDs within a single race
-7. **No double voting** — the author must not have already cast a ballot for the same election
+7. **No double voting** - the author must not have already cast a ballot for the same election
+8. **One vote per verified person** - when the author has an `APPROVE_KYC` identity, no other wallet sharing the same `person_ref` may have voted in that election
 
 Configuration:
 
@@ -136,10 +137,15 @@ Configuration:
 {
     "name": "election_ballot_policy",
     "config": {
-        "election_namespace": "civic.election"
+        "election_namespace": "civic.election",
+        "kyc_namespace": "identity.kyc"
     }
 }
 ```
+
+`civic_voting_policy` applies the same person-level rule to proposals, and
+additionally accepts `require_registration` (default `false`) to reject ballots
+from wallets with no approved identity.
 
 ## Proposal Model (Simple Voting)
 
@@ -163,6 +169,8 @@ Validates yes/no/abstain ballots:
 1. Proposal exists and is open
 2. `choice` is in `valid_choices` (default: `["yes", "no", "abstain"]`)
 3. Author hasn't already voted on this proposal
+4. No other wallet with the same verified `person_ref` has voted on this proposal
+5. When `require_registration = true`, the author has an approved identity
 
 Configuration:
 
@@ -171,7 +179,9 @@ Configuration:
     "name": "civic_voting_policy",
     "config": {
         "proposal_namespace": "civic.proposal",
-        "valid_choices": ["yes", "no", "abstain"]
+        "valid_choices": ["yes", "no", "abstain"],
+        "kyc_namespace": "identity.kyc",
+        "require_registration": false
     }
 }
 ```

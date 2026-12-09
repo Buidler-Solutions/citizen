@@ -99,8 +99,10 @@ class _VoteScreenState extends ConsumerState<VoteScreen> {
           return Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: Text(
-              'Ecosystem proposals opened by the DAO. Government elections are '
-              'cast through a dApp that requests your signature.',
+              'Ecosystem proposals opened by the DAO. One vote per verified '
+              'person, not per wallet: a voter who holds several wallets still '
+              'gets a single ballot. Government elections are cast through a '
+              'dApp that requests your signature.',
               style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
             ),
           );
@@ -210,7 +212,9 @@ class _VoteScreenState extends ConsumerState<VoteScreen> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    'You already voted in this proposal. One ballot per wallet.',
+                    'You already voted in this proposal. One vote per voter: '
+                    'ballots are bound to your verified identity, so extra '
+                    'wallets cannot vote again.',
                     style: TextStyle(color: Colors.green.shade800, fontSize: 13),
                   ),
                 ),

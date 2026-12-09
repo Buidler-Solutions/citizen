@@ -44,6 +44,30 @@ let AppController = class AppController {
     async entriesByWalletSigner(namespace, signerDid) {
         return this.citizenService.getEntriesByWalletSigner(namespace, decodeURIComponent(signerDid));
     }
+    async civicProposals() {
+        return this.citizenService.getCivicProposals();
+    }
+    async civicProposalTally(proposalId) {
+        return this.citizenService.getCivicProposalTally(proposalId);
+    }
+    async civicElections() {
+        return this.citizenService.getCivicElections();
+    }
+    async civicElectionTally(electionId) {
+        return this.citizenService.getCivicElectionTally(electionId);
+    }
+    async submitEntryCanonical(entry) {
+        return this.citizenService.submitEntry(entry);
+    }
+    async kycStatus(did) {
+        return this.citizenService.getKycStatus(did);
+    }
+    async kycPublicKey() {
+        return this.citizenService.getKycPublicKey();
+    }
+    async submitEntry(entry) {
+        return this.citizenService.submitEntry(entry);
+    }
     async receipt(receiptId) {
         return this.citizenService.getReceipt(receiptId);
     }
@@ -179,6 +203,59 @@ __decorate([
     __metadata("design:paramtypes", [String, String]),
     __metadata("design:returntype", Promise)
 ], AppController.prototype, "entriesByWalletSigner", null);
+__decorate([
+    (0, common_1.Get)(['civic/proposals', 'api/v1/civic/proposals']),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "civicProposals", null);
+__decorate([
+    (0, common_1.Get)(['civic/proposals/:proposalId/tally', 'api/v1/civic/proposals/:proposalId/tally']),
+    __param(0, (0, common_1.Param)('proposalId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "civicProposalTally", null);
+__decorate([
+    (0, common_1.Get)(['civic/elections', 'api/v1/civic/elections']),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "civicElections", null);
+__decorate([
+    (0, common_1.Get)(['civic/elections/:electionId/tally', 'api/v1/civic/elections/:electionId/tally']),
+    __param(0, (0, common_1.Param)('electionId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "civicElectionTally", null);
+__decorate([
+    (0, common_1.Post)('api/v1/entries/submit'),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "submitEntryCanonical", null);
+__decorate([
+    (0, common_1.Get)('identity/kyc/:did'),
+    __param(0, (0, common_1.Param)('did')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "kycStatus", null);
+__decorate([
+    (0, common_1.Get)('civic/admin/kyc-public-key'),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "kycPublicKey", null);
+__decorate([
+    (0, common_1.Post)('entries/submit'),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], AppController.prototype, "submitEntry", null);
 __decorate([
     (0, common_1.Get)('receipts/:receiptId'),
     __param(0, (0, common_1.Param)('receiptId')),

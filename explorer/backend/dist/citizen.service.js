@@ -342,6 +342,70 @@ let CitizenService = class CitizenService {
             data: null,
         };
     }
+    async getKycStatus(did) {
+        const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/identity/kyc/${encodeURIComponent(did)}`;
+        return this.fetchJson(endpoint);
+    }
+    async getKycPublicKey() {
+        const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/admin/kyc-public-key`;
+        const response = await fetch(endpoint);
+        if (response.status === 404) {
+            const data = (await response.json());
+            return { source: endpoint, data };
+        }
+        if (!response.ok) {
+            throw new Error(`Citizen node responded with ${response.status} for ${endpoint}`);
+        }
+        const data = (await response.json());
+        return { source: endpoint, data };
+    }
+    async submitEntry(entry) {
+        const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/entries/submit`;
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(entry),
+        });
+        if (!response.ok) {
+            const raw = await response.text();
+            // Pass the ledger's reason through with its own status so clients can
+            // show it (for example a person-level double-vote rejection).
+            let message = raw;
+            try {
+                const parsed = JSON.parse(raw);
+                if (typeof parsed.error === 'string')
+                    message = parsed.error;
+            }
+            catch {
+                // keep the raw body
+            }
+            throw new common_1.HttpException({ statusCode: response.status, message }, response.status);
+        }
+        const data = (await response.json());
+        return { source: endpoint, data };
+    }
+    // Civic routes pass the node body through unchanged: mobile clients parse
+    // the node API shape directly, without the {source, data} envelope.
+    async fetchNodeRaw(endpoint) {
+        const response = await fetch(endpoint);
+        if (!response.ok) {
+            const body = await response.text();
+            throw new Error(`Citizen node responded with ${response.status} for ${endpoint}: ${body}`);
+        }
+        return response.json();
+    }
+    async getCivicProposals() {
+        return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/proposals`);
+    }
+    async getCivicProposalTally(proposalId) {
+        return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/proposals/${encodeURIComponent(proposalId)}/tally`);
+    }
+    async getCivicElections() {
+        return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/elections`);
+    }
+    async getCivicElectionTally(electionId) {
+        return this.fetchNodeRaw(`${this.baseUrl.replace(/\/$/, '')}/api/v1/civic/elections/${encodeURIComponent(electionId)}/tally`);
+    }
     async fetchJson(endpoint) {
         const response = await fetch(endpoint);
         if (!response.ok) {

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable } from '@nestjs/common';
 import { IndexerMetricsService } from './indexer/indexer-metrics.service';
 
 type ApiSource<T> = {
@@ -550,8 +550,17 @@ export class CitizenService {
       body: JSON.stringify(entry),
     });
     if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`Citizen node rejected the entry (${response.status}): ${body}`);
+      const raw = await response.text();
+      // Pass the ledger's reason through with its own status so clients can
+      // show it (for example a person-level double-vote rejection).
+      let message = raw;
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (typeof parsed.error === 'string') message = parsed.error;
+      } catch {
+        // keep the raw body
+      }
+      throw new HttpException({ statusCode: response.status, message }, response.status);
     }
     const data = (await response.json()) as Record<string, unknown>;
     return { source: endpoint, data };

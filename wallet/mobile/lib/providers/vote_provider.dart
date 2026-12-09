@@ -178,7 +178,10 @@ class VoteNotifier extends StateNotifier<VoteState> {
     final proposal = state.selectedProposal;
     if (proposal == null) return;
     if (state.votedByMe) {
-      state = state.copyWith(error: 'You already voted in this proposal.');
+      state = state.copyWith(
+        error: 'You already voted in this proposal. One vote per verified person, '
+            'no matter how many wallets you hold.',
+      );
       return;
     }
 
