@@ -2607,8 +2607,31 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                 if !has_pending { return Err(ProtocolError::ValidationFailed(format!("kyc_verification_policy: no pending SUBMIT_KYC for '{}'", entry.object_id))); }
                 if entry.action == "APPROVE_KYC" {
                     let last_approve_pos = existing.iter().rposition(|e| e.action == "APPROVE_KYC" && e.object_id == entry.object_id);
-                    if match (last_approve_pos, last_revoke_pos) { (Some(a), Some(r)) => a > r, (Some(_), None) => true, _ => false } {
-                        return Err(ProtocolError::ValidationFailed(format!("kyc_verification_policy: KYC already approved for '{}'", entry.object_id)));
+                    let already_approved = match (last_approve_pos, last_revoke_pos) {
+                        (Some(a), Some(r)) => a > r,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    let person_ref = entry
+                        .payload
+                        .get("person_ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    if already_approved {
+                        // Identities approved before person references existed can be
+                        // backfilled in place: the registrar re-approves with a
+                        // reference and the identity becomes linkable without a
+                        // revoke/re-approve gap that would erase its voting rights.
+                        let prior_ref = last_approve_pos
+                            .and_then(|pos| existing.get(pos))
+                            .and_then(|e| e.payload.get("person_ref"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty());
+                        if prior_ref.is_some() || person_ref.is_none() {
+                            return Err(ProtocolError::ValidationFailed(format!("kyc_verification_policy: KYC already approved for '{}'", entry.object_id)));
+                        }
                     }
                     // One verified person holds one identity, no matter how many
                     // wallets they create. The administrator issues a person
@@ -2618,12 +2641,6 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                         .get("require_person_ref")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let person_ref = entry
-                        .payload
-                        .get("person_ref")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
                     if person_ref.is_none() && require_person_ref {
                         return Err(ProtocolError::ValidationFailed(
                             "kyc_verification_policy: APPROVE_KYC requires payload.person_ref (a registrar-issued reference to the verified identity)".into()
@@ -6156,6 +6173,64 @@ mod tests {
         assert!(
             err.to_string().contains("already approved for another identity"),
             "expected duplicate person rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn kyc_approval_backfills_person_reference_on_legacy_identity() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(vec![
+            namespace_with_rules(
+                "identity.kyc",
+                vec![NamespaceRule {
+                    name: "kyc_verification_policy".into(),
+                    config: json!({ "admin_namespace": "civic.admin" }),
+                }],
+            ),
+            namespace_with_rules(
+                "civic.admin",
+                vec![NamespaceRule {
+                    name: "admin_assignment_policy".into(),
+                    config: json!({}),
+                }],
+            ),
+        ]);
+
+        let mut assign = test_entry("civic.admin");
+        assign.action = "ASSIGN_ADMIN".into();
+        assign.object_id = "admin-roster".into();
+        assign.author = "did:admin:kyc".into();
+        assign.payload = json!({ "admin_did": "did:admin:kyc" });
+        ledger.apply_entry(assign).unwrap();
+
+        let did = "did:citizen:legacy";
+        let mut submit = test_entry("identity.kyc");
+        submit.action = "SUBMIT_KYC".into();
+        submit.object_id = did.into();
+        submit.author = did.into();
+        submit.payload = json!({ "full_name": "Legacy Voter", "address": "1 Main St" });
+        ledger.apply_entry(submit).unwrap();
+
+        let mut legacy_approval = approved_kyc_entry(did, "");
+        legacy_approval
+            .payload
+            .as_object_mut()
+            .expect("payload object")
+            .remove("person_ref");
+        ledger
+            .apply_entry(legacy_approval)
+            .expect("approval without a person reference predates the rule");
+
+        ledger
+            .apply_entry(approved_kyc_entry(did, "person-hash-legacy"))
+            .expect("backfilling the reference on a legacy approval should pass");
+
+        let err = ledger
+            .apply_entry(approved_kyc_entry(did, "person-hash-other"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("already approved"),
+            "expected the identity to stay single-approval, got: {err}"
         );
     }
 

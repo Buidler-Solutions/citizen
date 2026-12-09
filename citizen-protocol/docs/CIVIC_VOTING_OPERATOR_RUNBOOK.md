@@ -248,11 +248,35 @@ config.admin_namespace = "civic.admin"
 config.require_person_ref = true
 ```
 
+The triolet validator configs (`config/triolet/`, `config/join-kit/`) ship with
+both flags enabled because that deployment runs the KYC-backed mobile wallet.
+Localnet and solo configs leave `require_registration = false` so harnesses that
+cast ballots from throwaway wallets keep working.
+
 `kyc_verification_policy` accepts `require_person_ref` (default `false`). When
 true, an `APPROVE_KYC` without `payload.person_ref` is rejected, so the console
 cannot approve an identity that the ballot policies would be unable to link.
-Enable it after every pending approval in the queue already carries a person
-reference, otherwise those approvals fail until the registrar supplies one.
+
+### Upgrading a network that already approved identities
+
+Identities approved before person references existed have no reference, so
+`require_registration = true` would shut them out. The ledger allows one
+backfill: a second `APPROVE_KYC` for the same DID is accepted when the identity
+has no reference yet and the new entry supplies one. The approval stays a
+single approval, the audit trail keeps both entries, and the voter never loses
+eligibility in between. Once the reference is recorded, any further approval is
+rejected as before.
+
+In the admin console, approved KYC rows show `person: ...` when the identity is
+linked, and offer **Link person** when it is not. Order of operations for an
+upgrade:
+
+1. Publish the console build that collects person references.
+2. Link every already-approved identity that should keep voting.
+3. Set `require_person_ref = true` and `require_registration = true`.
+
+Skipping step 2 is safe but shrinks the electorate to identities holding a
+reference, which is why the order matters.
 
 ---
 

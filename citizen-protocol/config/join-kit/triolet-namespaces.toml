@@ -24,6 +24,7 @@ config.actions = ["SUBMIT_KYC", "APPROVE_KYC", "REVOKE_KYC"]
 [[namespaces.validators]]
 name = "kyc_verification_policy"
 config.admin_namespace = "civic.admin"
+config.require_person_ref = true
 
 [[namespaces]]
 descriptor.namespace = "registry.land"
@@ -160,6 +161,8 @@ config = {}
 name = "civic_voting_policy"
 config.proposal_namespace = "civic.proposal"
 config.valid_choices = ["yes", "no", "abstain"]
+config.kyc_namespace = "identity.kyc"
+config.require_registration = true
 
 
 [[namespaces]]
@@ -211,6 +214,8 @@ config = {}
 [[namespaces.validators]]
 name = "election_ballot_policy"
 config.election_namespace = "civic.election"
+config.kyc_namespace = "identity.kyc"
+config.require_registration = true
 [[namespaces.validators]]
 name = "ctzn_citizenship_policy"
 config.ctzn_module_id = "ctzn-token.v1"

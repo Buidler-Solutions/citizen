@@ -4706,6 +4706,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()),
                 "verified_by": approval.map(|e| e.author.clone()),
                 "author": entry.author.clone(),
+                "person_ref": approval.and_then(|e| e.payload.get("person_ref").and_then(|v| v.as_str())).map(String::from),
             }));
         }
 
@@ -4814,6 +4815,7 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                 "verified_by": approval.map(|e| e.author.clone()),
                 "jurisdiction_path": approval.and_then(|e| e.payload.get("jurisdiction_path").and_then(|v| v.as_array()))
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()),
+                "person_ref": approval.and_then(|e| e.payload.get("person_ref").and_then(|v| v.as_str())).map(String::from),
             })),
         )
     }

@@ -262,9 +262,15 @@ for name, v in voters.items():
         "address": f"123 {name.title().replace('-', ' ')} St",
     })
     time.sleep(2)
-    # Admin approves KYC
+    # Admin approves KYC. The person reference stands in for the verified
+    # identity document, so re-running this script cannot hand one person two
+    # approved identities, and ballots stay one-per-person, not one-per-wallet.
+    person_ref = hashlib.sha256(
+        f"seed-voter|{name}|{v['did']}".encode()
+    ).hexdigest()[:32]
     sign_entry(SIGNER_DID, SIGNER_KEY, "identity.kyc", "APPROVE_KYC", v["did"], {
         "jurisdiction_path": voter_jurisdictions[name],
+        "person_ref": person_ref,
     })
     time.sleep(1)
 

@@ -855,6 +855,7 @@ export default function App() {
         </div>
       );
       setKycJurisdictionInput("");
+      setKycPersonRefInput("");
       await fetchKycSubmissions();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
@@ -1557,9 +1558,36 @@ export default function App() {
                   </div>
                 )}
                 {k.status === "approved" && (
-                  <button className="btn btn-danger btn-sm" onClick={() => revokeKyc(k.did)}>
-                    Revoke
-                  </button>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    {k.person_ref ? (
+                      <span className="meta-text" title="Registrar-issued reference to the verified identity">
+                        person: <code>{k.person_ref}</code>
+                      </span>
+                    ) : (
+                      <>
+                        <input
+                          type="text"
+                          value={approvingDid === k.did ? kycPersonRefInput : ""}
+                          onChange={(e) => setKycPersonRefInput(e.target.value)}
+                          onClick={() => { setApprovingDid(k.did); setKycPersonRefInput(""); }}
+                          placeholder="Person ref (hashed ID)"
+                          className="input"
+                          style={{ width: 190, fontSize: "0.78rem" }}
+                          title="This identity was approved before person references were required. Adding one makes its ballots count once per person instead of once per wallet."
+                        />
+                        <button
+                          className="btn btn-primary btn-sm"
+                          onClick={() => approveKyc(k.did, (k.jurisdiction_path || []).join("/"), kycPersonRefInput)}
+                          disabled={approvingDid === k.did && !kycPersonRefInput.trim()}
+                        >
+                          {approvingDid === k.did ? "Confirm" : "Link person"}
+                        </button>
+                      </>
+                    )}
+                    <button className="btn btn-danger btn-sm" onClick={() => revokeKyc(k.did)}>
+                      Revoke
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
