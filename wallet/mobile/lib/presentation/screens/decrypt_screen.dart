@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/wallet_models.dart';
+import '../../data/services/entry_prefill.dart';
 import '../../providers/decrypt_provider.dart';
 import '../../providers/wallet_provider.dart';
 
@@ -13,7 +14,9 @@ class DecryptScreen extends ConsumerStatefulWidget {
 }
 
 class _DecryptScreenState extends ConsumerState<DecryptScreen> {
+  final _rawEntryController = TextEditingController();
   final _authorKeyController = TextEditingController();
+  String? _prefillStatus;
   final _ciphertextController = TextEditingController();
   final _nonceController = TextEditingController();
   final _wrappedDekController = TextEditingController();
@@ -27,6 +30,7 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
 
   @override
   void dispose() {
+    _rawEntryController.dispose();
     _authorKeyController.dispose();
     _ciphertextController.dispose();
     _nonceController.dispose();
@@ -74,6 +78,27 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
               )
             else ...[
               _buildCredentialsCard(),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _rawEntryController,
+                maxLines: 6,
+                decoration: const InputDecoration(
+                  labelText: 'Raw entry JSON (optional prefill)',
+                  hintText: 'Paste the entry from the explorer or node API',
+                  alignLabelWithHint: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _loadFieldsFromEntryJson,
+                icon: const Icon(Icons.auto_fix_high),
+                label: const Text('Load fields from JSON'),
+              ),
+              if (_prefillStatus != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_prefillStatus!, style: const TextStyle(fontSize: 12)),
+                ),
               const SizedBox(height: 16),
               _buildField(_authorKeyController, 'Author Public Key (hex)'),
               const SizedBox(height: 12),
@@ -210,6 +235,29 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
       maxLines: maxLines,
       decoration: InputDecoration(labelText: label),
     );
+  }
+
+  void _loadFieldsFromEntryJson() {
+    final raw = _rawEntryController.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _prefillStatus = 'Paste the entry JSON first.');
+      return;
+    }
+    try {
+      final prefill = parseEntryJson(
+        raw,
+        walletReaderDid: _keyMaterial?.reader.did,
+      );
+      _authorKeyController.text = prefill.authorPublicKeyHex;
+      _wrappedDekController.text = prefill.wrappedDekHex;
+      _nonceController.text = prefill.nonceHex;
+      _ciphertextController.text = prefill.ciphertextHex;
+      _wrapContextController.text = prefill.wrapContext;
+      _readerDidController.text = prefill.readerDid;
+      setState(() => _prefillStatus = 'Decrypt fields loaded from the entry JSON.');
+    } catch (error) {
+      setState(() => _prefillStatus = error.toString());
+    }
   }
 
   void _decrypt() {
