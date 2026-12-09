@@ -5,14 +5,8 @@ import '../../data/models/network_config.dart';
 import '../../providers/network_provider.dart';
 import '../../providers/walletconnect_provider.dart';
 import '../widgets/wc_request_dialog.dart';
-import 'activity_screen.dart';
-import 'connect_screen.dart';
-import 'decrypt_screen.dart';
-import 'compose_screen.dart';
-import 'vote_screen.dart';
-import 'vault_screen.dart';
-import 'security_screen.dart';
-import 'profile_screen.dart';
+
+const _background = Color(0xFF2A2C35);
 
 class MainScreen extends ConsumerStatefulWidget {
   const MainScreen({super.key});
@@ -22,19 +16,6 @@ class MainScreen extends ConsumerStatefulWidget {
 }
 
 class _MainScreenState extends ConsumerState<MainScreen> {
-  int _currentIndex = 0;
-
-  final _screens = const [
-    ActivityScreen(),
-    ConnectScreen(),
-    DecryptScreen(),
-    ComposeScreen(),
-    VoteScreen(),
-    VaultScreen(),
-    SecurityScreen(),
-    ProfileScreen(),
-  ];
-
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -56,52 +37,44 @@ class _MainScreenState extends ConsumerState<MainScreen> {
     });
 
     return Scaffold(
-      body: _screens[_currentIndex],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _currentIndex,
-        onDestinationSelected: (index) => setState(() => _currentIndex = index),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.receipt_long_outlined),
-            selectedIcon: Icon(Icons.receipt_long),
-            label: 'Activity',
+      backgroundColor: _background,
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(32, 0, 32, 180),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: const [
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    'Citizen Ecosystem',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 36,
+                      fontWeight: FontWeight.w300,
+                      letterSpacing: -0.5,
+                    ),
+                  ),
+                ),
+                SizedBox(height: 56),
+                Text(
+                  'Welcome frontpage\nof the app',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 31,
+                    height: 1.15,
+                    fontWeight: FontWeight.w400,
+                    letterSpacing: -0.5,
+                  ),
+                ),
+              ],
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.link_outlined),
-            selectedIcon: Icon(Icons.link),
-            label: 'Connect',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.lock_open_outlined),
-            selectedIcon: Icon(Icons.lock_open),
-            label: 'Decrypt',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.edit_note_outlined),
-            selectedIcon: Icon(Icons.edit_note),
-            label: 'Compose',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.how_to_vote_outlined),
-            selectedIcon: Icon(Icons.how_to_vote),
-            label: 'Vote',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.account_balance_wallet_outlined),
-            selectedIcon: Icon(Icons.account_balance_wallet),
-            label: 'Vault',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.security_outlined),
-            selectedIcon: Icon(Icons.security),
-            label: 'Security',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            selectedIcon: Icon(Icons.person),
-            label: 'Profile',
-          ),
-        ],
+        ),
       ),
     );
   }

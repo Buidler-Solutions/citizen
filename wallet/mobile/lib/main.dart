@@ -9,6 +9,7 @@ import 'providers/activity_provider.dart';
 import 'providers/profile_provider.dart';
 import 'providers/direct_submit_provider.dart';
 import 'providers/walletconnect_provider.dart';
+import 'presentation/widgets/global_menu.dart';
 import 'router/app_router.dart';
 
 void main() {
@@ -49,6 +50,7 @@ class _CitizenWalletAppState extends ConsumerState<CitizenWalletApp> {
       debugShowCheckedModeBanner: false,
       theme: AppTheme.dark(),
       routerConfig: router,
+      builder: (context, child) => GlobalMenuOverlay(child: child ?? const SizedBox.shrink()),
     );
   }
 }
