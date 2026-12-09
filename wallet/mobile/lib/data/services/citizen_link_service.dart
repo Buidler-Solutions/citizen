@@ -60,6 +60,7 @@ class LinkActiveSession {
   final String walletToken;
   final String dappName;
   final String dappUrl;
+  final DateTime? expiresAt;
 
   const LinkActiveSession({
     required this.sessionId,
@@ -67,7 +68,37 @@ class LinkActiveSession {
     required this.walletToken,
     required this.dappName,
     required this.dappUrl,
+    this.expiresAt,
   });
+}
+
+/// One wallet-side poll of a link session: the relay's current session
+/// status plus any requests still awaiting a wallet decision.
+class LinkPollResult {
+  final String status;
+  final String dappName;
+  final String dappUrl;
+  final DateTime? expiresAt;
+  final List<LinkPendingRequest> requests;
+
+  const LinkPollResult({
+    required this.status,
+    required this.dappName,
+    required this.dappUrl,
+    required this.expiresAt,
+    required this.requests,
+  });
+}
+
+/// Thrown when the relay no longer knows the session or rejects its wallet
+/// token, so the wallet should retire the session as logged out.
+class LinkSessionGoneException implements Exception {
+  final int statusCode;
+
+  const LinkSessionGoneException(this.statusCode);
+
+  @override
+  String toString() => 'Link session is gone ($statusCode).';
 }
 
 /// Citizen Link relay client for the wallet side of the pairing protocol.
@@ -162,42 +193,53 @@ class CitizenLinkService {
       walletToken: walletToken,
       dappName: meta.dappName,
       dappUrl: meta.dappUrl,
+      expiresAt: DateTime.tryParse(body['expiresAt'] as String? ?? ''),
     );
   }
 
-  Future<List<LinkPendingRequest>> pollPending(LinkActiveSession session) async {
+  Future<LinkPollResult> pollSession(LinkActiveSession session) async {
     final response = await _client.get(
       Uri.parse('${session.relayBaseUrl}/link/sessions/${session.sessionId}/pending'),
       headers: {'authorization': 'Bearer ${session.walletToken}'},
     );
+    if (response.statusCode == 401 || response.statusCode == 404) {
+      throw LinkSessionGoneException(response.statusCode);
+    }
     if (response.statusCode != 200) {
       throw Exception('Pending poll failed (${response.statusCode}).');
     }
     final body = jsonDecode(response.body) as Map<String, dynamic>;
+    final dapp = (body['dapp'] as Map<String, dynamic>?) ?? const {};
     final requests = (body['requests'] as List<dynamic>? ?? const []);
-    return requests.whereType<Map<String, dynamic>>().map((entry) {
-      return LinkPendingRequest(
-        sessionId: session.sessionId,
-        requestId: entry['requestId'] as String? ?? '',
-        method: entry['method'] as String? ?? '',
-        params: entry['params'],
-      );
-    }).where((request) => request.requestId.isNotEmpty).toList();
+    return LinkPollResult(
+      status: body['status'] as String? ?? 'active',
+      dappName: dapp['name'] as String? ?? session.dappName,
+      dappUrl: dapp['url'] as String? ?? session.dappUrl,
+      expiresAt: DateTime.tryParse(body['expiresAt'] as String? ?? ''),
+      requests: requests.whereType<Map<String, dynamic>>().map((entry) {
+        return LinkPendingRequest(
+          sessionId: session.sessionId,
+          requestId: entry['requestId'] as String? ?? '',
+          method: entry['method'] as String? ?? '',
+          params: entry['params'],
+        );
+      }).where((request) => request.requestId.isNotEmpty).toList(),
+    );
   }
 
   Future<void> resolveRequest({
-    required LinkActiveSession session,
+    required String relayBaseUrl,
+    required String sessionId,
+    required String walletToken,
     required LinkPendingRequest request,
     Map<String, dynamic>? result,
     String? error,
   }) async {
     final response = await _client.post(
-      Uri.parse(
-        '${session.relayBaseUrl}/link/sessions/${session.sessionId}/requests/${request.requestId}/result',
-      ),
+      Uri.parse('$relayBaseUrl/link/sessions/$sessionId/requests/${request.requestId}/result'),
       headers: {
         'content-type': 'application/json',
-        'authorization': 'Bearer ${session.walletToken}',
+        'authorization': 'Bearer $walletToken',
       },
       body: jsonEncode(
         error != null
@@ -210,11 +252,15 @@ class CitizenLinkService {
     }
   }
 
-  Future<void> disconnect(LinkActiveSession session) async {
+  Future<void> disconnectSession({
+    required String relayBaseUrl,
+    required String sessionId,
+    required String walletToken,
+  }) async {
     try {
       await _client.post(
-        Uri.parse('${session.relayBaseUrl}/link/sessions/${session.sessionId}/disconnect'),
-        headers: {'authorization': 'Bearer ${session.walletToken}'},
+        Uri.parse('$relayBaseUrl/link/sessions/$sessionId/disconnect'),
+        headers: {'authorization': 'Bearer $walletToken'},
       );
     } catch (_) {
       // Best effort; the relay expires abandoned sessions anyway.

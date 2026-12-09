@@ -7,7 +7,7 @@ Flutter-based mobile wallet for the Citizen Protocol. Client-facing wallet app f
 | Tab | Functionality |
 |-----|---------------|
 | **Activity** | Recent signing activity, network status, signer DID display |
-| **Connect** | WalletConnect v2 dApp pairing — scan QR code or paste pairing URI, manage active sessions, approve/reject session proposals and signing requests |
+| **Connect** | WalletConnect v2 dApp pairing: scan QR code or paste pairing URI; a persistent dApp list shows each paired dApp with its status (Connected, Logged in, or Logged out), supports simultaneous sessions and manual disconnect, and asks for pairing approval only for genuinely new sessions |
 | **Decrypt** | Hybrid decryption (X25519 ECDH + ChaCha20-Poly1305) of owned transaction ciphertext, reader/signer credential display |
 | **Compose** | Sign & submit protocol payloads, sign arbitrary messages, direct submit to Citizen network |
 | **Vault** | Multi-wallet management — generate/import mnemonic wallets (12/24 word choice), mandatory backup screen with acknowledgment, switch active wallet, tap-to-reveal mnemonic and private key |

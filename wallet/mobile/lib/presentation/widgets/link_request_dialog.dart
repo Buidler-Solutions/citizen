@@ -31,7 +31,7 @@ class LinkRequestDialog extends ConsumerWidget {
     final wallet = walletState.activeWallet;
     return _RequestDialog(
       request: request,
-      dappName: linkState.activeSession?.dappName ?? '',
+      dappName: linkState.sessionById(request.sessionId)?.dappName ?? '',
       wallet: wallet,
       onApprove: () => ref.read(citizenLinkProvider.notifier).approveRequest(wallet!),
       onReject: () => ref.read(citizenLinkProvider.notifier).rejectRequest(),

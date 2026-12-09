@@ -705,7 +705,17 @@ const server = http.createServer(async (req, res) => {
       }
       pending.push({ requestId: requestEntry.id, method: requestEntry.method, params: requestEntry.params });
     }
-    writeJson(res, 200, { requests: pending }, origin);
+    writeJson(
+      res,
+      200,
+      {
+        requests: pending,
+        status: session.status,
+        dapp: session.dapp,
+        expiresAt: new Date(session.expiresAt).toISOString(),
+      },
+      origin,
+    );
     return;
   }
 
