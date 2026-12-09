@@ -11,11 +11,38 @@ import {
 import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
 import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
 
-const NODE_BASE = import.meta.env.VITE_NODE_URL ?? "";
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function pageHostIsLoopback(): boolean {
+  if (typeof window === "undefined") return true;
+  return LOOPBACK_HOSTS.has(window.location.hostname);
+}
+
+// The console is opened from a phone over the LAN as well as from the laptop.
+// A configured loopback URL (VITE_NODE_URL=http://localhost:8091) would point the
+// phone at itself, so on a LAN origin the same-origin proxy is used instead: the
+// dev server forwards /api to the node.
+function resolveNodeBase(configured: string | undefined): string {
+  if (!configured) return "";
+  try {
+    const url = new URL(configured);
+    if (LOOPBACK_HOSTS.has(url.hostname) && !pageHostIsLoopback()) return "";
+    return configured.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function resolveExplorerBase(): string {
+  if (typeof window === "undefined") return "http://localhost:8885";
+  return `http://${window.location.hostname}:8885`;
+}
+
+const NODE_BASE = resolveNodeBase(import.meta.env.VITE_NODE_URL as string | undefined);
 
 const ELECTION_KEY_PREFIX = "citizen.election.tallykey.";
 const KYC_KEY_STORAGE = "citizen.kyc.encryptionkey";
-const EXPLORER_BASE = "http://localhost:8885";
+const EXPLORER_BASE = resolveExplorerBase();
 
 function explorerDataHashHref(hash: string): string {
   const normalized = hash.startsWith("sha256:") ? hash : `sha256:${hash}`;

@@ -10,6 +10,24 @@ const parseCorsOrigins = (): string[] => (process.env.CORS_ORIGIN?.split(',') ??
   .map((origin) => origin.trim())
   .filter(Boolean);
 
+// The onboarding site is often opened from a phone over the LAN, where the
+// origin is a private address instead of localhost. Allow those so the form and
+// wallet login work from the phone; public origins stay explicit.
+const isLocalDevOrigin = (origin: string): boolean => {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    if (protocol !== 'http:' && protocol !== 'https:') return false;
+    const host = hostname.replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+    const parts = host.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((value) => !Number.isInteger(value))) return false;
+    const [a, b] = parts;
+    return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  } catch {
+    return false;
+  }
+};
+
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const maxRequestBodySize = process.env.MAX_REQUEST_BODY_SIZE ?? '150mb';
@@ -39,7 +57,13 @@ async function bootstrap() {
   });
 
   app.enableCors({
-    origin: allowedOrigins,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
   });
 

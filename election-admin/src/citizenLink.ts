@@ -32,10 +32,33 @@ export type CitizenLinkSession = {
   expiresAt?: string;
 };
 
-const RELAY_URL: string =
+const CONFIGURED_RELAY_URL: string | undefined =
   (import.meta.env.VITE_CITIZEN_LINK_RELAY_URL as string | undefined) ??
-  (import.meta.env.VITE_WALLET_AUTH_API_URL as string | undefined) ??
-  'http://127.0.0.1:4499';
+  (import.meta.env.VITE_WALLET_AUTH_API_URL as string | undefined);
+
+// On a LAN origin (phone opening the console over WiFi) a loopback relay URL
+// would resolve to the phone itself, so the page host is used with the wallet
+// auth port instead.
+const RELAY_URL: string = (() => {
+  const configured = CONFIGURED_RELAY_URL?.replace(/\/+$/, "");
+  if (typeof window === "undefined" || !window.location.hostname) {
+    return configured ?? 'http://127.0.0.1:4499';
+  }
+  const hostname = window.location.hostname;
+  const pageIsLoopback =
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+  if (!configured) return `http://${hostname}:4499`;
+  if (pageIsLoopback) return configured;
+  try {
+    const url = new URL(configured);
+    const targetIsLoopback =
+      url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
+    if (targetIsLoopback) return `http://${hostname}:4499`;
+    return configured;
+  } catch {
+    return `http://${hostname}:4499`;
+  }
+})();
 
 export const LINK_METHODS = [
   'ctzn_getCitizenSigner',

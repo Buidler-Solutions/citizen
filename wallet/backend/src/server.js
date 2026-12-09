@@ -19,11 +19,37 @@ const TOKEN_AUDIENCE = process.env.AUTH_TOKEN_AUDIENCE ?? "citizen-dapps";
 const ALLOWED_NETWORKS = new Set(["mainnet", "futurenet", "testnet", "localnode"]);
 const ALLOWED_ORIGINS = new Set(
   (process.env.AUTH_ALLOWED_ORIGINS
-    ?? "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001")
+    ?? "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:5177,http://127.0.0.1:5177")
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean)
 );
+
+// A locally run dev surface (onboarding, election console) may be opened from a
+// phone over the LAN, where the origin is a private address rather than
+// localhost. Those origins are allowed so the phone can reach the wallet auth
+// backend, while anything public still has to be listed explicitly.
+function isPrivateNetworkHost(hostname) {
+  if (!hostname) return false;
+  const host = hostname.replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((value) => !Number.isInteger(value))) return false;
+  const [a, b] = parts;
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    return isPrivateNetworkHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
 
 const LINK_TTL_MS = Number(process.env.AUTH_LINK_TTL_MS ?? 30 * 60 * 1000);
 const LINK_REQUEST_TTL_MS = Number(process.env.AUTH_LINK_REQUEST_TTL_MS ?? 2 * 60 * 1000);
@@ -180,7 +206,7 @@ function clearExpired() {
 }
 
 function writeJson(res, status, payload, origin = "") {
-  const safeOrigin = ALLOWED_ORIGINS.has(origin) ? origin : "";
+  const safeOrigin = isOriginAllowed(origin) && origin ? origin : "";
   res.writeHead(status, {
     "content-type": "application/json",
     "access-control-allow-origin": safeOrigin || Array.from(ALLOWED_ORIGINS)[0] || "*",
@@ -450,7 +476,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+  if (origin && !isOriginAllowed(origin)) {
     appendAudit("forbidden_origin", { origin, ipAddress });
     writeJson(res, 403, { error: "origin not allowed" }, origin);
     return;
