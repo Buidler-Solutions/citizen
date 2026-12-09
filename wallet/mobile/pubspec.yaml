@@ -36,9 +36,3 @@ flutter:
   assets:
     - assets/pq/citizen_pq_wasm.wasm
     - assets/pq/dek_wrap_hybrid.json
-
-# walletconnect_flutter_v2 2.4.1 pins package_info_plus ^7, which no longer
-# compiles against the current Flutter SDK. The API surface walletconnect uses
-# (PackageInfo.fromPlatform) is unchanged in 10.x, so force the newer build.
-dependency_overrides:
-  package_info_plus: ^8.3.1
