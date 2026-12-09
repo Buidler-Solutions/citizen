@@ -1,3 +1,9 @@
+import {
+  hybridDid,
+  hybridPublicKeyHex,
+  signHybrid,
+  ENTRY_SIGNING_DOMAIN_V2,
+} from './pqsign';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { unlink } from 'fs/promises';
 import { KeyObject, createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from 'crypto';
@@ -473,7 +479,6 @@ export class LeadService {
   ): Promise<Record<string, unknown>> {
     const runtimeNamespace = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_NAMESPACE?.trim() || DEFAULT_RUNTIME_NAMESPACE;
     const runtimeAction = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_ACTION?.trim() || DEFAULT_RUNTIME_ACTION;
-    const runtimeAuthor = process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_AUTHOR?.trim() || DEFAULT_RUNTIME_AUTHOR;
     const objectId = this.deriveRuntimeEnvelopeObjectId(payload.walletPayloadHash);
     const entryId = randomUUID();
     const nowIso = new Date().toISOString();
@@ -496,7 +501,30 @@ export class LeadService {
 
     const runtimeSigningPrivateKeyPem = this.normalizePemValue(runtimeSigningPrivateKeyPemRaw);
     const runtimePrivateKey = this.parseRuntimeSigningPrivateKey(runtimeSigningPrivateKeyPem);
-    const runtimeAuthorPublicKeyHex = this.exportEd25519PublicKeyHex(runtimePrivateKey);
+    const ed25519PublicKeyHex = this.exportEd25519PublicKeyHex(runtimePrivateKey);
+    const runtimeSigningScheme =
+      process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_SIGNING_SCHEME?.trim().toLowerCase() || 'ed25519';
+    if (runtimeSigningScheme !== 'ed25519' && runtimeSigningScheme !== 'hybrid-ed25519-mldsa65') {
+      throw new BadRequestException(
+        'CITIZEN_SIGNED_SUBMISSION_RUNTIME_SIGNING_SCHEME must be ed25519 or hybrid-ed25519-mldsa65.',
+      );
+    }
+    const hybridSigning = runtimeSigningScheme === 'hybrid-ed25519-mldsa65';
+    const mldsaSigningSeedHex =
+      process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_MLDSA_SIGNING_SEED_HEX?.trim();
+    if (hybridSigning && !mldsaSigningSeedHex) {
+      throw new BadRequestException(
+        'CITIZEN_SIGNED_SUBMISSION_RUNTIME_MLDSA_SIGNING_SEED_HEX is required when the relay signs with hybrid-ed25519-mldsa65.',
+      );
+    }
+    const configuredRuntimeAuthor =
+      process.env.CITIZEN_SIGNED_SUBMISSION_RUNTIME_AUTHOR?.trim() || DEFAULT_RUNTIME_AUTHOR;
+    const effectiveRuntimeAuthor = hybridSigning
+      ? await hybridDid(ed25519PublicKeyHex, mldsaSigningSeedHex as string)
+      : configuredRuntimeAuthor;
+    const runtimeAuthorPublicKeyHex = hybridSigning
+      ? await hybridPublicKeyHex(ed25519PublicKeyHex, mldsaSigningSeedHex as string)
+      : ed25519PublicKeyHex;
 
     const runtimeEntryPayload = {
       data_hash: payload.walletPayloadHash,
@@ -543,15 +571,23 @@ export class LeadService {
       action: runtimeAction,
       object_id: objectId,
       payload: runtimeEntryPayload,
-      author: runtimeAuthor,
+      author: effectiveRuntimeAuthor,
       timestamp,
     });
 
-    const runtimeSignature = sign(null, Buffer.from(signingPayload, 'utf8'), runtimePrivateKey).toString('hex');
+    const signingPayloadBytes = Buffer.from(signingPayload, 'utf8');
+    const runtimeSignature = hybridSigning
+      ? await signHybrid(
+          ENTRY_SIGNING_DOMAIN_V2,
+          signingPayloadBytes,
+          (preimage) => sign(null, preimage, runtimePrivateKey),
+          mldsaSigningSeedHex as string,
+        )
+      : sign(null, signingPayloadBytes, runtimePrivateKey).toString('hex');
 
     return {
       envelope_id: randomUUID(),
-      signer: runtimeAuthor,
+      signer: effectiveRuntimeAuthor,
       signature: runtimeSignature,
       submitted_at: nowIso,
       payload: {
@@ -561,7 +597,7 @@ export class LeadService {
         object_id: objectId,
         payload: runtimeEntryPayload,
         ...runtimePrivacy.entryPrivacy,
-        author: runtimeAuthor,
+        author: effectiveRuntimeAuthor,
         signature: runtimeSignature,
         timestamp,
       },
