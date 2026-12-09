@@ -26,11 +26,11 @@ class ActivityScreen extends ConsumerWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('Activity')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 150),
         children: [
           Card(
             child: Padding(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 150),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [

@@ -37,7 +37,7 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
     final wallet = ref.watch(walletProvider).activeWallet;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(24, 24, 24, 150),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -221,7 +221,7 @@ class _ConnectScreenState extends ConsumerState<ConnectScreen> {
           left: 0,
           right: 0,
           child: Container(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 150),
             color: Colors.black54,
             child: const Text(
               'Point your camera at the Citizen Link QR code shown by the dApp',

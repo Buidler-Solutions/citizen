@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/wallet_models.dart';
+import '../../data/services/entry_fetch_service.dart';
 import '../../data/services/entry_prefill.dart';
 import '../../providers/decrypt_provider.dart';
 import '../../providers/wallet_provider.dart';
@@ -65,7 +66,7 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Decrypt')),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 150),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -108,6 +109,12 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
                     ),
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _fetchEntryFromChain,
+                icon: const Icon(Icons.cloud_download),
+                label: const Text('Fetch from chain by entry id'),
               ),
               if (_prefillStatus != null)
                 Padding(
@@ -187,7 +194,7 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
     }
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 150),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -250,6 +257,62 @@ class _DecryptScreenState extends ConsumerState<DecryptScreen> {
       maxLines: maxLines,
       decoration: InputDecoration(labelText: label),
     );
+  }
+
+  Future<void> _fetchEntryFromChain() async {
+    final entryIdController = TextEditingController(text: '');
+    final explorerController = TextEditingController(text: EntryFetchService.defaultExplorerBaseUrl);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Fetch entry from chain'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: entryIdController,
+                decoration: const InputDecoration(labelText: 'Entry ID'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: explorerController,
+                decoration: const InputDecoration(labelText: 'Explorer backend URL'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Fetch'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _prefillStatus = 'Fetching entry from the chain...');
+    try {
+      final json = await EntryFetchService().fetchEntryJson(
+        entryId: entryIdController.text,
+        explorerBaseUrl: explorerController.text,
+      );
+      _rawEntryController.text = json;
+      setState(() => _prefillStatus = 'Entry JSON fetched from the chain.');
+      _loadFieldsFromEntryJson();
+    } on EntryFetchError catch (error) {
+      setState(() => _prefillStatus = error.message);
+    } catch (error) {
+      setState(() => _prefillStatus = 'Fetch failed: $error');
+    } finally {
+      entryIdController.dispose();
+      explorerController.dispose();
+    }
   }
 
   Future<void> _pasteFromClipboard() async {
