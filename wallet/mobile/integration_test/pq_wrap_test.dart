@@ -27,7 +27,7 @@ void main() {
     final service = await PqWrapService.load(wasm.buffer.asUint8List());
 
     final vectors = jsonDecode(
-      File('assets/pq/dek_wrap_hybrid.json').readAsStringSync(),
+      await rootBundle.loadString('assets/pq/dek_wrap_hybrid.json'),
     ) as Map<String, dynamic>;
     final vector = (vectors['vectors'] as List<dynamic>).first
         as Map<String, dynamic>;

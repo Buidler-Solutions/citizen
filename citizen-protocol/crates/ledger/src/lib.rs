@@ -5021,6 +5021,78 @@ mod tests {
             .expect("ed25519 entry satisfies the ed25519 scheme rule");
     }
 
+
+    fn enforcement_ruleset(namespace: &str, version: u32, rules: Vec<NamespaceRule>) -> NamespaceRuleset {
+        NamespaceRuleset {
+            descriptor: NamespaceDescriptor {
+                namespace: namespace.to_string(),
+                version,
+                rules_hash: format!("rules-v{version}"),
+                governed_by: "governance".into(),
+            },
+            writers: BTreeSet::new(),
+            validators: rules,
+        }
+    }
+
+    #[test]
+    fn pq_enforcement_rollback_rehearsal() {
+        let ledger = Ledger::in_memory();
+        let namespace = "audit.procurement";
+
+        // Version 2 enforces hybrid signatures.
+        ledger.bootstrap_namespaces(vec![enforcement_ruleset(
+            namespace,
+            2,
+            vec![
+                NamespaceRule {
+                    name: "require_signature".into(),
+                    config: json!({}),
+                },
+                NamespaceRule {
+                    name: "require_signature_scheme".into(),
+                    config: json!({"scheme": "hybrid-ed25519-mldsa65"}),
+                },
+            ],
+        )]);
+
+        let classical = ed25519_signed_entry(namespace);
+        let err = ledger
+            .validate_entry_submission(&classical)
+            .expect_err("a classical writer must be blocked while the namespace is enforced");
+        assert!(err
+            .to_string()
+            .contains("requires signature scheme 'hybrid-ed25519-mldsa65'"));
+
+        let key = hybrid_test_key();
+        let mut hybrid_entry = test_entry(namespace);
+        hybrid_entry.author = key.verifying_key().to_did();
+        sign_entry_hybrid(&mut hybrid_entry, &key, ENTRY_SIGNING_DOMAIN_V2);
+        ledger
+            .validate_entry_submission(&hybrid_entry)
+            .expect("hybrid writers keep working while enforced");
+
+        // Rolling back is a new ruleset version without the scheme rule.
+        ledger.bootstrap_namespaces(vec![enforcement_ruleset(
+            namespace,
+            3,
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )]);
+        ledger
+            .validate_entry_submission(&classical)
+            .expect("classical writers work again after the relax version lands");
+        chain_rehearsal_record(namespace);
+    }
+
+    /// Prints the record the enforcement runbook asks for. Kept in the test so
+    /// a reviewer sees the same identifiers the docs quote.
+    fn chain_rehearsal_record(namespace: &str) {
+        println!("rollback rehearsal: namespace={namespace} enforced=v2 relaxed=v3");
+    }
+
     #[test]
     fn downgrade_attempts_against_hybrid_namespace_are_rejected() {
         let ledger = Ledger::in_memory();

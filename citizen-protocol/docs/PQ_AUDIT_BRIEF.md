@@ -73,6 +73,26 @@ Every item below is an explicit test the auditor should attempt:
 3. A judgement on the combiner transcript and the domain-separated preimages.
 4. Residual-risk statement suitable for publishing next to the enforcement flip.
 
+## Engagement pack
+
+**Shortlist** (PQ or crypto-adjacent review experience): Trail of Bits, Zellic, Least Authority, NCC Group, Kudelski Security. Ask each for a fixed-scope proposal against this brief rather than an open-ended retainer.
+
+**Statement of work outline**
+
+1. Desk review of this brief plus `docs/POST_QUANTUM.md` (1-2 days).
+2. Manual review of `crates/pqsign`, `crates/pqwrap`, `crates/pq-wasm`, and the scheme dispatch in `crates/crypto` (core).
+3. Attack execution against the nine contract items, reproducing each in the test suite or fuzz targets.
+4. Review of the TypeScript mirrors in `sdk/typescript` and `wallet/browser` for parity drift.
+5. Report with findings, per-crate guarantee statement, and residual-risk paragraph.
+
+**Access and logistics**: source at the `post-quantum` branch, no production credentials required. The reviewer needs only `cargo test --workspace`, `npm run interop:pqkem`, `npm run interop:pqsign`, and `cargo +nightly fuzz run <target>`; all of them run offline once dependencies are fetched. Expect roughly one to two weeks of reviewer time for the scope above.
+
+**What we deliver with the brief**
+
+- This document and the status page.
+- Pinned dependency list from `Cargo.lock` and `sdk/typescript/package.json`.
+- Test vectors, interop scripts, fuzz seeds, and the readiness gate that keeps enforcement off until the review closes.
+
 ## Interim controls until the review closes
 
 - Namespace enforcement stays opt-in through `require_signature_scheme`; no production namespace requires hybrid today.

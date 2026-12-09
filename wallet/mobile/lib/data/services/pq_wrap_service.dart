@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:wasm_run/wasm_run.dart';
 
 /// Raised when the post-quantum WASM module rejects an operation.
@@ -31,6 +32,7 @@ class PqWrapService {
   static const int _outputCapacity = 512;
 
   static Future<PqWrapService> load(Uint8List wasmBytes) async {
+    await _ensureRuntime();
     final module = await compileWasmModule(wasmBytes);
     final instance = await module.builder().build();
     final memory = instance.getMemory('memory');
@@ -38,6 +40,19 @@ class PqWrapService {
       throw StateError('citizen-pq-wasm has no memory export');
     }
     return PqWrapService._(instance, memory);
+  }
+
+  /// Loads the WASM runtime on device. Desktop tests resolve it from the
+  /// package tool directory, so this is a no-op there.
+  static Future<void> _ensureRuntime() async {
+    if (WasmRunLibrary.isReachable()) {
+      return;
+    }
+    await WasmRunLibrary.setUp(
+      override: false,
+      isFlutter: true,
+      loadAsset: rootBundle.load,
+    );
   }
 
   /// Unwraps a `x25519-mlkem768-hkdfsha256-xchacha20poly1305` wrap and returns

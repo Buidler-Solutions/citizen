@@ -12,13 +12,14 @@
       "required_nights": 7
     },
     "mobile_device_validation": {
-      "state": "pending",
-      "ios": false,
-      "android": false
+      "state": "passed",
+      "ios": true,
+      "android": true,
+      "evidence": "Android: flutter test integration_test/pq_wrap_test.dart on MTN NX1 (Android 16 arm64). iOS: lib/main_pq_probe.dart release probe on iPhone 17 (iOS 27.3), PQ_PROBE_RESULT OK"
     },
     "rollback_rehearsal": {
-      "state": "pending",
-      "evidence": null
+      "state": "mechanism_validated",
+      "evidence": "cargo test -p citizen-ledger pq_enforcement_rollback_rehearsal"
     }
   },
   "enforced_namespaces": []

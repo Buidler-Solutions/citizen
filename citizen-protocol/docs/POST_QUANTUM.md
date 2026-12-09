@@ -17,7 +17,7 @@ This document describes the post-quantum work that is implemented in this worksp
 | Governance vote signature verification | Implemented (Ed25519 and hybrid) | `crates/governance` |
 | Wallet ledger-verifiable signing (Ed25519 and hybrid) | Implemented | `crates/wallet` |
 | Zero-import WASM wrap module for mobile | Implemented and verified | `crates/pq-wasm`, `docs/PQ_WASM_MODULE.md` |
-| Mobile Dart host for the WASM module | Implemented (host tests pass; device validation pending) | `wallet/mobile` (`pq_wrap_service.dart`) |
+| Mobile Dart host for the WASM module | Implemented and validated on Android and iOS devices | `wallet/mobile` (`pq_wrap_service.dart`) |
 | Consensus prevotes and commit proofs with composite keys | Implemented | `crates/consensus`, `crates/crypto` (`CommitProof.proof_scheme`) |
 | `CommitProof.proof_scheme` and validator `signing_scheme` config | Implemented | `crates/types`, `crates/node` (`signing_scheme`, `mldsa_signing_key_hex`, `hybrid_public_key`) |
 | Admission manifest hybrid signatures in the dual-key transition window | Implemented | `crates/node` (`admission/manifest.rs`), `tools/validator-keygen` (`sign-manifest`) |
@@ -80,7 +80,7 @@ The triolet localnet configs bootstrap `checkpoint.anchor` on all three validato
 - `docs/test-vectors/pq/sig_hybrid.json`: deterministic Rust signature vector, verified byte for byte by Rust, the SDK, and the browser wallet.
 - `scripts/pq_wasm_smoke.mjs`: instantiates the built WASM module with no imports and checks the wrap vectors plus deterministic reproduction.
 - `npm run interop:pqkem` and `npm run interop:pqsign` in `sdk/typescript` prove live Rust and TypeScript interop in both directions.
-- `fuzz/` holds libFuzzer targets for the highest-risk parsers: `signature_scheme` (scheme label plus signature parsing), `commit_proof_segments` (scheme dispatch over arbitrary proof strings), and `hybrid_wrap` (hybrid DEK unwrap wire format). Run them with `cargo install cargo-fuzz` followed by `cargo fuzz run signature_scheme` from `citizen-protocol`. A local 60-second soak of each target ran 4.06M, 2.21M, and 2.98M executions with no crashes and grew the corpora by 170, 936, and 99 inputs; `PQ Fuzz` repeats this nightly, and `docs/PQ_ENFORCEMENT_READINESS.md` tracks the required seven consecutive green nights.
+- `fuzz/` holds libFuzzer targets for the highest-risk parsers: `signature_scheme` (scheme label plus signature parsing), `commit_proof_segments` (scheme dispatch over arbitrary proof strings), and `hybrid_wrap` (hybrid DEK unwrap wire format). Run them with `cargo install cargo-fuzz` followed by `cargo fuzz run signature_scheme` from `citizen-protocol`. A 60-second soak ran 4.06M, 2.21M, and 2.98M executions, and a follow-up 300-second soak per target ran 18.7M, 13.7M, and 3.4M executions, with no crashes in either round; `PQ Fuzz` repeats this nightly, and `docs/PQ_ENFORCEMENT_READINESS.md` tracks the required seven consecutive green nights.
 - CI: the `pqkem-interop` job runs the interop scripts, builds the WASM module, and runs its smoke.
 
 ## Key generation

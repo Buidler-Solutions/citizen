@@ -89,6 +89,19 @@ wrap context is rejected. The same vector runs on real hardware through the inte
 flutter test integration_test/pq_wrap_test.dart -d <device-id>
 ```
 
+Some devices cannot be reached by Flutter's VM service, which makes `flutter test` time out after install.
+For those, `lib/main_pq_probe.dart` is a headless entrypoint that runs the same vector in a release build and
+records the verdict inside the app container, where it can be copied off with `devicectl`:
+
+```bash
+flutter build ios --release -t lib/main_pq_probe.dart
+xcrun devicectl device install app --device <udid> build/ios/iphoneos/Runner.app
+xcrun devicectl device process launch --device <udid> --terminate-existing com.greenarmor.citizenWalletMobile
+xcrun devicectl device copy from --device <udid> --domain-type appDataContainer \
+  --domain-identifier com.greenarmor.citizenWalletMobile \
+  --source tmp/pq_probe_result.txt --destination /tmp/pq_probe_result.txt
+```
+
 Record the iOS and Android results in `citizen-protocol/docs/PQ_ENFORCEMENT_READINESS.md`;
 device validation is one of the gates for turning on hybrid-only namespaces.
 

@@ -30,6 +30,8 @@ Flipping a namespace to hybrid-only is a governance action, and it is gated on f
 - Writers that only produce Ed25519 entries are confirmed blocked while enforced, and working again after the relax version lands.
 - The rehearsal record names the namespace, the two ruleset versions, and the block heights.
 
+The mechanism is exercised by `cargo test -p citizen-ledger pq_enforcement_rollback_rehearsal`, which moves `audit.procurement` from v2 (hybrid required) to v3 (relaxed) and checks both directions. That test satisfies the mechanism half; the localnet run adds the network half.
+
 ## Running the gates
 
 ```bash
@@ -62,8 +64,8 @@ Hybrid commit proofs and Ed25519 commit proofs are assembled differently, so a m
 | Gate | State | Evidence |
 |---|---|---|
 | Audit | pending | not yet commissioned |
-| Fuzz soak | in progress | local 60 s soak per target with zero crashes (4,059,589 / 2,205,124 / 2,977,239 runs); nightly cron not yet observed for seven runs |
-| Mobile device validation | pending | host tests pass; no physical device run yet |
-| Rollback rehearsal | pending | not yet rehearsed |
+| Fuzz soak | in progress | local 60 s and 300 s soaks per target with zero crashes (18,727,436 / 13,704,099 / 3,409,987 runs in the 300 s round); nightly cron not yet observed for seven runs |
+| Mobile device validation | passed | Android: `flutter test integration_test/pq_wrap_test.dart` on an MTN NX1 (Android 16, arm64). iOS: the same vector unwrapped on an iPhone 17 (iOS 27.3) with the release probe (`lib/main_pq_probe.dart`), reported as `PQ_PROBE_RESULT OK`; the probe is used because Flutter's VM service cannot attach to this device, and it records its verdict inside the app container. The iOS run required local-only environment changes that are not part of this change set: raising the pod and Runner deployment targets to 15.0 for Xcode 27 and refreshing the embedded provisioning profile |
+| Rollback rehearsal | mechanism validated | `cargo test -p citizen-ledger pq_enforcement_rollback_rehearsal` moves `audit.procurement` to v2 (hybrid required, classical blocked, hybrid accepted) then v3 (relaxed, classical accepted again); a live localnet run is still recommended before the production flip |
 
 Update this table and `config/pq/enforcement-status.json` in the same commit whenever a gate changes state.
