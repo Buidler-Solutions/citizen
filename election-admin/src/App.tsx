@@ -10,6 +10,7 @@ import {
 } from "./citizenLink";
 import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
 import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
+import { hasWebCrypto, randomUuid } from "./uuid";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -508,7 +509,7 @@ export default function App() {
     objectId: string,
     payload: Record<string, any>,
   ) => ({
-    entry_id: crypto.randomUUID(),
+    entry_id: randomUuid(),
     namespace: "civic.election",
     action,
     object_id: objectId,
@@ -517,7 +518,7 @@ export default function App() {
     timestamp: Math.floor(Date.now() / 1000),
     privacy_flag: true,
     privacy_mode: "passphrase",
-    payload_commitment: crypto.randomUUID(),
+    payload_commitment: randomUuid(),
   });
 
   // ── Submit election ──────────────────────────────────────────
@@ -648,7 +649,7 @@ export default function App() {
     }
 
     const entry = {
-      entry_id: crypto.randomUUID(),
+      entry_id: randomUuid(),
       namespace: "civic.registry",
       action: "REGISTER_VOTER",
       object_id: voterDid.trim(),
@@ -694,7 +695,7 @@ export default function App() {
     setSuccess(null);
     setRevokingVoterDid(did);
     const entry = {
-      entry_id: crypto.randomUUID(),
+      entry_id: randomUuid(),
       namespace: "civic.registry",
       action: "REVOKE_VOTER",
       object_id: did,
@@ -747,7 +748,7 @@ export default function App() {
         localStorage.setItem(KYC_KEY_STORAGE, JSON.stringify(keys));
       }
       const entry = {
-        entry_id: crypto.randomUUID(),
+        entry_id: randomUuid(),
         namespace: "civic.admin",
         action: "SET_KYC_PUBLIC_KEY",
         object_id: "kyc-encryption-key",
@@ -884,7 +885,7 @@ export default function App() {
     setError(null);
     setSuccess(null);
     setApprovingDid(did);
-    const entryId = crypto.randomUUID();
+    const entryId = randomUuid();
     const payload: Record<string, unknown> = {
       jurisdiction_path: jurisdictionPath.split("/").map((s) => s.trim()).filter(Boolean),
       // The registrar-issued person reference is what makes one verified
@@ -946,7 +947,7 @@ export default function App() {
     setError(null);
     setSuccess(null);
     const entry = {
-      entry_id: crypto.randomUUID(),
+      entry_id: randomUuid(),
       namespace: "identity.kyc",
       action: "REVOKE_KYC",
       object_id: did,
@@ -1255,6 +1256,17 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {!hasWebCrypto() && (
+        <div className="banner banner-error">
+          <strong>This origin has no WebCrypto.</strong> Browsers only expose it on
+          loopback or HTTPS, so a plain-HTTP LAN address cannot set up KYC keys,
+          decrypt ballots, or derive person references. Open the console at{" "}
+          <code className="mono">http://localhost:{typeof window !== "undefined" ? window.location.port : ""}</code>{" "}
+          on this machine; the phone only scans the QR code, it does not need the
+          console.
+        </div>
+      )}
 
       {error && (
         <div className="banner banner-error">
