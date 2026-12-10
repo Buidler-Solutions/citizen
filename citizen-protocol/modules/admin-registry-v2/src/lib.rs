@@ -25,30 +25,47 @@ struct AdminRecord {
     scope: String,
     assigned_by: String,
     revoked: bool,
-    /// Composite `ed25519 || ML-DSA-65` key. When present, every admin action
-    /// from this DID must be signed hybrid; records written before this field
-    /// existed deserialize with an empty value and keep the classical rule.
+    /// SHA-256 of the admin composite `ed25519 || ML-DSA-65` key, hex encoded.
+    /// The key itself is 3968 characters, which does not fit the contract state
+    /// read budget, so the registry commits to it and requires the admin to
+    /// present the key with every action. Empty means the classical rule.
     #[serde(default)]
-    hybrid_public_key_hex: String,
+    hybrid_public_key_commitment: String,
+}
+
+fn hybrid_key_commitment(hybrid_public_key_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex_encode(Sha256::digest(hybrid_public_key_hex.as_bytes()).as_slice())
 }
 
 /// Requires the strongest signature the caller has on file: hybrid when the
-/// record holds a composite key, classical otherwise.
+/// record holds a commitment to a composite key, classical otherwise.
+///
+/// The caller has to present the composite key because the record only stores
+/// its hash; the host binds that key's Ed25519 half to the DID and verifies
+/// both signature halves, so a forger cannot substitute its own ML-DSA key.
 fn require_admin_signature(
     ctx: &Context,
     record: &AdminRecord,
     message: &str,
     signature: &str,
+    supplied_hybrid_key: &str,
 ) -> Result<()> {
-    if record.hybrid_public_key_hex.is_empty() {
+    if record.hybrid_public_key_commitment.is_empty() {
         ctx.require_signature(&record.did, message, signature)
     } else {
-        ctx.require_hybrid_signature(
-            &record.did,
-            message,
-            signature,
-            &record.hybrid_public_key_hex,
-        )
+        let supplied = supplied_hybrid_key.trim().to_lowercase();
+        if supplied.is_empty() {
+            return Err(ContractError::Unauthorized(
+                "this admin requires a hybrid signature; present admin_hybrid_public_key".into(),
+            ));
+        }
+        if hybrid_key_commitment(&supplied) != record.hybrid_public_key_commitment {
+            return Err(ContractError::Unauthorized(
+                "admin_hybrid_public_key does not match the enrolled commitment".into(),
+            ));
+        }
+        ctx.require_hybrid_signature(&record.did, message, signature, &supplied)
     }
 }
 
@@ -75,6 +92,11 @@ mod contract {
             .param_or("bootstrap_hybrid_public_key", String::new())
             .trim()
             .to_lowercase();
+        let bootstrap_commitment = if bootstrap_hybrid_public_key.is_empty() {
+            String::new()
+        } else {
+            hybrid_key_commitment(&bootstrap_hybrid_public_key)
+        };
 
         let storage = ctx.storage();
 
@@ -94,7 +116,7 @@ mod contract {
             scope: scope.clone(),
             assigned_by: "governance".into(),
             revoked: false,
-            hybrid_public_key_hex: bootstrap_hybrid_public_key,
+            hybrid_public_key_commitment: bootstrap_commitment,
         })?;
 
         storage.set_str("config:initialized", "1")?;
@@ -122,6 +144,15 @@ mod contract {
             .param_or("target_hybrid_public_key", String::new())
             .trim()
             .to_lowercase();
+        let caller_hybrid_public_key: String = ctx
+            .param_or("admin_hybrid_public_key", String::new())
+            .trim()
+            .to_lowercase();
+        let target_commitment = if target_hybrid_public_key.is_empty() {
+            String::new()
+        } else {
+            hybrid_key_commitment(&target_hybrid_public_key)
+        };
 
         let storage = ctx.storage();
         let admins = storage.map::<String, AdminRecord>("admin");
@@ -134,7 +165,13 @@ mod contract {
 
         // Signature verification
         let message = format!("assign_admin:{target_did}:{role}:{scope}");
-        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
+        require_admin_signature(
+            &ctx,
+            &caller,
+            &message,
+            &admin_sig,
+            &caller_hybrid_public_key,
+        )?;
 
         // Write
         admins.save(&target_did, &AdminRecord {
@@ -143,7 +180,7 @@ mod contract {
             scope: scope.clone(),
             assigned_by: admin_did.clone(),
             revoked: false,
-            hybrid_public_key_hex: target_hybrid_public_key,
+            hybrid_public_key_commitment: target_commitment,
         })?;
 
         // Update admin list
@@ -172,6 +209,10 @@ mod contract {
         let admin_did: String = ctx.param("admin_did")?;
         let admin_sig: String = ctx.param("admin_sig")?;
         let target_did: String = ctx.param("target_did")?;
+        let caller_hybrid_public_key: String = ctx
+            .param_or("admin_hybrid_public_key", String::new())
+            .trim()
+            .to_lowercase();
 
         let storage = ctx.storage();
         let admins = storage.map::<String, AdminRecord>("admin");
@@ -184,7 +225,13 @@ mod contract {
 
         // Signature
         let message = format!("revoke_admin:{target_did}");
-        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
+        require_admin_signature(
+            &ctx,
+            &caller,
+            &message,
+            &admin_sig,
+            &caller_hybrid_public_key,
+        )?;
 
         // Update record
         let mut target: AdminRecord = admins
@@ -203,6 +250,10 @@ mod contract {
         let admin_did: String = ctx.param("admin_did")?;
         let admin_sig: String = ctx.param("admin_sig")?;
         let public_key: String = ctx.param("public_key")?;
+        let caller_hybrid_public_key: String = ctx
+            .param_or("admin_hybrid_public_key", String::new())
+            .trim()
+            .to_lowercase();
 
         let storage = ctx.storage();
         let admins = storage.map::<String, AdminRecord>("admin");
@@ -215,7 +266,13 @@ mod contract {
 
         // Signature
         let message = format!("set_kyc_key:{public_key}");
-        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
+        require_admin_signature(
+            &ctx,
+            &caller,
+            &message,
+            &admin_sig,
+            &caller_hybrid_public_key,
+        )?;
 
         storage.set_str("kyc_key", &public_key)?;
 

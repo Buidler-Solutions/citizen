@@ -568,6 +568,7 @@ export default function App() {
         target_did: newAdminDid,
         role: newAdminRole,
         scope: newAdminScope,
+        ...(walletHybridKey ? { admin_hybrid_public_key: walletHybridKey } : {}),
         ...(newAdminHybridKey.trim()
           ? { target_hybrid_public_key: newAdminHybridKey.trim().toLowerCase() }
           : {}),
@@ -600,6 +601,7 @@ export default function App() {
         admin_did: walletDid,
         admin_sig: sigHex,
         target_did: targetDid,
+        ...(walletHybridKey ? { admin_hybrid_public_key: walletHybridKey } : {}),
       });
       const result = data?.result ?? data;
       if (result?.ok) {

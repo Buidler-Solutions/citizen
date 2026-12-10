@@ -138,6 +138,13 @@ Audit events written to `data/wallet-auth-audit.log`:
   against someone else's identity. The classical host path still refuses hybrid
   signatures, which keeps the two rules separate.
 
+  Contract state values are read through a 1 KiB buffer and the SDK bump
+  allocator caps a module at 64 KiB, so the registry stores the SHA-256 of the
+  admin key rather than the key itself. Every admin action therefore presents
+  `admin_hybrid_public_key`; the contract hashes it, compares the commitment,
+  and only then verifies the signature. Without that commitment a quantum
+  attacker could forge the Ed25519 half and bring its own ML-DSA key.
+
 ### Onboarding site
 
 - Takes the hybrid key from the transport (Citizen Link session) or from the

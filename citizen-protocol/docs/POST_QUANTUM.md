@@ -42,7 +42,7 @@ What this is not: the implementations are not FIPS 140-3 or CAVP-validated modul
 | Mobile wallet hybrid login key and ML-DSA-65 signing over the zero-import WASM module | Implemented and validated on device | `wallet/mobile` (`pq_wrap_service.dart`, `crypto_service.dart`), `crates/pq-wasm` (`pq_hybrid_public_key`, `pq_hybrid_sign`) |
 | Browser extension hybrid login key, published with `ctzn_getCitizenSigner` and used by `ctzn_signAuthChallenge` | Implemented | `wallet/browser` (`src/loginIdentity.ts`, `src/background.ts`) |
 | Onboarding site hybrid negotiation with explicit classical fallback reasons | Implemented | `landing-page/frontend` (`components/WalletOnboardingLogin.tsx`) |
-| Hybrid contract signatures for admin actions (`host_verify_signature_with_key`, composite key per admin record) | Implemented | `crates/execution`, `crates/ledger`, `crates/contract-sdk`, `modules/admin-registry-v2` |
+| Hybrid contract signatures for admin actions (`host_verify_signature_with_key`, key commitment per admin record, key presented per action) | Implemented and verified on a running node | `crates/execution`, `crates/ledger`, `crates/contract-sdk`, `modules/admin-registry-v2` |
 | Admin console signs admin actions with the hybrid scheme over `citizen.contract.v1` | Implemented | `election-admin` (`src/App.tsx`) |
 
 ## Login (wallet connect) migration

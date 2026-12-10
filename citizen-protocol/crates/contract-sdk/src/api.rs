@@ -65,9 +65,15 @@ pub fn store_state(key: &str, value: &str) -> bool {
     }
 }
 
+/// Maximum size of a contract state value read in a single call.
+///
+/// The SDK bump allocator caps total allocations at 64 KiB, so state reads must
+/// stay small: store a commitment instead of a multi-kilobyte key.
+pub const MAX_STATE_VALUE_BYTES: usize = 1024;
+
 /// Load a value from contract state by key. Returns `None` if not found.
 pub fn load_state(key: &str) -> Option<String> {
-    let mut buf: [u8; 1024] = [0; 1024];
+    let mut buf = [0u8; MAX_STATE_VALUE_BYTES];
     let packed = unsafe {
         host_load_state(
             key.as_ptr(), key.len() as u32,
