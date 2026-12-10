@@ -4,13 +4,16 @@ import { generateElectionKeyPair, importElectionPrivateKey, decryptBallot } from
 import {
   createLinkSession,
   disconnectLinkSession,
+  fetchLinkAccount,
   linkRequest,
   waitForLinkSession,
+  walletAuthBaseUrl,
   type CitizenLinkSession,
 } from "./citizenLink";
 import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCrypto";
 import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
 import { hasWebCrypto, randomUuid } from "./uuid";
+import { authenticateWithWallet, normalizeSignerPublicKey, type LoginScheme } from "./walletLogin";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -85,6 +88,8 @@ type AuthState = "disconnected" | "connecting" | "checking" | "authorized" | "de
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>("disconnected");
   const [walletDid, setWalletDid] = useState<string>("");
+  const [loginScheme, setLoginScheme] = useState<LoginScheme | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -143,6 +148,42 @@ export default function App() {
 
   // ── Wallet connection + admin verification ───────────────────
 
+  const loginWithRelay = useCallback(
+    async (params: {
+      did: string;
+      verifyingKey: string;
+      loginPublicKeyHex?: string | null;
+      loginPublicKeyUnavailable?: string | null;
+      signChallenge: (message: string, scheme: LoginScheme) => Promise<string>;
+    }) => {
+      setLoginNotice(null);
+      try {
+        const result = await authenticateWithWallet({
+          relayBaseUrl: walletAuthBaseUrl(),
+          domain: window.location.host,
+          uri: `${window.location.origin}/admin`,
+          signerDid: params.did,
+          verifyingKey: params.verifyingKey,
+          loginPublicKeyHex: params.loginPublicKeyHex,
+          loginPublicKeyUnavailable: params.loginPublicKeyUnavailable,
+          signChallenge: params.signChallenge,
+        });
+        setLoginScheme(result.scheme);
+        if (result.classicalReason) {
+          setLoginNotice(`Classical signature: ${result.classicalReason}.`);
+        }
+        return result;
+      } catch (err) {
+        setLoginScheme(null);
+        setLoginNotice(
+          `Wallet auth relay login failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return null;
+      }
+    },
+    [],
+  );
+
   const connectWallet = useCallback(async () => {
     setAuthState("connecting");
     setError(null);
@@ -186,11 +227,33 @@ export default function App() {
         },
       };
       await authorizeDid(did);
+
+      const verifyingKey = normalizeSignerPublicKey(
+        (signer as { verifyingKey?: string; verifyingKeyHex?: string }).verifyingKey
+          ?? (signer as { verifyingKeyHex?: string }).verifyingKeyHex,
+      );
+      if (verifyingKey) {
+        await loginWithRelay({
+          did,
+          verifyingKey,
+          loginPublicKeyHex:
+            (signer as { loginPublicKeyHex?: string | null }).loginPublicKeyHex ?? null,
+          signChallenge: async (message, scheme) => {
+            const activeProvider = (window as any).ctzn ?? (window as any).citizen;
+            if (!activeProvider) throw new Error("Wallet extension disconnected.");
+            const result = await activeProvider.request({
+              method: "ctzn_signAuthChallenge",
+              params: [{ message, scheme }],
+            });
+            return typeof result?.signature === "string" ? result.signature : "";
+          },
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect wallet.");
       setAuthState("disconnected");
     }
-  }, []);
+  }, [loginWithRelay]);
 
   const authorizeDid = useCallback(async (did: string) => {
     setWalletDid(did);
@@ -234,10 +297,12 @@ export default function App() {
       setMobileQr(qr);
       setMobileUri(session.pairingUrl);
       await waitForLinkSession(session, 180_000);
+      const linkAccount = await fetchLinkAccount(session);
       const signer = (await linkRequest(session, "ctzn_getCitizenSigner", [])) as {
         did?: string;
         signer?: string;
         address?: string;
+        verifyingKey?: string;
       } | null;
       const did = signer?.did ?? signer?.signer ?? signer?.address;
       if (!did) throw new Error("Mobile wallet returned no signer DID.");
@@ -260,6 +325,22 @@ export default function App() {
       setMobileQr(null);
       setMobileUri(null);
       await authorizeDid(did);
+
+      const verifyingKey = normalizeSignerPublicKey(signer?.verifyingKey);
+      if (verifyingKey) {
+        await loginWithRelay({
+          did,
+          verifyingKey,
+          loginPublicKeyHex: linkAccount?.loginPublicKeyHex ?? null,
+          loginPublicKeyUnavailable: linkAccount?.loginPublicKeyUnavailable ?? null,
+          signChallenge: async (message, scheme) => {
+            const result = (await linkRequest(activeSession, "ctzn_signAuthChallenge", [
+              { message, scheme },
+            ])) as { signature?: unknown } | null;
+            return typeof result?.signature === "string" ? result.signature : "";
+          },
+        });
+      }
     } catch (err) {
       if (session) await disconnectLinkSession(session);
       mobileSessionRef.current = null;
@@ -1214,6 +1295,16 @@ export default function App() {
           <div className="admin-info">
             <span className="status-badge open">ADMIN</span>
             <span className="admin-role">{adminStatus?.role}</span>
+            <span
+              className={`status-badge ${loginScheme === "citizen_hybrid_ed25519_mldsa65" ? "open" : "closed"}`}
+              title={loginNotice ?? "Login signature scheme reported by the wallet auth relay"}
+            >
+              {loginScheme === "citizen_hybrid_ed25519_mldsa65"
+                ? "PQ LOGIN"
+                : loginScheme === null
+                  ? "NO RELAY LOGIN"
+                  : "CLASSICAL LOGIN"}
+            </span>
             <span className="admin-did mono">{walletDid}</span>
           </div>
           <div className="view-toggle">

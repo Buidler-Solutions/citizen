@@ -15,7 +15,13 @@ type LinkCreateResponse = {
 
 type LinkStatusResponse = {
   status: 'waiting' | 'active' | 'disconnected';
-  account?: { address: string; did: string } | null;
+  account?: {
+    address: string;
+    did: string;
+    publicKey?: string;
+    loginPublicKeyHex?: string | null;
+    loginPublicKeyUnavailable?: string | null;
+  } | null;
 };
 
 type LinkRequestResult = {
@@ -59,6 +65,36 @@ const RELAY_URL: string = (() => {
     return `http://${hostname}:4499`;
   }
 })();
+
+export function walletAuthBaseUrl(): string {
+  return RELAY_URL;
+}
+
+/**
+ * Returns the account the wallet published for this pairing. The hybrid login
+ * public key is present only when the wallet can sign post-quantum logins.
+ */
+export async function fetchLinkAccount(session: CitizenLinkSession): Promise<{
+  address: string;
+  did: string;
+  publicKey?: string;
+  loginPublicKeyHex: string | null;
+  loginPublicKeyUnavailable: string | null;
+} | null> {
+  const response = await fetch(`${session.baseUrl}/link/sessions/${session.sessionId}`, {
+    headers: { authorization: `Bearer ${session.dappToken}` },
+  });
+  if (!response.ok) return null;
+  const body = (await response.json()) as LinkStatusResponse;
+  if (!body.account) return null;
+  return {
+    address: body.account.address,
+    did: body.account.did,
+    publicKey: body.account.publicKey,
+    loginPublicKeyHex: body.account.loginPublicKeyHex ?? null,
+    loginPublicKeyUnavailable: body.account.loginPublicKeyUnavailable ?? null,
+  };
+}
 
 export const LINK_METHODS = [
   'ctzn_getCitizenSigner',

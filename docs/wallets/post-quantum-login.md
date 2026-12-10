@@ -117,6 +117,17 @@ Audit events written to `data/wallet-auth-audit.log`:
 - `ctzn_signAuthChallenge` accepts `[{ message, scheme }]` and answers with the
   labelled hybrid signature; `[message]` still returns an Ed25519 signature.
 
+### Election admin console
+
+- After the admin check, the console logs into the relay with the strongest
+  scheme the wallet offers and shows the result as a header badge: `PQ LOGIN`,
+  `CLASSICAL LOGIN` (hover for the reason), or `NO RELAY LOGIN` when the relay
+  was unreachable.
+- Link pairings read `account.loginPublicKeyHex` from the session; extension
+  connections read it from `ctzn_getCitizenSigner`.
+- Admin contract signatures (`assign_admin`, `revoke_admin`) remain Ed25519,
+  because the admin registry verifies a single classical signature.
+
 ### Onboarding site
 
 - Takes the hybrid key from the transport (Citizen Link session) or from the
