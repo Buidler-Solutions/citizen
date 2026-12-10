@@ -1206,6 +1206,7 @@ async function createSignedCitizenResult(envelope: DappSigningRequestEnvelope): 
 async function createAuthChallengeSignatureResult(
   message: string,
   scheme?: string,
+  domain?: string,
 ): Promise<WalletResponse> {
   const activeWalletRecord = await getActiveWalletRecord();
   if (!activeWalletRecord) {
@@ -1215,7 +1216,7 @@ async function createAuthChallengeSignatureResult(
   if (scheme === HYBRID_LOGIN_SCHEME) {
     // Post-quantum login: Ed25519 and ML-DSA-65 over the same preimage.
     const secret = await resolveProtocolSecretForWallet(activeWalletRecord);
-    const hybrid = signHybridLogin(secret, message);
+    const hybrid = signHybridLogin(secret, message, domain);
     return {
       ok: true,
       result: {
@@ -2773,14 +2774,15 @@ async function handleWalletRequest(
       const [rawParams] = request.params ?? [];
       const params =
         rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
-          ? (rawParams as { message?: unknown; scheme?: unknown })
+          ? (rawParams as { message?: unknown; scheme?: unknown; domain?: unknown })
           : null;
       const message = params ? params.message : rawParams;
       if (typeof message !== 'string' || message.trim().length === 0) {
         return walletError('ERR_MALFORMED_REQUEST', 'ctzn_signAuthChallenge requires a non-empty challenge message.');
       }
       const scheme = typeof params?.scheme === 'string' ? params.scheme : undefined;
-      return createAuthChallengeSignatureResult(message, scheme);
+      const domain = typeof params?.domain === 'string' ? params.domain.trim() : undefined;
+      return createAuthChallengeSignatureResult(message, scheme, domain || undefined);
     }
     case 'wallet_decryptOwnedTransactionCiphertext': {
       if (!isUiRequest) {

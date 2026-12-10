@@ -11,6 +11,7 @@ const ALLOWED_HOST_FUNCTIONS: &[&str] = &[
     "host_read_namespace_entry",
     "host_write_namespace_entry",
     "host_verify_signature",
+    "host_verify_signature_with_key",
     "host_check_governance_approval",
     "host_verify_signature_batch",
     "host_current_block_height",
@@ -297,6 +298,35 @@ impl ExecutionEngine {
                         .data()
                         .host
                         .verify_signature(&did, &msg, &sig)
+                        .unwrap_or(false);
+                    if valid { 1 } else { 0 }
+                },
+            )
+            .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
+
+        // host_verify_signature_with_key(did, msg, sig, hybrid_public_key) -> u32
+        linker
+            .func_wrap(
+                MODULE_CATEGORY,
+                "host_verify_signature_with_key",
+                |mut caller: wasmtime::Caller<'_, StoreState>,
+                 did_ptr: u32,
+                 did_len: u32,
+                 msg_ptr: u32,
+                 msg_len: u32,
+                 sig_ptr: u32,
+                 sig_len: u32,
+                 key_ptr: u32,
+                 key_len: u32|
+                 -> u32 {
+                    let did = read_wasm_str(&mut caller, did_ptr, did_len);
+                    let msg = read_wasm_str(&mut caller, msg_ptr, msg_len);
+                    let sig = read_wasm_str(&mut caller, sig_ptr, sig_len);
+                    let key = read_wasm_str(&mut caller, key_ptr, key_len);
+                    let valid = caller
+                        .data()
+                        .host
+                        .verify_signature_with_key(&did, &msg, &sig, &key)
                         .unwrap_or(false);
                     if valid { 1 } else { 0 }
                 },

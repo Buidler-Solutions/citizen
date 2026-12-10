@@ -26,6 +26,12 @@ extern "C" {
         msg_ptr: *const u8, msg_len: u32,
         sig_ptr: *const u8, sig_len: u32,
     ) -> u32;
+    fn host_verify_signature_with_key(
+        did_ptr: *const u8, did_len: u32,
+        msg_ptr: *const u8, msg_len: u32,
+        sig_ptr: *const u8, sig_len: u32,
+        key_ptr: *const u8, key_len: u32,
+    ) -> u32;
     fn host_check_governance_approval(
         pid_ptr: *const u8, pid_len: u32,
     ) -> u32;
@@ -91,6 +97,37 @@ pub fn verify_signature(signer_did: &str, message_hex: &str, signature_hex: &str
             signer_did.as_ptr(), signer_did.len() as u32,
             message_hex.as_ptr(), message_hex.len() as u32,
             signature_hex.as_ptr(), signature_hex.len() as u32,
+        ) == 1
+    }
+}
+
+/// Signing domain for hybrid contract signatures. The wallet must sign the
+/// admin message with this domain so a signature over an admin action cannot be
+/// replayed as a login or a ledger entry.
+pub const CONTRACT_HYBRID_SIGNING_DOMAIN: &str = "citizen.contract.v1";
+
+/// Verify a hybrid (Ed25519 + ML-DSA-65) signature on-chain.
+///
+/// - `signer_did`: the DID of the purported signer
+/// - `message_hex`: hex-encoded message bytes
+/// - `signature_hex`: the labelled hybrid signature, for example
+///   `hybrid-ed25519-mldsa65:...`
+/// - `hybrid_public_key_hex`: the composite public key, `ed25519 || ML-DSA-65`
+///
+/// The host rejects the signature unless the Ed25519 half of the key is the one
+/// the DID names, so a caller cannot substitute its own post-quantum key.
+pub fn verify_signature_with_key(
+    signer_did: &str,
+    message_hex: &str,
+    signature_hex: &str,
+    hybrid_public_key_hex: &str,
+) -> bool {
+    unsafe {
+        host_verify_signature_with_key(
+            signer_did.as_ptr(), signer_did.len() as u32,
+            message_hex.as_ptr(), message_hex.len() as u32,
+            signature_hex.as_ptr(), signature_hex.len() as u32,
+            hybrid_public_key_hex.as_ptr(), hybrid_public_key_hex.len() as u32,
         ) == 1
     }
 }

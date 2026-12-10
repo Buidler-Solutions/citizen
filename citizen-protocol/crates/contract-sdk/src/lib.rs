@@ -51,10 +51,11 @@ pub mod storage;
 pub mod context;
 pub mod response;
 
-pub use api::{store_state, load_state, verify_signature, check_governance,
-              current_block_height, log_str, read_namespace_entry,
-              write_namespace_entry, verify_signature_batch, call_module,
-              hex_encode};
+pub use api::{store_state, load_state, verify_signature,
+              verify_signature_with_key, CONTRACT_HYBRID_SIGNING_DOMAIN,
+              check_governance, current_block_height, log_str,
+              read_namespace_entry, write_namespace_entry,
+              verify_signature_batch, call_module, hex_encode};
 pub use storage::{Storage, Item, Map};
 pub use context::Context;
 pub use response::Response;
@@ -232,7 +233,8 @@ macro_rules! entrypoint {
 pub mod prelude {
     pub use crate::{
         ContractError, Result, Context, Response, Storage, Item, Map,
-        store_state, load_state, verify_signature, check_governance,
+        store_state, load_state, verify_signature, verify_signature_with_key,
+        CONTRACT_HYBRID_SIGNING_DOMAIN, check_governance,
         current_block_height, log_str, read_namespace_entry,
         write_namespace_entry, verify_signature_batch, call_module,
         hex_encode, write_result, read_memory, error_json,

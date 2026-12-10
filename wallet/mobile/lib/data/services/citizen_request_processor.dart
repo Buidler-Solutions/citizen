@@ -27,9 +27,14 @@ class CitizenRequestProcessor {
         final requestMap = request is Map ? request : null;
         final message = (requestMap?['message'] ?? request) as String;
         final scheme = requestMap?['scheme'] as String?;
+        final domain = requestMap?['domain'] as String?;
         final signer = await crypto.getOrCreateProtocolSigner(wallet);
         if (scheme == 'citizen_hybrid_ed25519_mldsa65') {
-          final signature = await crypto.signAuthChallengeHybrid(wallet, message);
+          final signature = await crypto.signAuthChallengeHybrid(
+            wallet,
+            message,
+            domain: domain ?? CryptoService.hybridLoginDomain,
+          );
           return {
             'signer': signer.did,
             'verifyingKey': signer.verifyingKeyHex,

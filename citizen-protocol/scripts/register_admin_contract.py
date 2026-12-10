@@ -15,8 +15,8 @@ import nacl.encoding
 
 BASE = "http://127.0.0.1:8091"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-WASM_PATH = os.path.join(SCRIPT_DIR, "..", "modules", "admin-registry", "target",
-                         "wasm32-unknown-unknown", "release", "admin_registry.wasm")
+WASM_PATH = os.path.join(SCRIPT_DIR, "..", "modules", "admin-registry-v2", "target",
+                         "wasm32-unknown-unknown", "release", "admin_registry_v2.wasm")
 
 
 def canonical_json(obj):
@@ -102,7 +102,11 @@ def main():
     parser.add_argument("--governance-seed", default="citizen-gov-bootstrap-key-32b!!!",
                         help="32-byte governance seed key")
     parser.add_argument("--wasm-path", default=WASM_PATH,
-                        help="Path to the compiled admin_registry.wasm")
+                        help="Path to the compiled admin_registry_v2.wasm")
+    parser.add_argument("--bootstrap-hybrid-key", default="",
+                        help="Optional composite ed25519||ML-DSA-65 public key hex for the "
+                             "bootstrap admin; once set, every admin action from that DID "
+                             "must carry a hybrid signature")
     args = parser.parse_args()
 
     # Governance keypair
@@ -116,7 +120,7 @@ def main():
     # Load WASM
     if not os.path.exists(args.wasm_path):
         print(f"ERROR: WASM not found at {args.wasm_path}")
-        print("Build it first: cd modules/admin-registry && RUSTFLAGS=\"-C link-arg=--allow-undefined\" cargo build --release --target wasm32-unknown-unknown")
+        print("Build it first: cd modules/admin-registry-v2 && RUSTFLAGS=\"-C link-arg=--allow-undefined\" cargo build --release --target wasm32-unknown-unknown")
         sys.exit(1)
 
     with open(args.wasm_path, "rb") as f:
@@ -124,7 +128,7 @@ def main():
 
     wasm_b64 = base64.b64encode(wasm_bytes).decode()
     wasm_hash = hashlib.sha256(wasm_bytes).hexdigest()
-    audit_hash = hashlib.sha256(b"admin-registry-v1").hexdigest()
+    audit_hash = hashlib.sha256(b"admin-registry-v2").hexdigest()
 
     MODULE_ID = "admin-registry"
     PROPOSAL_ID = f"proposal-admin-registry-{int(time.time())}"
@@ -141,7 +145,7 @@ def main():
         GOV_DID, gov_key,
         "governance", "PROPOSE", PROPOSAL_ID,
         {
-            "title": "Approve admin-registry smart contract",
+            "title": "Approve admin-registry smart contract (v2, hybrid signatures)",
             "module_id": MODULE_ID,
             "wasm_hash": wasm_hash,
             "proposed_by": GOV_DID,
@@ -190,13 +194,16 @@ def main():
 
     # ── 5. Configure the contract with bootstrap admin ────────────
     print(f"\n5. Configuring admin-registry with bootstrap admin...")
-    result = execute_module(MODULE_ID, {
+    configure_params = {
         "operation": "configure",
         "proposal_id": PROPOSAL_ID,
         "bootstrap_admin_did": args.admin_did,
         "role": "election-commissioner",
         "scope": "national",
-    })
+    }
+    if args.bootstrap_hybrid_key.strip():
+        configure_params["bootstrap_hybrid_public_key"] = args.bootstrap_hybrid_key.strip().lower()
+    result = execute_module(MODULE_ID, configure_params)
     if result:
         print(f"  Result: {json.dumps(result.get('result', result), indent=2)}")
     else:

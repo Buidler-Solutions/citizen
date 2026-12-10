@@ -404,13 +404,17 @@ class CryptoService implements KycPayloadCrypto {
 
   /// Signs a login challenge with Ed25519 and ML-DSA-65 together. The returned
   /// value carries the `hybrid-ed25519-mldsa65:` label the relay expects.
-  Future<String> signAuthChallengeHybrid(StoredWallet wallet, String message) async {
+  Future<String> signAuthChallengeHybrid(
+    StoredWallet wallet,
+    String message, {
+    String domain = hybridLoginDomain,
+  }) async {
     final seeds = await _hybridLoginSeeds(wallet);
     final service = await _loadPqWrapService();
     return service.hybridLoginSignature(
       ed25519SeedHex: seeds.ed25519SeedHex,
       mldsaSeedHex: seeds.mldsaSeedHex,
-      domain: hybridLoginDomain,
+      domain: domain,
       message: message,
     );
   }

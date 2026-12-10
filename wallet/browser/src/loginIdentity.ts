@@ -50,7 +50,11 @@ export function hybridLoginIdentity(walletSecret: Uint8Array): {
   };
 }
 
-export function signHybridLogin(walletSecret: Uint8Array, message: string): {
+export function signHybridLogin(
+  walletSecret: Uint8Array,
+  message: string,
+  domain: string = LOGIN_HYBRID_DOMAIN
+): {
   signature: string;
   publicKeyHex: string;
   ed25519PublicKeyHex: string;
@@ -58,7 +62,7 @@ export function signHybridLogin(walletSecret: Uint8Array, message: string): {
   const identity = hybridLoginIdentity(walletSecret);
   const signature = signHybrid({
     keyring: identity.keyring,
-    domain: LOGIN_HYBRID_DOMAIN,
+    domain,
     message
   });
   return {

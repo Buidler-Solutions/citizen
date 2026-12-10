@@ -137,6 +137,28 @@ impl Context {
         Ok(())
     }
 
+    /// Require a hybrid (Ed25519 + ML-DSA-65) signature from `signer_did`.
+    ///
+    /// The signing domain is [`CONTRACT_HYBRID_SIGNING_DOMAIN`], so wallets must
+    /// sign admin messages with that domain. The Ed25519 half of the supplied
+    /// key must be the DID's key, which stops a caller from verifying its own
+    /// post-quantum key against someone else's identity.
+    pub fn require_hybrid_signature(
+        &self,
+        signer_did: &str,
+        message: &str,
+        signature: &str,
+        hybrid_public_key_hex: &str,
+    ) -> Result<(), ContractError> {
+        let msg_hex = hex_encode(message.as_bytes());
+        if !verify_signature_with_key(signer_did, &msg_hex, signature, hybrid_public_key_hex) {
+            return Err(ContractError::Unauthorized(
+                "hybrid signature verification failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Require that a storage key exists (simple admin/role check).
     /// For custom authorization, use `storage().get()` directly.
     pub fn require_exists(&self, key: &str) -> Result<(), ContractError> {

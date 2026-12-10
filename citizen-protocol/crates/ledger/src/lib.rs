@@ -3552,6 +3552,42 @@ impl<S: LedgerStorage + 'static> WasmHost for LedgerWasmHost<S> {
         Ok(pubkey.verify_strict(&message_bytes, &sig).is_ok())
     }
 
+    fn verify_signature_with_key(
+        &self,
+        signer_did: &str,
+        message_hex: &str,
+        signature_hex: &str,
+        hybrid_public_key_hex: &str,
+    ) -> std::result::Result<bool, ExecutionError> {
+        // Contract admin actions sign a fixed domain so a signature over an
+        // admin message can never be replayed as a login or a ledger entry.
+        const CONTRACT_SIGNING_DOMAIN: &str = "citizen.contract.v1";
+        let message_bytes = hex::decode(message_hex)
+            .unwrap_or_else(|_| message_hex.as_bytes().to_vec());
+        let verifying_key =
+            citizen_pqsign::HybridVerifyingKey::from_public_key_hex(hybrid_public_key_hex)
+                .map_err(|e| {
+                    ExecutionError::HostError(format!("invalid hybrid public key: {e}"))
+                })?;
+        // Bind the post-quantum half to the classical identity: the embedded
+        // Ed25519 key has to be the one the DID names.
+        let did_key = signer_did
+            .strip_prefix("did:key:ed25519:")
+            .unwrap_or(signer_did)
+            .to_lowercase();
+        let bound_key = verifying_key.public_key_hex();
+        if bound_key.len() != 3968 || bound_key[..64] != did_key {
+            return Ok(false);
+        }
+        Ok(citizen_pqsign::verify_hybrid(
+            &verifying_key,
+            CONTRACT_SIGNING_DOMAIN,
+            &message_bytes,
+            signature_hex,
+        )
+        .is_ok())
+    }
+
     fn check_governance_approval(
         &self,
         proposal_id: &str,
@@ -5802,6 +5838,93 @@ mod tests {
         assert!(result.is_err(), "should reject too many batch items");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("item"), "expected item limit violation: {err}");
+    }
+
+    fn hybrid_key_for(seed: u8) -> citizen_pqsign::HybridSigningKey {
+        citizen_pqsign::HybridSigningKey::from_seeds(
+            &hex::encode([seed; 32]),
+            &hex::encode([seed.wrapping_add(1); 32]),
+        )
+        .expect("hybrid key")
+    }
+
+    #[test]
+    fn wasm_host_verifies_hybrid_contract_signature_bound_to_did() {
+        let storage = Arc::new(MemoryStorage::new());
+        let host = make_test_host(storage);
+
+        let key = hybrid_key_for(11);
+        let public_key_hex = key.verifying_key().public_key_hex();
+        let did = format!("did:key:ed25519:{}", &public_key_hex[..64]);
+        let message = "assign_admin:did:key:ed25519:tester:admin:national";
+        let message_hex = hex::encode(message.as_bytes());
+        let signature =
+            citizen_pqsign::sign_hybrid(&key, "citizen.contract.v1", message.as_bytes());
+
+        assert!(
+            WasmHost::verify_signature_with_key(&host, &did, &message_hex, &signature, &public_key_hex)
+                .expect("host call"),
+            "hybrid signature should verify for the bound DID"
+        );
+    }
+
+    #[test]
+    fn wasm_host_rejects_hybrid_signature_for_another_did() {
+        let storage = Arc::new(MemoryStorage::new());
+        let host = make_test_host(storage);
+
+        let signer = hybrid_key_for(13);
+        let attacker = hybrid_key_for(21);
+        let attacker_public = attacker.verifying_key().public_key_hex();
+        let victim_did = format!("did:key:ed25519:{}", &hybrid_key_for(13).verifying_key().public_key_hex()[..64]);
+        let message = "assign_admin:did:key:ed25519:tester:admin:national";
+        let message_hex = hex::encode(message.as_bytes());
+        let signature = citizen_pqsign::sign_hybrid(
+            &attacker,
+            "citizen.contract.v1",
+            message.as_bytes(),
+        );
+
+        assert!(
+            !WasmHost::verify_signature_with_key(
+                &host,
+                &victim_did,
+                &message_hex,
+                &signature,
+                &attacker_public,
+            )
+            .expect("host call"),
+            "a caller must not verify its own key against another identity"
+        );
+        let _ = signer;
+    }
+
+    #[test]
+    fn wasm_host_rejects_classical_signature_when_a_hybrid_key_is_required() {
+        let storage = Arc::new(MemoryStorage::new());
+        let host = make_test_host(storage);
+
+        let key = hybrid_key_for(17);
+        let public_key_hex = key.verifying_key().public_key_hex();
+        let did = format!("did:key:ed25519:{}", &public_key_hex[..64]);
+        let message = "revoke_admin:did:key:ed25519:tester";
+        let message_hex = hex::encode(message.as_bytes());
+
+        // A plain Ed25519 signature must not satisfy the hybrid path.
+        let classical = "00".repeat(64);
+        assert!(
+            !WasmHost::verify_signature_with_key(&host, &did, &message_hex, &classical, &public_key_hex)
+                .expect("host call"),
+            "classical signature must fail hybrid verification"
+        );
+
+        // And the classical host entry point must not accept a hybrid signature.
+        let hybrid_signature =
+            citizen_pqsign::sign_hybrid(&key, "citizen.contract.v1", message.as_bytes());
+        assert!(
+            WasmHost::verify_signature(&host, &did, &message_hex, &hybrid_signature).is_err(),
+            "classical verification must not parse a hybrid signature"
+        );
     }
 
     #[test]

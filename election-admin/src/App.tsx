@@ -90,6 +90,7 @@ export default function App() {
   const [walletDid, setWalletDid] = useState<string>("");
   const [loginScheme, setLoginScheme] = useState<LoginScheme | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [walletHybridKey, setWalletHybridKey] = useState<string | null>(null);
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -129,6 +130,7 @@ export default function App() {
   // Admin management state (smart contract powered)
   const [adminList, setAdminList] = useState<any[]>([]);
   const [newAdminDid, setNewAdminDid] = useState("");
+  const [newAdminHybridKey, setNewAdminHybridKey] = useState("");
   const [newAdminRole, setNewAdminRole] = useState("election-commissioner");
   const [newAdminScope, setNewAdminScope] = useState("national");
   const [adminActionPending, setAdminActionPending] = useState(false);
@@ -233,11 +235,13 @@ export default function App() {
           ?? (signer as { verifyingKeyHex?: string }).verifyingKeyHex,
       );
       if (verifyingKey) {
+        const extensionHybridKey =
+          (signer as { loginPublicKeyHex?: string | null }).loginPublicKeyHex ?? null;
+        setWalletHybridKey(extensionHybridKey);
         await loginWithRelay({
           did,
           verifyingKey,
-          loginPublicKeyHex:
-            (signer as { loginPublicKeyHex?: string | null }).loginPublicKeyHex ?? null,
+          loginPublicKeyHex: extensionHybridKey,
           signChallenge: async (message, scheme) => {
             const activeProvider = (window as any).ctzn ?? (window as any).citizen;
             if (!activeProvider) throw new Error("Wallet extension disconnected.");
@@ -328,6 +332,7 @@ export default function App() {
 
       const verifyingKey = normalizeSignerPublicKey(signer?.verifyingKey);
       if (verifyingKey) {
+        setWalletHybridKey(linkAccount?.loginPublicKeyHex ?? null);
         await loginWithRelay({
           did,
           verifyingKey,
@@ -487,16 +492,37 @@ export default function App() {
 
   // ── Smart contract admin management ──────────────────────────
 
+  // Admin actions are signed over the contract domain. When the wallet holds a
+  // post-quantum key the signature is hybrid, so forging an assign_admin with a
+  // quantum computer is not enough to escalate privilege.
+  const ADMIN_SIGNING_DOMAIN = "citizen.contract.v1";
+
   const signAuthMessage = async (message: string): Promise<string> => {
     const provider = (window as any).ctzn ?? (window as any).citizen;
     if (!provider) throw new Error("Wallet not connected");
+    const useHybrid = Boolean(walletHybridKey);
     const result = await provider.request({
       method: "ctzn_signAuthChallenge",
-      params: [message],
+      params: [
+        {
+          message,
+          scheme: useHybrid ? "citizen_hybrid_ed25519_mldsa65" : "citizen_ed25519",
+          domain: ADMIN_SIGNING_DOMAIN,
+        },
+      ],
     });
-    const sigB64url = result?.signature ?? result?.result?.signature;
-    if (!sigB64url) throw new Error("Wallet did not return a signature");
-    const b64 = sigB64url.replace(/-/g, "+").replace(/_/g, "/");
+    const signature = result?.signature ?? result?.result?.signature;
+    if (typeof signature !== "string" || !signature) {
+      throw new Error("Wallet did not return a signature");
+    }
+    if (useHybrid) {
+      // The wallet returns the labelled hybrid signature the host verifies.
+      return signature;
+    }
+    if (/^[0-9a-fA-F]{128}$/.test(signature)) {
+      return signature.toLowerCase();
+    }
+    const b64 = signature.replace(/-/g, "+").replace(/_/g, "/");
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
   };
@@ -542,11 +568,15 @@ export default function App() {
         target_did: newAdminDid,
         role: newAdminRole,
         scope: newAdminScope,
+        ...(newAdminHybridKey.trim()
+          ? { target_hybrid_public_key: newAdminHybridKey.trim().toLowerCase() }
+          : {}),
       });
       const result = data?.result ?? data;
       if (result?.ok) {
         setSuccess(`Admin assigned: ${newAdminDid}`);
         setNewAdminDid("");
+        setNewAdminHybridKey("");
         await fetchAdmins();
       } else {
         setError(result?.error || "Failed to assign admin");
@@ -1958,6 +1988,21 @@ export default function App() {
                     <option value="regional">Regional</option>
                     <option value="local">Local</option>
                   </select>
+                </label>
+              </div>
+              <div className="form-row">
+                <label className="field field-grow">
+                  <span className="field-label">
+                    Target hybrid public key (optional, Ed25519 then ML-DSA-65 hex)
+                  </span>
+                  <input
+                    type="text"
+                    value={newAdminHybridKey}
+                    onChange={(e) => setNewAdminHybridKey(e.target.value)}
+                    placeholder="3968 hex characters"
+                    className="input mono"
+                    title="When set, every later admin action from that DID must carry a hybrid signature."
+                  />
                 </label>
               </div>
               <div className="builder-actions">

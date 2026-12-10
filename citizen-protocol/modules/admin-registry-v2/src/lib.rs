@@ -25,6 +25,31 @@ struct AdminRecord {
     scope: String,
     assigned_by: String,
     revoked: bool,
+    /// Composite `ed25519 || ML-DSA-65` key. When present, every admin action
+    /// from this DID must be signed hybrid; records written before this field
+    /// existed deserialize with an empty value and keep the classical rule.
+    #[serde(default)]
+    hybrid_public_key_hex: String,
+}
+
+/// Requires the strongest signature the caller has on file: hybrid when the
+/// record holds a composite key, classical otherwise.
+fn require_admin_signature(
+    ctx: &Context,
+    record: &AdminRecord,
+    message: &str,
+    signature: &str,
+) -> Result<()> {
+    if record.hybrid_public_key_hex.is_empty() {
+        ctx.require_signature(&record.did, message, signature)
+    } else {
+        ctx.require_hybrid_signature(
+            &record.did,
+            message,
+            signature,
+            &record.hybrid_public_key_hex,
+        )
+    }
 }
 
 impl ToString for AdminRecord {
@@ -46,6 +71,10 @@ mod contract {
         let bootstrap_did: String = ctx.param("bootstrap_admin_did")?;
         let role: String = ctx.param_or("role", "admin".into());
         let scope: String = ctx.param_or("scope", "national".into());
+        let bootstrap_hybrid_public_key: String = ctx
+            .param_or("bootstrap_hybrid_public_key", String::new())
+            .trim()
+            .to_lowercase();
 
         let storage = ctx.storage();
 
@@ -65,6 +94,7 @@ mod contract {
             scope: scope.clone(),
             assigned_by: "governance".into(),
             revoked: false,
+            hybrid_public_key_hex: bootstrap_hybrid_public_key,
         })?;
 
         storage.set_str("config:initialized", "1")?;
@@ -88,6 +118,10 @@ mod contract {
         let target_did: String = ctx.param("target_did")?;
         let role: String = ctx.param_or("role", "admin".into());
         let scope: String = ctx.param_or("scope", "national".into());
+        let target_hybrid_public_key: String = ctx
+            .param_or("target_hybrid_public_key", String::new())
+            .trim()
+            .to_lowercase();
 
         let storage = ctx.storage();
         let admins = storage.map::<String, AdminRecord>("admin");
@@ -100,7 +134,7 @@ mod contract {
 
         // Signature verification
         let message = format!("assign_admin:{target_did}:{role}:{scope}");
-        ctx.require_signature(&admin_did, &message, &admin_sig)?;
+        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
 
         // Write
         admins.save(&target_did, &AdminRecord {
@@ -109,6 +143,7 @@ mod contract {
             scope: scope.clone(),
             assigned_by: admin_did.clone(),
             revoked: false,
+            hybrid_public_key_hex: target_hybrid_public_key,
         })?;
 
         // Update admin list
@@ -142,14 +177,14 @@ mod contract {
         let admins = storage.map::<String, AdminRecord>("admin");
 
         // Authorization
-        let _caller = admins
+        let caller: AdminRecord = admins
             .load(&admin_did)?
             .filter(|a| !a.revoked)
             .ok_or_else(|| ContractError::Unauthorized("not an active admin".into()))?;
 
         // Signature
         let message = format!("revoke_admin:{target_did}");
-        ctx.require_signature(&admin_did, &message, &admin_sig)?;
+        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
 
         // Update record
         let mut target: AdminRecord = admins
@@ -173,14 +208,14 @@ mod contract {
         let admins = storage.map::<String, AdminRecord>("admin");
 
         // Authorization
-        admins
+        let caller: AdminRecord = admins
             .load(&admin_did)?
             .filter(|a| !a.revoked)
             .ok_or_else(|| ContractError::Unauthorized("not an active admin".into()))?;
 
         // Signature
         let message = format!("set_kyc_key:{public_key}");
-        ctx.require_signature(&admin_did, &message, &admin_sig)?;
+        require_admin_signature(&ctx, &caller, &message, &admin_sig)?;
 
         storage.set_str("kyc_key", &public_key)?;
 

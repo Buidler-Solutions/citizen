@@ -135,6 +135,23 @@ pub trait WasmHost: Send + Sync {
         signature_hex: &str,
     ) -> Result<bool, ExecutionError>;
 
+    /// Verify a hybrid signature against an explicit composite public key.
+    ///
+    /// The Ed25519 half of the key must match the signer DID, which binds the
+    /// post-quantum half to the same identity. Hosts that cannot verify hybrid
+    /// signatures return an error, so a module relying on this fails closed.
+    fn verify_signature_with_key(
+        &self,
+        _signer_did: &str,
+        _message_hex: &str,
+        _signature_hex: &str,
+        _hybrid_public_key_hex: &str,
+    ) -> Result<bool, ExecutionError> {
+        Err(ExecutionError::HostError(
+            "verify_signature_with_key is not supported by this host".into(),
+        ))
+    }
+
     /// Check if a governance proposal has been approved.
     fn check_governance_approval(&self, proposal_id: &str) -> Result<bool, ExecutionError>;
 

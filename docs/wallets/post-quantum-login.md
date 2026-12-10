@@ -125,8 +125,18 @@ Audit events written to `data/wallet-auth-audit.log`:
   was unreachable.
 - Link pairings read `account.loginPublicKeyHex` from the session; extension
   connections read it from `ctzn_getCitizenSigner`.
-- Admin contract signatures (`assign_admin`, `revoke_admin`) remain Ed25519,
-  because the admin registry verifies a single classical signature.
+- Admin contract signatures (`assign_admin`, `revoke_admin`, `set_kyc_key`) are
+  also hybrid: the admin registry stores a composite `ed25519 || ML-DSA-65` key
+  per admin and requires a hybrid signature over `citizen.contract.v1` once the
+  record holds one. Records without a key keep the classical rule until the
+  admin enrols, which they do by re-assigning themselves with
+  `target_hybrid_public_key` (or a bootstrap key at `configure` time).
+
+  The host verifies the composite key against an explicit public key
+  (`host_verify_signature_with_key`) and rejects it unless its Ed25519 half is
+  the one the DID names, so a caller cannot verify its own post-quantum key
+  against someone else's identity. The classical host path still refuses hybrid
+  signatures, which keeps the two rules separate.
 
 ### Onboarding site
 
@@ -175,6 +185,12 @@ cd wallet/mobile && flutter test test/hybrid_login_test.dart
     requirement global; use it once both the extension and the installed mobile
     builds can sign hybrid.
 
+- Admin actions are hybrid only when the admin record holds a composite key;
+  legacy records stay classical until they enrol.
+- Deploying the updated registry needs the governance-gated module replacement:
+  build `modules/admin-registry-v2`, then run
+  `python3 scripts/register_admin_contract.py <ADMIN_DID> --bootstrap-hybrid-key <3968 hex>`
+  on the node host. `REGISTER_MODULE` requires one governance approval.
 - The legacy `evm` scheme stays classical for compatibility and is refused for
   enrolled addresses.
 - Enrolment is stored beside sessions in `data/wallet-auth-state.json`. Back it

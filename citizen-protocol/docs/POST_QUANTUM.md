@@ -42,6 +42,8 @@ What this is not: the implementations are not FIPS 140-3 or CAVP-validated modul
 | Mobile wallet hybrid login key and ML-DSA-65 signing over the zero-import WASM module | Implemented and validated on device | `wallet/mobile` (`pq_wrap_service.dart`, `crypto_service.dart`), `crates/pq-wasm` (`pq_hybrid_public_key`, `pq_hybrid_sign`) |
 | Browser extension hybrid login key, published with `ctzn_getCitizenSigner` and used by `ctzn_signAuthChallenge` | Implemented | `wallet/browser` (`src/loginIdentity.ts`, `src/background.ts`) |
 | Onboarding site hybrid negotiation with explicit classical fallback reasons | Implemented | `landing-page/frontend` (`components/WalletOnboardingLogin.tsx`) |
+| Hybrid contract signatures for admin actions (`host_verify_signature_with_key`, composite key per admin record) | Implemented | `crates/execution`, `crates/ledger`, `crates/contract-sdk`, `modules/admin-registry-v2` |
+| Admin console signs admin actions with the hybrid scheme over `citizen.contract.v1` | Implemented | `election-admin` (`src/App.tsx`) |
 
 ## Login (wallet connect) migration
 
@@ -194,6 +196,6 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
-- Login is hybrid, but the transaction and dApp signing surfaces are still Ed25519 only: account creation, `ctzn_signCitizenTx`, and direct submit derive SLIP-0010 Ed25519 keys, and the extension's `pqsign` module is vector-verified but not wired into entry signing. That remains the writer migration step before ledger enforcement can flip; the relay's login policy is independent of it and already enforced.
+- Transaction and dApp signing surfaces are still Ed25519 only: account creation, `ctzn_signCitizenTx`, and direct submit derive SLIP-0010 Ed25519 keys, and the extension's `pqsign` module is vector-verified but not wired into entry signing. That remains the writer migration step before ledger enforcement can flip; the relay's login policy is independent of it and already enforced.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
 - Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.
