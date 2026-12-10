@@ -222,6 +222,12 @@ handshake are post-quantum: the key exchange and the certificate signatures.
 `cargo test -p citizen-pq-certgen` runs a real QUIC handshake over an ML-DSA-65
 chain to keep that property covered.
 
+The same provider and the same ML-DSA-65 chain also serve TLS over TCP, which
+runs on the same port as QUIC. Peers dial QUIC first and fall back to TCP when
+a network filters UDP (`transport = "auto"`), or can be pinned to either
+transport in the node config, so offline LAN clusters sync without internet
+access on either protocol.
+
 One implementation note matters for reviewers: quinn's convenience
 constructors (`with_single_cert`, `with_root_certificates`) select their
 provider through an internal feature check that prefers *ring* whenever the

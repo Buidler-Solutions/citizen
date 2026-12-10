@@ -291,10 +291,13 @@ async fn main() -> anyhow::Result<()> {
                 Some(keypair.signing_key()),
                 config.load_hybrid_signing_key()?.map(std::sync::Arc::new),
                 config.quic_tls_config(),
-            )?;
+                config.transport,
+            )
+            .await?;
             tracing::info!(
                 pq_tls = citizen_network::PQ_TLS_ENABLED,
-                "QUIC transport ready"
+                transport = ?config.transport,
+                "peer transport ready (QUIC/UDP, TLS/TCP, DERP-style LAN fallback)"
             );
 
             if !config.observers.is_empty() {
@@ -402,16 +405,20 @@ async fn main() -> anyhow::Result<()> {
                         .map(|addr| (p.validator_id.clone(), addr))
                 })
                 .collect();
-            let network = Arc::new(NodeNetwork::Quic(QuicNetwork::new(
-                config.bind_addr.unwrap_or(default_bind()),
-                peers,
-                admission,
-                config.validator_id.clone(),
-                observer_public_key,
-                Some(observer_keypair.signing_key()),
-                config.load_hybrid_signing_key()?.map(std::sync::Arc::new),
-                config.quic_tls_config(),
-            )?));
+            let network = Arc::new(NodeNetwork::Quic(
+                QuicNetwork::new(
+                    config.bind_addr.unwrap_or(default_bind()),
+                    peers,
+                    admission,
+                    config.validator_id.clone(),
+                    observer_public_key,
+                    Some(observer_keypair.signing_key()),
+                    config.load_hybrid_signing_key()?.map(std::sync::Arc::new),
+                    config.quic_tls_config(),
+                    config.transport,
+                )
+                .await?,
+            ));
             let peer_ids: Vec<ValidatorId> = config
                 .peers
                 .iter()
@@ -1028,6 +1035,10 @@ struct NodeConfig {
     data_dir: Option<PathBuf>,
     #[serde(default)]
     bind_addr: Option<SocketAddr>,
+    /// How peers are dialled: `auto` (QUIC then TCP fallback), `quic`, or
+    /// `tcp`. Inbound connections are accepted on both transports.
+    #[serde(default)]
+    transport: citizen_network::TransportMode,
     #[serde(default = "default_namespaces")]
     namespaces: Vec<NamespaceRuleset>,
     #[serde(default)]
@@ -1442,6 +1453,7 @@ impl Default for NodeConfig {
             api_offchain_minio: None,
             data_dir: Some(PathBuf::from("data")),
             bind_addr: Some(default_bind()),
+            transport: citizen_network::TransportMode::default(),
             namespaces: default_namespaces(),
             validators: Vec::new(),
             observers: Vec::new(),

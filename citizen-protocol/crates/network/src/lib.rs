@@ -15,8 +15,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio::time::{sleep, Duration};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(feature = "libp2p")]
 use tracing::info;
 use tracing::warn;
@@ -30,7 +32,7 @@ use libp2p::{
     swarm::SwarmEvent,
     PeerId, Swarm,
 };
-use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, ServerConfig};
+use quinn::{ClientConfig, Endpoint, RecvStream, ServerConfig};
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -999,24 +1001,81 @@ impl Network for Libp2pNetwork {
     }
 }
 
+/// How peers are dialled: QUIC over UDP, TLS over TCP, or QUIC with a TCP
+/// fallback for networks that filter UDP. Inbound connections are always
+/// accepted on both transports, so a peer that can only reach one of them
+/// still syncs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportMode {
+    #[default]
+    Auto,
+    Quic,
+    Tcp,
+}
+
+/// An outbound TLS-over-TCP link to a peer. QUIC carries one message per
+/// bidirectional stream; TCP keeps one link open and frames messages with a
+/// 4-byte big-endian length prefix.
+struct TcpSession {
+    write: tokio::sync::Mutex<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
+}
+
+#[derive(Clone)]
+enum PeerLink {
+    Quic(quinn::Connection),
+    Tcp(Arc<TcpSession>),
+}
+
+async fn write_frame<W>(writer: &mut W, data: &[u8]) -> std::io::Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let len = u32::try_from(data.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(data).await?;
+    writer.flush().await
+}
+
+async fn read_frame<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid frame length {len}"),
+        ));
+    }
+    let mut data = vec![0u8; len];
+    reader.read_exact(&mut data).await?;
+    Ok(data)
+}
+
 #[derive(Clone)]
 pub struct QuicNetwork {
     endpoint: Endpoint,
     peers: Arc<RwLock<HashMap<ValidatorId, SocketAddr>>>,
     subscribers: broadcast::Sender<ConsensusMessage>,
     client_cfg: ClientConfig,
+    tls_connector: TlsConnector,
+    transport: TransportMode,
     admission: Arc<AdmissionControl>,
     local_validator_id: ValidatorId,
     local_public_key: String,
     local_signing_key: Option<Arc<SigningKey>>,
     local_hybrid_signing_key: Option<Arc<HybridSigningKey>>,
-    connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, quinn::Connection>>>,
+    connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>>,
     peer_health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
     peer_last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
 }
 
 impl QuicNetwork {
-    pub fn new(
+    pub async fn new(
         bind_addr: SocketAddr,
         peer_map: HashMap<ValidatorId, SocketAddr>,
         admission: Arc<AdmissionControl>,
@@ -1025,6 +1084,7 @@ impl QuicNetwork {
         local_signing_key: Option<Arc<SigningKey>>,
         local_hybrid_signing_key: Option<Arc<HybridSigningKey>>,
         tls_config: Option<QuicTlsConfig>,
+        transport_mode: TransportMode,
     ) -> Result<Self> {
         install_crypto_provider();
         let tls_config_configured = tls_config.is_some();
@@ -1065,41 +1125,50 @@ impl QuicNetwork {
         // ML-DSA certificate chain) instead of silently falling back to the
         // classical provider.
         let provider = default_crypto_provider();
-        let rustls_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(ProtocolError::storage)?
-            .with_no_client_auth()
-            .with_single_cert(certificate_chain, private_key)
-            .map_err(ProtocolError::storage)?;
-        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_server)
+        let rustls_server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(ProtocolError::storage)?
+                .with_no_client_auth()
+                .with_single_cert(certificate_chain, private_key)
+                .map_err(ProtocolError::storage)?,
+        );
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::clone(&rustls_server))
             .map_err(ProtocolError::storage)?;
         let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server));
         server_config.transport_config(Arc::clone(&transport));
         let endpoint =
             Endpoint::server(server_config, bind_addr).map_err(ProtocolError::storage)?;
-        let mut client_cfg = if tls_config_configured {
+        let rustls_client = Arc::new(if tls_config_configured {
             let mut roots = RootCertStore::empty();
             let _ = roots.add_parsable_certificates(root_certs);
-            let rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(ProtocolError::storage)?
                 .with_root_certificates(roots)
-                .with_no_client_auth();
-            let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_client)
-                .map_err(ProtocolError::storage)?;
-            ClientConfig::new(Arc::new(quic_crypto))
+                .with_no_client_auth()
         } else {
-            let rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(ProtocolError::storage)?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
-                .with_no_client_auth();
-            let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_client)
-                .map_err(ProtocolError::storage)?;
-            ClientConfig::new(Arc::new(quic_crypto))
-        };
+                .with_no_client_auth()
+        });
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::clone(&rustls_client))
+            .map_err(ProtocolError::storage)?;
+        let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
         client_cfg.transport_config(Arc::clone(&transport));
+
+        // TLS over TCP shares the same certificate chain and provider, so
+        // peers that cannot use UDP still get the same post-quantum
+        // handshake (X25519MLKEM768 is UDP-specific only in QUIC; over TCP
+        // rustls still negotiates the hybrid group and the ML-DSA chain).
+        let tcp_listener = tokio::net::TcpListener::bind(bind_addr)
+            .await
+            .map_err(ProtocolError::storage)?;
+        let tls_acceptor = TlsAcceptor::from(Arc::clone(&rustls_server));
+        let tls_connector = TlsConnector::from(Arc::clone(&rustls_client));
 
         let (tx, _) = broadcast::channel(1024);
         let network = Self {
@@ -1107,6 +1176,8 @@ impl QuicNetwork {
             peers: Arc::new(RwLock::new(peer_map)),
             subscribers: tx,
             client_cfg,
+            tls_connector,
+            transport: transport_mode,
             admission,
             local_validator_id,
             local_public_key,
@@ -1117,7 +1188,13 @@ impl QuicNetwork {
             peer_last_inbound: Arc::new(RwLock::new(HashMap::new())),
         };
         network.spawn_accept_loop();
+        network.spawn_tcp_accept_loop(tcp_listener, tls_acceptor);
         network.spawn_silent_peer_reaper();
+        tracing::info!(
+            bind = %bind_addr,
+            transport = ?transport_mode,
+            "peer transports ready (QUIC/UDP and TLS/TCP on the same port)"
+        );
         Ok(network)
     }
 
@@ -1203,7 +1280,7 @@ impl QuicNetwork {
     pub async fn discover_bootstrap(&self, bootstrap_addrs: &[SocketAddr]) {
         for addr in bootstrap_addrs {
             tracing::info!(%addr, "dialing bootstrap node");
-            match self.endpoint.connect(*addr, "citizen-quic") {
+            match self.endpoint.connect(*addr, "citizen.local") {
                 Ok(_conn) => {
                     tracing::info!(%addr, "bootstrap connection established");
                 }
@@ -1242,8 +1319,10 @@ impl QuicNetwork {
                     if !admission.is_validator(&validator).await {
                         continue;
                     }
-                    if let Some(conn) = conns.remove(&validator) {
-                        conn.close(0u32.into(), b"peer-silent");
+                    if let Some(link) = conns.remove(&validator) {
+                        if let PeerLink::Quic(conn) = link {
+                            conn.close(0u32.into(), b"peer-silent");
+                        }
                         warn!(peer = %validator, "closing connection to silent validator");
                     }
                 }
@@ -1301,164 +1380,296 @@ impl QuicNetwork {
         admission: Arc<AdmissionControl>,
         mut recv: RecvStream,
         health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
-        connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, quinn::Connection>>>,
+        connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>>,
         last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
     ) {
         tokio::spawn(async move {
             loop {
                 match recv.read_to_end(16 * 1024 * 1024).await {
-                    Ok(data) => {
-                        if data.is_empty() {
-                            break;
-                        }
-                        match serde_json::from_slice::<WireMessage>(&data) {
-                            Ok(wire) => {
-                                let msg_type = match &wire.message {
-                                    ConsensusMessage::Propose(_) => "Propose",
-                                    ConsensusMessage::Heartbeat { .. } => "Heartbeat",
-                                    ConsensusMessage::PreVote { .. } => "PreVote",
-                                    ConsensusMessage::Commit { .. } => "Commit",
-                                    ConsensusMessage::GovernanceProposal(_) => "GovProposal",
-                                    ConsensusMessage::GovernanceVote(_) => "GovVote",
-                                    ConsensusMessage::NewEntry(e) => {
-                                        tracing::info!(from = %wire.handshake.validator_id, entry_id = %e.entry_id, namespace = %e.namespace, bytes = data.len(), "quic recv NewEntry");
-                                        "NewEntry"
-                                    }
-                                    ConsensusMessage::SyncRequest { .. } => "SyncRequest",
-                                    ConsensusMessage::SyncResponse { .. } => "SyncResponse",
-                                };
-                                tracing::trace!(%msg_type, from = %wire.handshake.validator_id, bytes = data.len(), "quic recv");
-                                match admission.check_handshake_role(&wire.handshake).await {
-                                    Ok(role) => {
-                                        // An authenticated inbound message proves the peer
-                                        // is reachable, so clear any outbound backoff.
-                                        let was_unreachable = {
-                                            let mut health = health.write().await;
-                                            match health.get_mut(&wire.handshake.validator_id) {
-                                                Some(status) if status.consecutive_failures > 0 => {
-                                                    status.consecutive_failures = 0;
-                                                    status.backoff_until = None;
-                                                    status.last_error = None;
-                                                    true
-                                                }
-                                                _ => false,
-                                            }
-                                        };
-                                        let was_silent = {
-                                            let mut seen = last_inbound.write().await;
-                                            let previous = seen
-                                                .insert(wire.handshake.validator_id.clone(), Instant::now());
-                                            previous
-                                                .map(|at| at.elapsed() > PEER_SILENCE_TIMEOUT)
-                                                .unwrap_or(false)
-                                        };
-                                        if was_unreachable || was_silent {
-                                            // The peer came back from an outage, so any cached
-                                            // outbound connection is stale (it usually survives
-                                            // as a zombie until the QUIC idle timeout). Drop it
-                                            // so the next send dials fresh.
-                                            if let Some(conn) = connections
-                                                .lock()
-                                                .await
-                                                .remove(&wire.handshake.validator_id)
-                                            {
-                                                conn.close(
-                                                    0u32.into(),
-                                                    b"peer-restarted",
-                                                );
-                                            }
-                                        }
-                                        if role == PeerRole::Observer
-                                            && !observer_may_send(&wire.message)
-                                        {
-                                            warn!(
-                                                validator = %wire.handshake.validator_id,
-                                                msg = msg_type,
-                                                "dropping message a read-only observer may not send"
-                                            );
-                                            continue;
-                                        }
-                                        let _ = tx.send(wire.message);
-                                    }
-                                    Err(reason) => {
-                                        warn!(
-                                            validator = %wire.handshake.validator_id,
-                                            ?reason,
-                                            "quic message rejected by admission policy; closing stream"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(bytes = data.len(), ?err, "quic deserialize failed");
+                    Ok(data) if data.is_empty() => break,
+                    Ok(data) => match serde_json::from_slice::<WireMessage>(&data) {
+                        Ok(wire) => {
+                            let keep = QuicNetwork::handle_wire(
+                                wire,
+                                &tx,
+                                &admission,
+                                &health,
+                                &connections,
+                                &last_inbound,
+                            )
+                            .await;
+                            if !keep {
+                                break;
                             }
                         }
-                    }
+                        Err(err) => {
+                            tracing::warn!(bytes = data.len(), ?err, "quic deserialize failed");
+                        }
+                    },
                     Err(_) => break,
                 }
             }
         });
     }
 
-    async fn connection(&self, target: &ValidatorId) -> Result<(SendStream, RecvStream)> {
-        const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-        let peers = self.peers.read().await;
-        let Some(addr) = peers.get(target) else {
-            return Err(ProtocolError::ConsensusViolation(format!(
-                "unknown peer {target}"
-            )));
-        };
-        let addr = *addr;
-        drop(peers);
+    /// Accepts TLS over TCP on the same address/port as QUIC. Every frame is
+    /// one `WireMessage`, length-prefixed with four big-endian bytes.
+    fn spawn_tcp_accept_loop(&self, listener: tokio::net::TcpListener, acceptor: TlsAcceptor) {
+        let tx = self.subscribers.clone();
+        let admission = self.admission.clone();
+        let health = Arc::clone(&self.peer_health);
+        let connections = Arc::clone(&self.connections);
+        let last_inbound = Arc::clone(&self.peer_last_inbound);
+        tokio::spawn(async move {
+            const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+            loop {
+                let Ok((stream, addr)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                let admission = admission.clone();
+                let health = Arc::clone(&health);
+                let connections = Arc::clone(&connections);
+                let last_inbound = Arc::clone(&last_inbound);
+                tokio::spawn(async move {
+                    let mut tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(err)) => {
+                            tracing::debug!(%addr, %err, "TCP TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%addr, "TCP TLS handshake timed out");
+                            return;
+                        }
+                    };
+                    loop {
+                        match read_frame(&mut tls).await {
+                            Ok(data) => match serde_json::from_slice::<WireMessage>(&data) {
+                                Ok(wire) => {
+                                    let keep = QuicNetwork::handle_wire(
+                                        wire,
+                                        &tx,
+                                        &admission,
+                                        &health,
+                                        &connections,
+                                        &last_inbound,
+                                    )
+                                    .await;
+                                    if !keep {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%addr, bytes = data.len(), ?err, "tcp deserialize failed");
+                                }
+                            },
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+    }
 
-        // Try to reuse an existing connection — clone the Connection handle
-        // out of the map so we DON'T hold the mutex during open_bi/await.
-        {
-            let conns = self.connections.lock().await;
-            let cached = conns.get(target).cloned();
-            drop(conns);
-            if let Some(conn) = cached {
-                if conn.close_reason().is_some() {
-                    self.connections.lock().await.remove(target);
-                } else {
-                    match tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi()).await {
-                        Ok(Ok((send, recv))) => return Ok((send, recv)),
-                        Ok(Err(_)) | Err(_) => {
-                            let mut conns = self.connections.lock().await;
-                            conns.remove(target);
+    /// Shared message handling for both transports. Returns false when the
+    /// admission policy rejected the peer, which closes the stream/link.
+    async fn handle_wire(
+        wire: WireMessage,
+        tx: &broadcast::Sender<ConsensusMessage>,
+        admission: &AdmissionControl,
+        health: &RwLock<HashMap<ValidatorId, PeerStatus>>,
+        connections: &tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>,
+        last_inbound: &RwLock<HashMap<ValidatorId, Instant>>,
+    ) -> bool {
+        let msg_type = match &wire.message {
+            ConsensusMessage::Propose(_) => "Propose",
+            ConsensusMessage::Heartbeat { .. } => "Heartbeat",
+            ConsensusMessage::PreVote { .. } => "PreVote",
+            ConsensusMessage::Commit { .. } => "Commit",
+            ConsensusMessage::GovernanceProposal(_) => "GovProposal",
+            ConsensusMessage::GovernanceVote(_) => "GovVote",
+            ConsensusMessage::NewEntry(e) => {
+                tracing::info!(from = %wire.handshake.validator_id, entry_id = %e.entry_id, namespace = %e.namespace, "peer recv NewEntry");
+                "NewEntry"
+            }
+            ConsensusMessage::SyncRequest { .. } => "SyncRequest",
+            ConsensusMessage::SyncResponse { .. } => "SyncResponse",
+        };
+        tracing::trace!(%msg_type, from = %wire.handshake.validator_id, "peer recv");
+        match admission.check_handshake_role(&wire.handshake).await {
+            Ok(role) => {
+                // An authenticated inbound message proves the peer is
+                // reachable, so clear any outbound backoff.
+                let was_unreachable = {
+                    let mut health = health.write().await;
+                    match health.get_mut(&wire.handshake.validator_id) {
+                        Some(status) if status.consecutive_failures > 0 => {
+                            status.consecutive_failures = 0;
+                            status.backoff_until = None;
+                            status.last_error = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                let was_silent = {
+                    let mut seen = last_inbound.write().await;
+                    let previous =
+                        seen.insert(wire.handshake.validator_id.clone(), Instant::now());
+                    previous
+                        .map(|at| at.elapsed() > PEER_SILENCE_TIMEOUT)
+                        .unwrap_or(false)
+                };
+                if was_unreachable || was_silent {
+                    // The peer came back from an outage, so any cached
+                    // outbound connection is stale. Drop it so the next send
+                    // dials fresh.
+                    if let Some(link) = connections
+                        .lock()
+                        .await
+                        .remove(&wire.handshake.validator_id)
+                    {
+                        if let PeerLink::Quic(conn) = link {
+                            conn.close(0u32.into(), b"peer-restarted");
                         }
                     }
                 }
+                if role == PeerRole::Observer && !observer_may_send(&wire.message) {
+                    warn!(
+                        validator = %wire.handshake.validator_id,
+                        msg = msg_type,
+                        "dropping message a read-only observer may not send"
+                    );
+                    return true;
+                }
+                let _ = tx.send(wire.message);
+                true
+            }
+            Err(reason) => {
+                warn!(
+                    validator = %wire.handshake.validator_id,
+                    ?reason,
+                    "message rejected by admission policy; closing stream"
+                );
+                false
             }
         }
+    }
 
-        // Create a new connection
+    async fn send_frame(&self, target: &ValidatorId, data: &[u8]) -> Result<()> {
+        const TIMEOUT: StdDuration = StdDuration::from_secs(5);
+        let cached = {
+            let conns = self.connections.lock().await;
+            conns.get(target).cloned()
+        };
+        if let Some(link) = cached {
+            match self.write_link(&link, data, TIMEOUT).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::debug!(%target, ?err, "cached peer link failed; redialling");
+                    self.connections.lock().await.remove(target);
+                }
+            }
+        }
+        let link = self.dial(target).await?;
+        self.write_link(&link, data, TIMEOUT).await?;
+        self.connections.lock().await.insert(target.clone(), link);
+        Ok(())
+    }
+
+    async fn write_link(
+        &self,
+        link: &PeerLink,
+        data: &[u8],
+        timeout: StdDuration,
+    ) -> Result<()> {
+        match link {
+            PeerLink::Quic(conn) => {
+                let (mut send, _recv) = tokio::time::timeout(timeout, conn.open_bi())
+                    .await
+                    .map_err(|_| ProtocolError::timeout("QUIC stream open timed out"))?
+                    .map_err(ProtocolError::storage)?;
+                tokio::time::timeout(timeout, send.write_all(data))
+                    .await
+                    .map_err(|_| ProtocolError::timeout("QUIC write timed out"))?
+                    .map_err(ProtocolError::storage)?;
+                send.finish().map_err(ProtocolError::storage)?;
+            }
+            PeerLink::Tcp(session) => {
+                let mut write = session.write.lock().await;
+                tokio::time::timeout(timeout, write_frame(&mut *write, data))
+                    .await
+                    .map_err(|_| ProtocolError::timeout("TCP write timed out"))?
+                    .map_err(ProtocolError::storage)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn dial(&self, target: &ValidatorId) -> Result<PeerLink> {
+        let addr = {
+            let peers = self.peers.read().await;
+            peers.get(target).copied().ok_or_else(|| {
+                ProtocolError::ConsensusViolation(format!("unknown peer {target}"))
+            })?
+        };
+        match self.transport {
+            TransportMode::Quic => self.dial_quic(addr).await.map(PeerLink::Quic),
+            TransportMode::Tcp => self.dial_tcp(addr).await.map(PeerLink::Tcp),
+            TransportMode::Auto => match self.dial_quic(addr).await {
+                Ok(conn) => Ok(PeerLink::Quic(conn)),
+                Err(err) => {
+                    tracing::debug!(%addr, ?err, "QUIC dial failed; falling back to TLS over TCP");
+                    self.dial_tcp(addr).await.map(PeerLink::Tcp)
+                }
+            },
+        }
+    }
+
+    async fn dial_quic(&self, addr: SocketAddr) -> Result<quinn::Connection> {
+        const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
         let conn = self
             .endpoint
             .connect_with(self.client_cfg.clone(), addr, "citizen.local")
             .map_err(ProtocolError::storage)?;
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, conn)
+        tokio::time::timeout(CONNECT_TIMEOUT, conn)
             .await
             .map_err(|_| {
                 ProtocolError::timeout(format!(
                     "QUIC connect to {addr} timed out after {CONNECT_TIMEOUT:?}"
                 ))
             })?
-            .map_err(ProtocolError::storage)?;
-        let (send, recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi())
+            .map_err(ProtocolError::storage)
+    }
+
+    async fn dial_tcp(&self, addr: SocketAddr) -> Result<Arc<TcpSession>> {
+        const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
             .await
             .map_err(|_| {
                 ProtocolError::timeout(format!(
-                    "QUIC stream open to {addr} timed out after {CONNECT_TIMEOUT:?}"
+                    "TCP connect to {addr} timed out after {CONNECT_TIMEOUT:?}"
                 ))
             })?
             .map_err(ProtocolError::storage)?;
-
-        // Store the connection in the pool so it stays alive
-        self.connections.lock().await.insert(target.clone(), conn);
-
-        Ok((send, recv))
+        let server_name = ServerName::try_from("citizen.local")
+            .map_err(|err| ProtocolError::storage(err.to_string()))?
+            .to_owned();
+        let tls = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.tls_connector.connect(server_name, stream),
+        )
+        .await
+        .map_err(|_| {
+            ProtocolError::timeout(format!("TCP TLS handshake with {addr} timed out"))
+        })?
+        .map_err(ProtocolError::storage)?;
+        let (_read, write) = tokio::io::split(tls);
+        Ok(Arc::new(TcpSession {
+            write: tokio::sync::Mutex::new(write),
+        }))
     }
 }
 
@@ -1542,8 +1753,6 @@ impl Network for QuicNetwork {
     }
 
     async fn unicast(&self, target: &ValidatorId, message: ConsensusMessage) -> Result<()> {
-        const WRITE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-        let (mut send, _) = self.connection(target).await?;
         let epoch = self.admission.maybe_rotate().await;
         let wire = WireMessage {
             handshake: {
@@ -1586,7 +1795,7 @@ impl Network for QuicNetwork {
         };
         let data = serde_json::to_vec(&wire).map_err(ProtocolError::storage)?;
         if let ConsensusMessage::NewEntry(e) = &wire.message {
-            tracing::info!(to = %target, entry_id = %e.entry_id, bytes = data.len(), "quic send NewEntry");
+            tracing::info!(to = %target, entry_id = %e.entry_id, bytes = data.len(), "peer send NewEntry");
         }
         let msg_label = match &wire.message {
             ConsensusMessage::Propose(_) => "Propose",
@@ -1598,12 +1807,8 @@ impl Network for QuicNetwork {
             ConsensusMessage::NewEntry(_) => "NewEntry",
             _ => "other",
         };
-        let write_result = tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&data)).await;
-        write_result
-            .map_err(|_| ProtocolError::timeout(format!("QUIC write to {target} timed out")))?
-            .map_err(ProtocolError::storage)?;
-        send.finish().map_err(ProtocolError::storage)?;
-        tracing::trace!(to = %target, msg = msg_label, bytes = data.len(), "quic sent");
+        self.send_frame(target, &data).await?;
+        tracing::trace!(to = %target, msg = msg_label, bytes = data.len(), "peer sent");
         Ok(())
     }
 
@@ -1854,7 +2059,7 @@ mod peer_health_tests {
         }
     }
 
-    fn network_with_unreachable_peer() -> QuicNetwork {
+    async fn network_with_unreachable_peer() -> QuicNetwork {
         let admission = Arc::new(AdmissionControl::from_snapshot(
             snapshot(),
             StdDuration::from_secs(3600),
@@ -1874,13 +2079,89 @@ mod peer_health_tests {
             None,
             None,
             None,
+            TransportMode::default(),
         )
+        .await
         .expect("network should start")
     }
 
     #[tokio::test]
+    async fn auto_transport_falls_back_to_tcp_when_quic_is_unavailable() {
+        // A TLS-over-TCP listener on its own port. Nothing binds UDP on that
+        // address, which is exactly the situation on networks that filter
+        // QUIC, so an Auto network must fall back to TCP to reach it.
+        let cert = generate_simple_self_signed(["citizen.local".into()]).expect("self-signed");
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            cert.signing_key.serialize_der(),
+        ));
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("tls13")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .expect("server cert"),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp");
+        let addr = listener.local_addr().expect("local addr");
+        let acceptor = TlsAcceptor::from(server_config);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut tls = acceptor.accept(stream).await.expect("tls handshake");
+            read_frame(&mut tls).await.expect("frame")
+        });
+
+        let admission = Arc::new(AdmissionControl::from_snapshot(
+            snapshot(),
+            StdDuration::from_secs(3600),
+            test_identity(),
+        ));
+        let mut peers = HashMap::new();
+        peers.insert("tcp-only-peer".to_string(), addr);
+        let network = QuicNetwork::new(
+            "127.0.0.1:0".parse().expect("bind address"),
+            peers,
+            admission,
+            "self".to_string(),
+            hex::encode(signing_key(1).verifying_key().to_bytes()),
+            None,
+            None,
+            None,
+            TransportMode::Auto,
+        )
+        .await
+        .expect("network should start");
+
+        network
+            .unicast(
+                &"tcp-only-peer".to_string(),
+                ConsensusMessage::Heartbeat {
+                    validator: "self".to_string(),
+                    observed_height: 7,
+                },
+            )
+            .await
+            .expect("unicast should reach the peer over TCP");
+
+        let data = tokio::time::timeout(StdDuration::from_secs(15), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+        let wire: WireMessage = serde_json::from_slice(&data).expect("wire message");
+        match wire.message {
+            ConsensusMessage::Heartbeat {
+                observed_height, ..
+            } => assert_eq!(observed_height, 7),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn broadcast_records_failure_and_backs_off() {
-        let network = network_with_unreachable_peer();
+        let network = network_with_unreachable_peer().await;
 
         network
             .broadcast(ConsensusMessage::Heartbeat {

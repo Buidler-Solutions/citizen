@@ -49,6 +49,48 @@ separate data directories to avoid state collisions. The certificates are ML-DSA
 `citizen-pq-certgen`; the QUIC handshake uses the hybrid X25519MLKEM768 key exchange.
 Pass `--fresh` to rotate the chain.
 
+### LAN and offline networks
+
+Validators do not need internet access to sync with each other. A peer link only
+needs reachability between the hosts on your own network.
+
+- `bind_addr` controls where the node listens. Set it to `0.0.0.0:9210` (or a
+  specific LAN address) so other hosts can connect. Every node listens on QUIC
+  (UDP) and on TLS over TCP on the **same port**, so one address serves both
+  transports.
+- `[[peers]].address` is the address this node dials. On a LAN, point it at the
+  peer's LAN address, for example `address = "192.168.1.21:9211"`.
+- `transport` selects how outbound peer links are dialled:
+  - `auto` (default): QUIC first, TLS over TCP when the QUIC dial fails.
+  - `quic`: QUIC only.
+  - `tcp`: TLS over TCP only, for networks that filter UDP.
+
+Inbound connections are accepted on both transports in every mode, so a mixed
+cluster keeps working while hosts migrate or while a firewall only allows one
+protocol.
+
+For a ready-made three-validator LAN cluster:
+
+```bash
+scripts/run_triolet_lan.sh                     # auto-detect LAN IP, transport auto
+scripts/run_triolet_lan.sh --transport tcp     # force TLS over TCP
+scripts/run_triolet_lan.sh --ip 192.168.1.21   # explicit LAN address
+```
+
+The launcher binds every validator to `0.0.0.0`, dials peers by the LAN
+address, writes its generated configs to `data/lan-configs/`, and keeps one
+port per validator for both UDP and TCP. The certificates are ML-DSA-65 and
+the TLS name check uses the `citizen.local` subject alternative name, so LAN
+addresses need no certificate changes.
+
+Firewall notes: allow the peer ports (9210-9212 for the triolet) on both UDP
+and TCP to keep both transports available; allowing only TCP still syncs with
+`transport = "tcp"`.
+
+> The TLS-over-TCP path uses the same rustls provider and the same certificate
+> chain as QUIC, so the handshake stays post-quantum (X25519MLKEM768 key
+> exchange plus ML-DSA-65 certificate authentication) on both transports.
+
 3. In another shell, issue API reads/writes against any node (e.g. using `curl`
    against `http://127.0.0.1:8081`).
 4. Press `Ctrl+C` in the launcher to stop all nodes cleanly.
