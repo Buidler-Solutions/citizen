@@ -200,9 +200,37 @@ The triolet localnet configs bootstrap `checkpoint.anchor` on all three validato
 
 Validator TOML can set `signing_scheme = "hybrid-ed25519-mldsa65"` plus `mldsa_signing_key_hex`. Commit proofs are aggregated per scheme, so a validator set must be uniformly hybrid or uniformly Ed25519: the node refuses to start when its own scheme and a configured validator's `hybrid_public_key` disagree, instead of stalling at the first block. Migrating a network means switching every validator in one coordinated rollout. Peers publish `hybrid_public_key` on `ValidatorMetadata`. Hybrid prevotes are verified over `citizen.prevote.v1`. Because that domain is distinct from `citizen.commit.v1`, a hybrid prevote also carries `commit_signature` so the one-round protocol can assemble a verifying commit proof.
 
-### Transport (X25519MLKEM768)
+### Transport (X25519MLKEM768 plus ML-DSA-65 certificates)
 
-`citizen-network` builds with the `pq-tls` feature by default, which compiles rustls with the `aws-lc-rs` provider and `prefer-post-quantum`. QUIC then negotiates `X25519MLKEM768` ahead of the classical groups, and the node logs `pq_tls=true` when a QUIC endpoint starts. `cargo build --no-default-features` keeps the *ring* provider for builds where the C toolchain is unavailable; `citizen_network::PQ_TLS_ENABLED` reports which provider a binary carries, and a unit test asserts the key-exchange list matches the feature. Release builds cross-compile `aws-lc-sys` for `aarch64-unknown-linux-gnu`, so `protocol-release.yml` passes the aarch64 `CC`/`CXX`/`AR` and the workflow installs `libclang-dev` for bindgen.
+`citizen-network` builds with the `pq-tls` feature by default, which compiles
+rustls with the `aws-lc-rs` provider and `prefer-post-quantum`. QUIC then
+negotiates `X25519MLKEM768` ahead of the classical groups.
+`cargo build --no-default-features` keeps the *ring* provider for builds where
+the C toolchain is unavailable; `citizen_network::PQ_TLS_ENABLED` reports which
+provider a binary carries, and a unit test asserts the key-exchange list
+matches the feature. Release builds cross-compile `aws-lc-sys` for
+`aarch64-unknown-linux-gnu`, so `protocol-release.yml` passes the aarch64
+`CC`/`CXX`/`AR` and the workflow installs `libclang-dev` for bindgen.
+
+Certificate authentication is ML-DSA-65 as well. `citizen-pq-certgen`
+(`tools/pq-certgen`) generates the localnet CA and validator leaf
+certificates, and `scripts/generate_localnet_quic_certs.sh` calls it, so
+`run_solo.sh`, `run_triolet.sh`, and `run_localnet.sh --fresh` all produce an
+ML-DSA-65 chain. rustls signs the TLS 1.3 CertificateVerify with the ML-DSA
+key and the vendored webpki verifies the ML-DSA chain, so both halves of the
+handshake are post-quantum: the key exchange and the certificate signatures.
+`cargo test -p citizen-pq-certgen` runs a real QUIC handshake over an ML-DSA-65
+chain to keep that property covered.
+
+One implementation note matters for reviewers: quinn's convenience
+constructors (`with_single_cert`, `with_root_certificates`) select their
+provider through an internal feature check that prefers *ring* whenever the
+ring feature is compiled in, and every build here compiles ring. `PeerNetwork`
+therefore builds the rustls server and client configs with
+`builder_with_provider(default_crypto_provider())` and wraps them in
+`QuicServerConfig`/`QuicClientConfig`. Without that, a `pq-tls` build would
+boot with the classical provider and silently skip X25519MLKEM768 and
+ML-DSA certificates.
 
 ### Peer handshake identity
 

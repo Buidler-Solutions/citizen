@@ -19,6 +19,7 @@ members = [
     "crates/contract-sdk",
     "crates/contract-derive",
     "tools/validator-keygen",
+    "tools/pq-certgen",
 ]
 resolver = "2"
 exclude = ["fuzz"]

@@ -1056,18 +1056,42 @@ impl QuicNetwork {
         }
         let transport = Arc::new(transport);
 
-        let mut server_config = ServerConfig::with_single_cert(certificate_chain, private_key)
+        // Build the rustls configs with an explicit provider. quinn's
+        // convenience constructors (with_single_cert, with_root_certificates)
+        // pick their provider through an internal cfg that prefers *ring*
+        // whenever the ring feature is compiled in, which is the case for
+        // every build here. Building with `default_crypto_provider()` means a
+        // pq-tls build really negotiates X25519MLKEM768 (and can present an
+        // ML-DSA certificate chain) instead of silently falling back to the
+        // classical provider.
+        let provider = default_crypto_provider();
+        let rustls_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(ProtocolError::storage)?
+            .with_no_client_auth()
+            .with_single_cert(certificate_chain, private_key)
             .map_err(ProtocolError::storage)?;
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_server)
+            .map_err(ProtocolError::storage)?;
+        let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server));
         server_config.transport_config(Arc::clone(&transport));
         let endpoint =
             Endpoint::server(server_config, bind_addr).map_err(ProtocolError::storage)?;
         let mut client_cfg = if tls_config_configured {
             let mut roots = RootCertStore::empty();
             let _ = roots.add_parsable_certificates(root_certs);
-            ClientConfig::with_root_certificates(roots.into()).map_err(ProtocolError::storage)?
+            let rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(ProtocolError::storage)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_client)
+                .map_err(ProtocolError::storage)?;
+            ClientConfig::new(Arc::new(quic_crypto))
         } else {
-            let provider = default_crypto_provider();
-            let rustls_client = rustls::ClientConfig::builder()
+            let rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(ProtocolError::storage)?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
                 .with_no_client_auth();

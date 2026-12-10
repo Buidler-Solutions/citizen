@@ -1,0 +1,12 @@
+[package]
+name = "citizen-pq-certgen"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs_unstable"] }
+
+[dev-dependencies]
+quinn = { workspace = true, features = ["rustls-aws-lc-rs"] }
+tokio = { workspace = true }
