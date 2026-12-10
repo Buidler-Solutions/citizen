@@ -79,11 +79,44 @@ Request:
 Response:
 
 - `challengeId`
+- `scheme` (echoes the requested scheme, `evm` by default)
 - `nonce`
 - `message`
 - `typedData` (EIP-712 payload for `ctzn_signTypedData_v4`)
 - `issuedAt`
 - `expiresAt`
+
+### Post-quantum login (`citizen_hybrid_ed25519_mldsa65`)
+
+Classical schemes (`citizen_ed25519`, `evm`) are forgeable by a quantum computer.
+Wallets can log in with a hybrid key instead, using the same wire format as
+`wallet/browser/src/pqsign.ts`:
+
+| Item | Layout |
+|---|---|
+| Public key | `ed25519 (32 bytes) || ML-DSA-65 (1952 bytes)`, hex |
+| Signature | `hybrid-ed25519-mldsa65:` + hex of `ed25519 sig (64) || ML-DSA-65 sig (3309)` |
+| Signing input | `citizen.login.v1` + `0x00` + `hybrid-ed25519-mldsa65` + `0x00` + `message` |
+
+`POST /auth/challenge` with `{"scheme": "citizen_hybrid_ed25519_mldsa65",
+"address": "ctzn:...", "publicKey": "<hybrid public key hex>"}`. The address must
+derive from the Ed25519 half (`ctzn:` plus the first 40 hex of its SHA-256), so
+the account identity does not change when a wallet adds a PQ key. Both signature
+halves are verified; a valid Ed25519 half alone is not enough.
+
+Enrolment happens on the first successful hybrid verification and is persisted.
+`AUTH_REQUIRE_HYBRID` then decides what happens to classical logins:
+
+| Value | Behaviour |
+|---|---|
+| `enrolled` (default) | classical login refused for wallets that hold a hybrid key |
+| `off` | classical logins keep working after enrolment |
+| `always` | classical logins refused for every wallet (cutover) |
+
+A refused classical attempt returns `403` with `error: "hybrid login required for
+this wallet"` and the active policy, and is written to the audit log as
+`classical_login_refused`. A hybrid key rotation for an already-enrolled address
+is refused with `409` until the old key is removed from the state file.
 
 ### `POST /auth/verify`
 

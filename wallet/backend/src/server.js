@@ -1,9 +1,10 @@
-import { createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify as verifySignature } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { URL } from "node:url";
 import { verifyMessage, verifyTypedData } from "ethers";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 const PORT = Number(process.env.PORT ?? 4499);
 const CHALLENGE_TTL_MS = Number(process.env.AUTH_CHALLENGE_TTL_MS ?? 5 * 60 * 1000);
@@ -15,6 +16,16 @@ const SESSION_SIGNING_SECRET = process.env.AUTH_SESSION_SECRET ?? "dev-insecure-
 const SESSION_SIGNING_SECRETS = process.env.AUTH_SESSION_SECRETS ?? "";
 const TOKEN_ISSUER = process.env.AUTH_TOKEN_ISSUER ?? "citizen-wallet-auth-backend";
 const TOKEN_AUDIENCE = process.env.AUTH_TOKEN_AUDIENCE ?? "citizen-dapps";
+
+// Post-quantum login policy for classical challenge schemes:
+//   off      classical wallets keep working even after they enroll a hybrid key
+//   enrolled classical schemes are refused once that wallet has a hybrid key
+//   always   classical schemes are refused for every wallet (cutover)
+const REQUIRE_HYBRID = ["off", "enrolled", "always"].includes(
+  (process.env.AUTH_REQUIRE_HYBRID ?? "enrolled").trim().toLowerCase(),
+)
+  ? (process.env.AUTH_REQUIRE_HYBRID ?? "enrolled").trim().toLowerCase()
+  : "enrolled";
 
 const ALLOWED_NETWORKS = new Set(["mainnet", "futurenet", "testnet", "localnode"]);
 const ALLOWED_ORIGINS = new Set(
@@ -156,7 +167,11 @@ function persistState() {
   ensureDataDir();
   const payload = {
     challenges: Array.from(challenges.values()),
-    sessions: Array.from(sessions.values())
+    sessions: Array.from(sessions.values()),
+    hybridEnrollments: Array.from(hybridEnrollments.entries()).map(([address, keys]) => ({
+      address,
+      ...keys,
+    }))
   };
   fs.writeFileSync(statePath, JSON.stringify(payload, null, 2));
 }
@@ -179,6 +194,21 @@ function loadState() {
         continue;
       }
       sessions.set(session.sessionId, session);
+    }
+    for (const enrollment of Array.isArray(raw.hybridEnrollments) ? raw.hybridEnrollments : []) {
+      if (
+        typeof enrollment?.address !== "string" ||
+        typeof enrollment?.ed25519PublicKey !== "string" ||
+        typeof enrollment?.mldsaPublicKey !== "string"
+      ) {
+        continue;
+      }
+      hybridEnrollments.set(enrollment.address, {
+        publicKeyHex: `${enrollment.ed25519PublicKey}${enrollment.mldsaPublicKey}`,
+        ed25519PublicKey: enrollment.ed25519PublicKey,
+        mldsaPublicKey: enrollment.mldsaPublicKey,
+        enrolledAt: Number(enrollment.enrolledAt ?? now),
+      });
     }
   } catch {
     appendAudit("state_load_error");
@@ -263,6 +293,117 @@ function verifyEd25519ChallengeSignature(publicKeyHex, message, signature) {
   } catch {
     return false;
   }
+}
+
+// Hybrid (post-quantum) login. The wire format matches wallet/browser/src/pqsign.ts:
+// public key   = ed25519 (32 bytes) || ML-DSA-65 (1952 bytes)
+// signature    = "hybrid-ed25519-mldsa65:" || ed25519 sig (64) || ML-DSA-65 sig (3309)
+// signing input = domain || 0x00 || scheme label || 0x00 || challenge message
+const HYBRID_SIGNATURE_LABEL = "hybrid-ed25519-mldsa65";
+const HYBRID_CHALLENGE_SCHEME = "citizen_hybrid_ed25519_mldsa65";
+const HYBRID_LOGIN_DOMAIN = "citizen.login.v1";
+const ED25519_PUBLIC_KEY_BYTES = 32;
+const MLDSA65_PUBLIC_KEY_BYTES = 1952;
+const HYBRID_PUBLIC_KEY_BYTES = ED25519_PUBLIC_KEY_BYTES + MLDSA65_PUBLIC_KEY_BYTES;
+const ED25519_SIGNATURE_BYTES = 64;
+const MLDSA65_SIGNATURE_BYTES = 3309;
+const HYBRID_SIGNATURE_BYTES = ED25519_SIGNATURE_BYTES + MLDSA65_SIGNATURE_BYTES;
+
+// address -> { ed25519PublicKey, mldsaPublicKey, enrolledAt }. Persisted so the
+// "classical logins are refused once a hybrid key exists" policy survives a
+// restart, unlike challenges and sessions which expire.
+const hybridEnrollments = new Map();
+
+function strictHexBytes(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!/^[0-9a-f]*$/.test(trimmed) || trimmed.length % 2 !== 0) return null;
+  return Buffer.from(trimmed, "hex");
+}
+
+function normalizeHybridPublicKey(value) {
+  const bytes = strictHexBytes(value);
+  if (!bytes || bytes.length !== HYBRID_PUBLIC_KEY_BYTES) return null;
+  return {
+    publicKeyHex: bytes.toString("hex"),
+    ed25519PublicKey: bytes.subarray(0, ED25519_PUBLIC_KEY_BYTES).toString("hex"),
+    mldsaPublicKey: bytes
+      .subarray(ED25519_PUBLIC_KEY_BYTES, HYBRID_PUBLIC_KEY_BYTES)
+      .toString("hex"),
+  };
+}
+
+// The account address stays derived from the classical key so existing wallets
+// keep their identity. Quantum resistance comes from the policy requiring the
+// ML-DSA half, not from the address.
+function citizenAddressFromEd25519PublicKey(ed25519PublicKeyHex) {
+  const bytes = strictHexBytes(ed25519PublicKeyHex);
+  if (!bytes || bytes.length !== ED25519_PUBLIC_KEY_BYTES) return null;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  return `ctzn:${digest.slice(0, 40)}`;
+}
+
+function hybridSigningPreimage(message) {
+  const domainBytes = Buffer.from(HYBRID_LOGIN_DOMAIN, "utf8");
+  const labelBytes = Buffer.from(HYBRID_SIGNATURE_LABEL, "utf8");
+  const messageBytes = Buffer.from(message, "utf8");
+  return Buffer.concat([
+    domainBytes,
+    Buffer.from([0]),
+    labelBytes,
+    Buffer.from([0]),
+    messageBytes,
+  ]);
+}
+
+function parseHybridSignature(signature) {
+  if (typeof signature !== "string") return null;
+  const prefix = `${HYBRID_SIGNATURE_LABEL}:`;
+  if (!signature.startsWith(prefix)) return null;
+  const bytes = strictHexBytes(signature.slice(prefix.length));
+  if (!bytes || bytes.length !== HYBRID_SIGNATURE_BYTES) return null;
+  return bytes;
+}
+
+function verifyHybridChallengeSignature(publicKeys, message, signature) {
+  const signatureBytes = parseHybridSignature(signature);
+  if (!signatureBytes) return false;
+  const preimage = hybridSigningPreimage(message);
+  const ed25519Signature = signatureBytes.subarray(0, ED25519_SIGNATURE_BYTES);
+  const mldsaSignature = signatureBytes.subarray(ED25519_SIGNATURE_BYTES);
+
+  try {
+    const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+    const ed25519Key = createPublicKey({
+      key: Buffer.concat([
+        spkiPrefix,
+        Buffer.from(publicKeys.ed25519PublicKey, "hex"),
+      ]),
+      format: "der",
+      type: "spki",
+    });
+    if (!verifySignature(null, preimage, ed25519Key, ed25519Signature)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  try {
+    return ml_dsa65.verify(
+      mldsaSignature,
+      preimage,
+      Buffer.from(publicKeys.mldsaPublicKey, "hex"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function classicalLoginRefused(address) {
+  if (REQUIRE_HYBRID === "always") return true;
+  if (REQUIRE_HYBRID !== "enrolled") return false;
+  return hybridEnrollments.has(address);
 }
 
 function linkAuthorized(req, session, tokenField) {
@@ -501,7 +642,10 @@ const server = http.createServer(async (req, res) => {
         sessionTtlSeconds: Math.floor(SESSION_TTL_MS / 1000),
         activeChallenges: challenges.size,
         activeSessions: sessions.size,
-        allowedOrigins: Array.from(ALLOWED_ORIGINS)
+        allowedOrigins: Array.from(ALLOWED_ORIGINS),
+        requireHybrid: REQUIRE_HYBRID,
+        hybridEnrolled: hybridEnrollments.size,
+        hybridScheme: HYBRID_CHALLENGE_SCHEME
       },
       origin
     );
@@ -854,7 +998,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     const scheme = typeof body.scheme === "string" ? body.scheme.trim().toLowerCase() : "";
-    const citizenScheme = scheme === "citizen_ed25519";
+    const hybridScheme = scheme === HYBRID_CHALLENGE_SCHEME;
+    const citizenScheme = scheme === "citizen_ed25519" || hybridScheme;
     const wallet = citizenScheme
       ? normalizeCitizenAddress(body.address)
       : normalizeWallet(body.wallet);
@@ -864,24 +1009,59 @@ const server = http.createServer(async (req, res) => {
         422,
         {
           error: citizenScheme
-            ? "address must be a ctzn:<40 hex> citizen address for scheme citizen_ed25519"
+            ? `address must be a ctzn:<40 hex> citizen address for scheme ${scheme || "citizen_ed25519"}`
             : "wallet must be a 0x-prefixed 20-byte hex address",
         },
         origin,
       );
       return;
     }
-    const publicKey = citizenScheme ? normalizeEd25519PublicKey(body.publicKey) : null;
-    if (citizenScheme && !publicKey) {
-      writeJson(res, 422, { error: "publicKey must be a 32-byte Ed25519 public key hex" }, origin);
-      return;
+    let publicKey = null;
+    if (hybridScheme) {
+      const hybridKeys = normalizeHybridPublicKey(body.publicKey);
+      if (!hybridKeys) {
+        writeJson(
+          res,
+          422,
+          { error: `publicKey must be ${HYBRID_PUBLIC_KEY_BYTES} bytes of hex (Ed25519 then ML-DSA-65)` },
+          origin,
+        );
+        return;
+      }
+      const derivedAddress = citizenAddressFromEd25519PublicKey(hybridKeys.ed25519PublicKey);
+      if (derivedAddress !== wallet) {
+        writeJson(
+          res,
+          422,
+          { error: "address does not match the Ed25519 half of the hybrid public key" },
+          origin,
+        );
+        return;
+      }
+      const enrolled = hybridEnrollments.get(wallet);
+      if (enrolled && enrolled.publicKeyHex !== hybridKeys.publicKeyHex) {
+        writeJson(
+          res,
+          409,
+          { error: "wallet already enrolled a different hybrid key; revoke it before rotating" },
+          origin,
+        );
+        return;
+      }
+      publicKey = hybridKeys;
+    } else if (citizenScheme) {
+      publicKey = normalizeEd25519PublicKey(body.publicKey);
+      if (!publicKey) {
+        writeJson(res, 422, { error: "publicKey must be a 32-byte Ed25519 public key hex" }, origin);
+        return;
+      }
     }
 
     const now = Date.now();
     const challenge = {
       id: randomUUID(),
       wallet,
-      scheme: citizenScheme ? "citizen_ed25519" : "evm",
+      scheme: hybridScheme ? HYBRID_CHALLENGE_SCHEME : citizenScheme ? "citizen_ed25519" : "evm",
       publicKey,
       domain: typeof body.domain === "string" && body.domain.trim() ? body.domain.trim() : "unknown-domain",
       uri: typeof body.uri === "string" && body.uri.trim() ? body.uri.trim() : "unknown-uri",
@@ -910,6 +1090,7 @@ const server = http.createServer(async (req, res) => {
       {
         challengeId: challenge.id,
         wallet: challenge.wallet,
+        scheme: challenge.scheme,
         domain: challenge.domain,
         uri: challenge.uri,
         network: challenge.network,
@@ -937,7 +1118,10 @@ const server = http.createServer(async (req, res) => {
       ? body.signatureMethod
       : "personal_sign";
     const storedChallenge = challenges.get(challengeId);
-    const citizenScheme = storedChallenge?.scheme === "citizen_ed25519"
+    const hybridScheme = storedChallenge?.scheme === HYBRID_CHALLENGE_SCHEME
+      || body.scheme === HYBRID_CHALLENGE_SCHEME;
+    const citizenScheme = hybridScheme
+      || storedChallenge?.scheme === "citizen_ed25519"
       || body.scheme === "citizen_ed25519";
     const wallet = citizenScheme
       ? normalizeCitizenAddress(body.address)
@@ -982,8 +1166,41 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Once a wallet has enrolled a hybrid key, a classical signature from that
+    // same address is no longer sufficient, even if it verifies.
+    if (challenge.scheme !== HYBRID_CHALLENGE_SCHEME && classicalLoginRefused(challenge.wallet)) {
+      appendAudit("classical_login_refused", {
+        challengeId,
+        wallet: challenge.wallet,
+        scheme: challenge.scheme,
+        policy: REQUIRE_HYBRID,
+        ipAddress,
+      });
+      writeJson(
+        res,
+        403,
+        {
+          error: "hybrid login required for this wallet",
+          scheme: HYBRID_CHALLENGE_SCHEME,
+          policy: REQUIRE_HYBRID,
+        },
+        origin,
+      );
+      return;
+    }
+
     let signatureValid;
-    if (challenge.scheme === "citizen_ed25519") {
+    if (challenge.scheme === HYBRID_CHALLENGE_SCHEME) {
+      if (!challenge.publicKey?.ed25519PublicKey || !challenge.publicKey?.mldsaPublicKey) {
+        writeJson(res, 422, { error: "challenge is missing its hybrid public key" }, origin);
+        return;
+      }
+      signatureValid = verifyHybridChallengeSignature(
+        challenge.publicKey,
+        challenge.message,
+        signature,
+      );
+    } else if (challenge.scheme === "citizen_ed25519") {
       if (!challenge.publicKey) {
         writeJson(res, 422, { error: "challenge is missing its Ed25519 public key" }, origin);
         return;
@@ -1020,10 +1237,35 @@ const server = http.createServer(async (req, res) => {
 
     challenge.consumed = true;
     challenge.consumedAt = Date.now();
+
+    // A verified hybrid login is also the enrolment: from now on the classical
+    // scheme for this address is refused under the default policy.
+    if (challenge.scheme === HYBRID_CHALLENGE_SCHEME && challenge.publicKey) {
+      const alreadyEnrolled = hybridEnrollments.get(challenge.wallet);
+      if (!alreadyEnrolled) {
+        hybridEnrollments.set(challenge.wallet, {
+          publicKeyHex: challenge.publicKey.publicKeyHex,
+          ed25519PublicKey: challenge.publicKey.ed25519PublicKey,
+          mldsaPublicKey: challenge.publicKey.mldsaPublicKey,
+          enrolledAt: Date.now(),
+        });
+        appendAudit("hybrid_key_enrolled", {
+          wallet: challenge.wallet,
+          mldsaPublicKey: challenge.publicKey.mldsaPublicKey,
+          ipAddress,
+        });
+      }
+    }
+
     const session = {
       sessionId: randomUUID(),
       wallet: challenge.wallet,
-      publicKey: challenge.scheme === "citizen_ed25519" ? challenge.publicKey ?? null : null,
+      scheme: challenge.scheme,
+      publicKey: challenge.scheme === "evm"
+        ? null
+        : challenge.scheme === HYBRID_CHALLENGE_SCHEME
+          ? challenge.publicKey?.publicKeyHex ?? null
+          : challenge.publicKey ?? null,
       network: challenge.network,
       issuedAt: Date.now(),
       expiresAt: Date.now() + SESSION_TTL_MS,
@@ -1051,6 +1293,7 @@ const server = http.createServer(async (req, res) => {
           wallet: session.wallet,
           publicKey: session.publicKey ?? null,
           network: session.network,
+          scheme: session.scheme ?? null,
           issuedAt: new Date(session.issuedAt).toISOString(),
           expiresAt: new Date(session.expiresAt).toISOString()
         }
@@ -1091,6 +1334,7 @@ const server = http.createServer(async (req, res) => {
           wallet: session.wallet,
           publicKey: session.publicKey ?? null,
           network: session.network,
+          scheme: session.scheme ?? null,
           issuedAt: new Date(session.issuedAt).toISOString(),
           expiresAt: new Date(session.expiresAt).toISOString()
         }
