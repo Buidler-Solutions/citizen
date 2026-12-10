@@ -113,6 +113,15 @@ class _VaultScreenState extends ConsumerState<VaultScreen> {
                     ),
               ),
               const SizedBox(height: 20),
+              Text(
+                'Both options create a post-quantum wallet: an Ed25519 key plus '
+                'an ML-DSA-65 key derived from the same recovery phrase.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(ctx).colorScheme.onSurface.withValues(alpha: 0.6),
+                ),
+              ),
+              const SizedBox(height: 12),
               _WordCountOption(
                 icon: Icons.shield_outlined,
                 title: '12 Words',
@@ -302,6 +311,71 @@ class _BackupScreenState extends State<_BackupScreen> {
             ),
 
             const SizedBox(height: 24),
+            Text(
+              'Post-Quantum Login Key (Ed25519 + ML-DSA-65)',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Derived from your recovery phrase, so it is restored on any device. '
+              'Share this when a service asks you to enrol the wallet as post-quantum.',
+              style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5)),
+            ),
+            const SizedBox(height: 12),
+            FutureBuilder<String>(
+              future: CryptoService().hybridLoginPublicKeyHex(widget.wallet),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Text(
+                    'Not available on this build: ${snapshot.error}',
+                    style: const TextStyle(fontSize: 12, color: Colors.orange),
+                  );
+                }
+                final key = snapshot.data;
+                if (key == null) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  );
+                }
+                return Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).cardColor,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SelectableText(
+                        key,
+                        style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: () {
+                            Clipboard.setData(ClipboardData(text: key));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('Post-quantum login key copied')),
+                            );
+                          },
+                          icon: const Icon(Icons.copy, size: 16),
+                          label: const Text('Copy hybrid key'),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+
+            const SizedBox(height: 24),
             Text('Secret Key (Ed25519)', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 4),
             Text(
@@ -415,6 +489,43 @@ class _VaultWalletCardState extends ConsumerState<_VaultWalletCard> {
                           'Login address (derived)',
                           snapshot.data ?? 'computing...',
                         ),
+                      ),
+                      // Post-quantum login key: derived from the mnemonic, used
+                      // beside the Ed25519 key so a quantum computer cannot
+                      // forge a login for this identity.
+                      FutureBuilder<String>(
+                        future: CryptoService().hybridLoginPublicKeyHex(widget.wallet),
+                        builder: (context, snapshot) {
+                          if (snapshot.hasError) {
+                            return _detailRow(
+                              'Hybrid login key',
+                              'unavailable: ${snapshot.error}',
+                            );
+                          }
+                          final key = snapshot.data;
+                          if (key == null) {
+                            return _detailRow('Hybrid login key', 'computing...');
+                          }
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _detailRow('Hybrid login key (Ed25519 + ML-DSA-65)', key),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: TextButton.icon(
+                                  onPressed: () {
+                                    Clipboard.setData(ClipboardData(text: key));
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(content: Text('Hybrid login key copied')),
+                                    );
+                                  },
+                                  icon: const Icon(Icons.copy, size: 16),
+                                  label: const Text('Copy hybrid key'),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
                       ),
                       _detailRow('Reader DID', km.reader.did),
                       _detailRow('Reader PubKey', km.reader.publicKeyHex),

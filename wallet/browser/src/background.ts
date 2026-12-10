@@ -1256,6 +1256,7 @@ async function getCitizenKeyMaterial(walletId: string): Promise<{
     verifyingKey: string;
     algorithm: 'ed25519';
     createdAt: string;
+    loginPublicKeyHex: string | null;
   };
   reader: {
     readerDid: string;
@@ -1276,12 +1277,20 @@ async function getCitizenKeyMaterial(walletId: string): Promise<{
     x25519SecretKeyHex: toHex(readerSecret),
     mlkemSeedHex: toHex(deriveReaderMlkemSeed(readerSecret)),
   });
+  let loginPublicKeyHex: string | null = null;
+  try {
+    loginPublicKeyHex = hybridLoginIdentity(readerSecret).publicKeyHex;
+  } catch {
+    // Without the post-quantum half the wallet still logs in classically.
+    loginPublicKeyHex = null;
+  }
   return {
     signer: {
       did: signer.did,
       verifyingKey: signer.verifyingKeyHex,
       algorithm: 'ed25519',
       createdAt: signer.createdAt,
+      loginPublicKeyHex,
     },
     reader: {
       readerDid: reader.did,

@@ -107,6 +107,7 @@ type ProtocolKeyMaterial = {
     did: string;
     verifyingKey: string;
     algorithm: string;
+    loginPublicKeyHex?: string | null;
   };
   reader: {
     readerDid: string;
@@ -1563,6 +1564,16 @@ export function App() {
     await handleNetworkChange(network);
   };
 
+  const handleCopyHybridLoginKey = async () => {
+    const hybridKey = protocolKeyMaterial?.signer.loginPublicKeyHex;
+    if (!hybridKey) {
+      setStatus('This wallet did not derive a post-quantum login key.');
+      return;
+    }
+    await navigator.clipboard.writeText(hybridKey);
+    setStatus('Post-quantum login key copied to clipboard.');
+  };
+
   const handleCopySignerDid = async () => {
     const signerDid = protocolKeyMaterial?.signer.did;
     if (!signerDid || signerDid === 'Unavailable') {
@@ -1722,6 +1733,26 @@ export function App() {
                 onClick={() => void handleCopySignerDid()}
                 aria-label="Copy signer DID to clipboard"
                 title="Copy signer DID"
+              >
+                📋
+              </button>
+            </div>
+          ) : null}
+          {protocolKeyMaterial ? (
+            <div className="top-address-row">
+              <p
+                className="top-address"
+                title={protocolKeyMaterial.signer.loginPublicKeyHex ?? 'not derived'}
+              >
+                PQ login: {protocolKeyMaterial.signer.loginPublicKeyHex
+                  ? mask(protocolKeyMaterial.signer.loginPublicKeyHex)
+                  : 'unavailable'}
+              </p>
+              <button
+                className="copy-address-button"
+                onClick={() => void handleCopyHybridLoginKey()}
+                aria-label="Copy post-quantum login key"
+                title="Copy the Ed25519 + ML-DSA-65 login key"
               >
                 📋
               </button>
