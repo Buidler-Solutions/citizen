@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, createPrivateKey, sign as signWithKey } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -89,6 +89,7 @@ async function startRelay(extraEnv = {}) {
       if (response.ok) {
         return {
           baseUrl,
+          workingDirectory,
           stderr: () => stderr,
           stop: () => {
             child.kill("SIGKILL");
@@ -112,6 +113,15 @@ async function postJson(baseUrl, pathname, body) {
     body: JSON.stringify(body),
   });
   return { status: response.status, body: await response.json() };
+}
+
+async function readAudit(workingDirectory) {
+  const auditPath = path.join(workingDirectory, "data", "wallet-auth-audit.log");
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (existsSync(auditPath)) return readFileSync(auditPath, "utf8");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return "";
 }
 
 async function requestChallenge(baseUrl, payload) {
@@ -354,4 +364,37 @@ test("pairing rejects a login key that does not belong to the account", async (t
   );
   assert.equal(approved.status, 422, JSON.stringify(approved.body));
   assert.match(approved.body.error, /does not match/);
+});
+
+test("pairing records why a wallet could not offer a post-quantum key", async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.stop());
+  const { account, reader } = pairingKeys(47);
+
+  const session = await createLinkSession(relay.baseUrl);
+  const approved = await postJson(
+    relay.baseUrl,
+    `/link/sessions/${session.sessionId}/approve`,
+    {
+      account: {
+        ...account,
+        loginPublicKeyUnavailable: "PqWrapException(-1): citizen-pq-wasm has no memory export",
+      },
+      reader,
+    },
+  );
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+
+  const status = await fetch(`${relay.baseUrl}/link/sessions/${session.sessionId}`, {
+    headers: { authorization: `Bearer ${session.dappToken}` },
+  });
+  const body = await status.json();
+  assert.equal(body.account.loginPublicKeyHex, null);
+  assert.match(body.account.loginPublicKeyUnavailable, /no memory export/);
+
+  const audit = await readAudit(relay.workingDirectory);
+  assert.ok(
+    audit.includes("\"event\":\"login_key_unavailable\""),
+    "expected an audit entry for the unavailable login key",
+  );
 });

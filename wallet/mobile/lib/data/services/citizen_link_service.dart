@@ -61,6 +61,9 @@ class LinkActiveSession {
   final String dappName;
   final String dappUrl;
   final DateTime? expiresAt;
+  /// Non-null when this wallet could not prepare its post-quantum login key,
+  /// so the dApp will be told the login is classical and why.
+  final String? loginPublicKeyUnavailable;
 
   const LinkActiveSession({
     required this.sessionId,
@@ -69,6 +72,7 @@ class LinkActiveSession {
     required this.dappName,
     required this.dappUrl,
     this.expiresAt,
+    this.loginPublicKeyUnavailable,
   });
 }
 
@@ -156,21 +160,45 @@ class CitizenLinkService {
     );
   }
 
+  /// Fails loudly when the pairing relay cannot be reached from this device,
+  /// which is usually the LAN address in the QR code pointing at a network the
+  /// phone is not on.
+  Future<void> assertRelayReachable(String relayBaseUrl) async {
+    final base = relayBaseUrl.replaceAll(RegExp(r'/+$'), '');
+    try {
+      final response = await _client
+          .get(Uri.parse('$base/health'))
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200) {
+        throw Exception('health returned ${response.statusCode}');
+      }
+    } on Exception catch (error) {
+      throw Exception(
+        'Wallet auth relay at $base is not reachable from this device '
+        '($error). Check that the phone is on the same network and that the '
+        'QR code points at an address it can open.',
+      );
+    }
+  }
+
   Future<LinkActiveSession> approveSession({
     required LinkSessionMeta meta,
     required StoredWallet wallet,
   }) async {
+    await assertRelayReachable(meta.relayBaseUrl);
     final signer = await _crypto.getOrCreateProtocolSigner(wallet);
     final reader = await _crypto.getOrCreateEncryptionReaderKey(wallet);
     final address = await citizenAddressForVerifyingKey(signer.verifyingKeyHex);
     // Publish the hybrid login key so a dApp can request a post-quantum login
-    // challenge. Pairing still works when the WASM module cannot load, it just
-    // stays classical.
+    // challenge. When the key cannot be prepared the reason travels with the
+    // approval, so the dApp can say why the login is classical instead of
+    // silently degrading.
     String? loginPublicKeyHex;
+    String? loginPublicKeyUnavailable;
     try {
       loginPublicKeyHex = await _crypto.hybridLoginPublicKeyHex(wallet);
-    } catch (_) {
-      loginPublicKeyHex = null;
+    } catch (error) {
+      loginPublicKeyUnavailable = error.toString();
     }
     final response = await _client.post(
       Uri.parse('${meta.relayBaseUrl}/link/sessions/${meta.sessionId}/approve'),
@@ -181,6 +209,8 @@ class CitizenLinkService {
           'did': signer.did,
           'publicKey': signer.verifyingKeyHex,
           if (loginPublicKeyHex != null) 'loginPublicKeyHex': loginPublicKeyHex,
+          if (loginPublicKeyUnavailable != null)
+            'loginPublicKeyUnavailable': loginPublicKeyUnavailable,
         },
         'reader': {
           'did': reader.did,
@@ -204,6 +234,7 @@ class CitizenLinkService {
       dappName: meta.dappName,
       dappUrl: meta.dappUrl,
       expiresAt: DateTime.tryParse(body['expiresAt'] as String? ?? ''),
+      loginPublicKeyUnavailable: loginPublicKeyUnavailable,
     );
   }
 

@@ -14,6 +14,7 @@ type LinkStatusResponse = {
     did: string;
     publicKey?: string;
     loginPublicKeyHex?: string | null;
+    loginPublicKeyUnavailable?: string | null;
   } | null;
 };
 
@@ -101,6 +102,7 @@ export async function fetchLinkAccount(session: CitizenLinkSession): Promise<{
   did: string;
   publicKey?: string;
   loginPublicKeyHex: string | null;
+  loginPublicKeyUnavailable: string | null;
 } | null> {
   const response = await fetch(`${session.baseUrl}/link/sessions/${session.sessionId}`, {
     headers: { authorization: `Bearer ${session.dappToken}` },
@@ -113,6 +115,7 @@ export async function fetchLinkAccount(session: CitizenLinkSession): Promise<{
     did: body.account.did,
     publicKey: body.account.publicKey,
     loginPublicKeyHex: body.account.loginPublicKeyHex ?? null,
+    loginPublicKeyUnavailable: body.account.loginPublicKeyUnavailable ?? null,
   };
 }
 

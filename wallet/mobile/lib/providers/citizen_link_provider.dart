@@ -240,6 +240,11 @@ class CitizenLinkNotifier extends StateNotifier<CitizenLinkState> {
         sessions: next,
         clearPendingMeta: true,
         clearNotice: true,
+        notice: session.loginPublicKeyUnavailable == null
+            ? null
+            : 'Paired. Post-quantum login is unavailable on this device, so '
+                'the dApp will receive a classical signature: '
+                '${session.loginPublicKeyUnavailable}',
       );
       await _persistSessions(next);
       _startPolling();

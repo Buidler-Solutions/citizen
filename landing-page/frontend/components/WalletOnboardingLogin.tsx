@@ -53,6 +53,8 @@ type WalletTransport = {
   // Hybrid login public key (Ed25519 then ML-DSA-65), published by the wallet
   // when it supports post-quantum login.
   loginPublicKeyHex?: string | null;
+  // Set when the wallet tried to publish that key and could not.
+  loginPublicKeyUnavailable?: string | null;
   close?: () => Promise<void>;
 };
 
@@ -197,11 +199,22 @@ export function WalletOnboardingLogin() {
     const hybridKey = normalizeHybridLoginKey(
       transport.loginPublicKeyHex ?? signerResult?.loginPublicKeyHex,
     );
-    const useHybrid = hybridKey !== null && hybridKey.ed25519PublicKeyHex === signerPublicKey;
+    const hybridKeyMismatch =
+      hybridKey !== null && hybridKey.ed25519PublicKeyHex !== signerPublicKey;
+    const useHybrid = hybridKey !== null && !hybridKeyMismatch;
     const scheme: LoginScheme = useHybrid
       ? 'citizen_hybrid_ed25519_mldsa65'
       : 'citizen_ed25519';
     const challengePublicKey = useHybrid ? hybridKey.publicKeyHex : signerPublicKey;
+    const classicalReason = useHybrid
+      ? ''
+      : hybridKeyMismatch
+        ? ' the wallet offered a post-quantum key that does not match its account key'
+        : transport.loginPublicKeyUnavailable
+          ? ` the wallet could not prepare a post-quantum key (${transport.loginPublicKeyUnavailable})`
+          : transport.loginPublicKeyHex === undefined && !signerResult?.loginPublicKeyHex
+            ? ' this wallet did not offer a post-quantum key'
+            : '';
 
     const challengeResponse = await fetch(`${authApiUrl}/auth/challenge`, {
       method: 'POST',
@@ -251,7 +264,7 @@ export function WalletOnboardingLogin() {
     window.localStorage.setItem(AUTH_SESSION_KEY, token);
     await syncWalletHandshakeState();
     setStatus(
-      `Wallet login successful via ${transport.label} (${useHybrid ? 'post-quantum' : 'classical'} signature). `
+      `Wallet login successful via ${transport.label} (${useHybrid ? 'post-quantum' : `classical signature,${classicalReason}`}). `
       + `Signer ${DID_KEY_PREFIX}${signerPublicKey.slice(0, 12)}… (derived login id ${citizenAddress}).`,
     );
   }, [authApiUrl, deriveCitizenAddress, normalizeSignerPublicKey, syncWalletHandshakeState]);
@@ -313,6 +326,7 @@ export function WalletOnboardingLogin() {
       await runAuthFlow({
         label: 'mobile app',
         loginPublicKeyHex: account?.loginPublicKeyHex ?? null,
+        loginPublicKeyUnavailable: account?.loginPublicKeyUnavailable ?? null,
         getSigner: async () => (await linkRequest(
           linkedSession,
           'ctzn_getCitizenSigner',

@@ -118,6 +118,19 @@ this wallet"` and the active policy, and is written to the audit log as
 `classical_login_refused`. A hybrid key rotation for an already-enrolled address
 is refused with `409` until the old key is removed from the state file.
 
+Wallets publish the hybrid key when they approve a pairing:
+`account.loginPublicKeyHex` on `POST /link/sessions/:id/approve`, validated so
+its Ed25519 half matches `account.publicKey` and derives `account.address`. A
+wallet that cannot prepare the key still pairs, and reports the reason as
+`account.loginPublicKeyUnavailable`, which the relay stores on the session
+(readable on `GET /link/sessions/:id`) and audits as `login_key_unavailable`. A
+dApp should then request the classical scheme and tell the user why, rather than
+degrading without explanation.
+
+Pairing also needs a network path from the wallet to the relay origin in the QR
+code. Wallets check `GET /health` before approving and surface an unreachable
+relay as a pairing error instead of a generic failure.
+
 ### `POST /auth/verify`
 
 Request:

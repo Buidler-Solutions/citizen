@@ -746,6 +746,9 @@ const server = http.createServer(async (req, res) => {
     const did = typeof account.did === "string" ? account.did.trim() : "";
     const publicKey = normalizeEd25519PublicKey(account.publicKey);
     const loginKeys = normalizeHybridPublicKey(account.loginPublicKeyHex);
+    const loginKeyUnavailable = typeof account.loginPublicKeyUnavailable === "string"
+      ? account.loginPublicKeyUnavailable.trim().slice(0, 240)
+      : "";
     const readerDid = typeof reader.did === "string" ? reader.did.trim() : "";
     const readerX25519 = typeof reader.x25519PublicKeyHex === "string"
       ? reader.x25519PublicKeyHex.trim().toLowerCase()
@@ -789,7 +792,16 @@ const server = http.createServer(async (req, res) => {
       did,
       publicKey,
       loginPublicKeyHex: loginKeys?.publicKeyHex ?? null,
+      loginPublicKeyUnavailable: loginKeyUnavailable || null,
     };
+    if (loginKeyUnavailable) {
+      appendAudit("login_key_unavailable", {
+        sessionId: session.id,
+        address,
+        reason: loginKeyUnavailable,
+        ipAddress,
+      });
+    }
     session.reader = { did: readerDid, x25519PublicKeyHex: readerX25519, mlkemPublicKeyHex: readerMlkem };
     session.status = "active";
     appendAudit("link_session_approved", { sessionId: session.id, address, ipAddress });
@@ -827,6 +839,7 @@ const server = http.createServer(async (req, res) => {
               did: session.account.did,
               publicKey: session.account.publicKey,
               loginPublicKeyHex: session.account.loginPublicKeyHex ?? null,
+              loginPublicKeyUnavailable: session.account.loginPublicKeyUnavailable ?? null,
             }
           : null,
         expiresAt: new Date(session.expiresAt).toISOString(),
