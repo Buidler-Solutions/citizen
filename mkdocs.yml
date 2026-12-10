@@ -90,6 +90,7 @@ nav:
       - Desktop Wallet: wallets/desktop.md
       - CLI Wallet: wallets/cli.md
       - WalletConnect: wallets/walletconnect.md
+      - Post-Quantum Login: wallets/post-quantum-login.md
       - Key Derivation: wallets/key-derivation.md
       - Backup Vault: wallets/backup.md
   - SDK:

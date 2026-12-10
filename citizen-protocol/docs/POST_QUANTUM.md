@@ -38,6 +38,29 @@ What this is not: the implementations are not FIPS 140-3 or CAVP-validated modul
 | SLH-DSA-128s primitives (keygen, sign, verify over `citizen.checkpoint.v1`) | Implemented | `crates/pqsign`, `tools/validator-keygen` |
 | SLH-DSA-128s checkpoint anchor verification (`checkpoint_anchor_policy`) | Implemented | `crates/ledger` |
 | Periodic anchor emission by the node (`checkpoint_anchor` config block) | Implemented | `crates/node` |
+| Wallet login relay with hybrid challenge scheme (`citizen_hybrid_ed25519_mldsa65`) and enrolment policy `AUTH_REQUIRE_HYBRID` | Implemented | `wallet/backend` (`src/server.js`, `test/hybrid-login.test.js`) |
+| Mobile wallet hybrid login key and ML-DSA-65 signing over the zero-import WASM module | Implemented and validated on device | `wallet/mobile` (`pq_wrap_service.dart`, `crypto_service.dart`), `crates/pq-wasm` (`pq_hybrid_public_key`, `pq_hybrid_sign`) |
+| Browser extension hybrid login key, published with `ctzn_getCitizenSigner` and used by `ctzn_signAuthChallenge` | Implemented | `wallet/browser` (`src/loginIdentity.ts`, `src/background.ts`) |
+| Onboarding site hybrid negotiation with explicit classical fallback reasons | Implemented | `landing-page/frontend` (`components/WalletOnboardingLogin.tsx`) |
+
+## Login (wallet connect) migration
+
+Login signatures are the one surface already migrated end to end, because an
+impersonated wallet is the cheapest attack against a public identity. The relay
+accepts a `citizen_hybrid_ed25519_mldsa65` challenge, verifies both halves over
+`citizen.login.v1`, and refuses a classical signature once that address has
+enrolled a hybrid key (`AUTH_REQUIRE_HYBRID=enrolled`, `always` for the global
+cutover). The account address stays derived from the Ed25519 half so identities
+do not migrate; resistance comes from the verification policy.
+
+Client side, the mobile wallet derives an ML-DSA-65 seed with HKDF-SHA256
+(`citizen.wallet.login.mldsa.v1`) and signs inside the WASM module, the browser
+extension derives the same seed with noble hashes, and both publish the hybrid
+public key during pairing so dApps can request the hybrid scheme. Failures are
+reported explicitly (`loginPublicKeyUnavailable`, unreachable relay) rather than
+silently downgrading to classical.
+
+Operator documentation: `docs/wallets/post-quantum-login.md`.
 
 ## Migration order and rationale
 
@@ -171,6 +194,6 @@ Release matrix (27 runs per scheme, 10 s each, debug profile): the `normal` scen
 
 ## Open gaps
 
-- Browser and mobile wallet account signing surfaces are still Ed25519 only. The hybrid `pqsign` module in `wallet/browser` is implemented and vector-verified but not yet wired into account creation, dApp signing, or direct submit, and mobile derives SLIP-0010 Ed25519 keys. Wiring hybrid account key material into these signing flows is the remaining writer migration step before enforcement can flip; the migration stages above schedule it ahead of the flip.
+- Login is hybrid, but the transaction and dApp signing surfaces are still Ed25519 only: account creation, `ctzn_signCitizenTx`, and direct submit derive SLIP-0010 Ed25519 keys, and the extension's `pqsign` module is vector-verified but not wired into entry signing. That remains the writer migration step before ledger enforcement can flip; the relay's login policy is independent of it and already enforced.
 - The admission manifest `validator_allowlist` carries Ed25519 keys only, so a validator's hybrid key reaches peers through config (`hybrid_public_key`) rather than through the manifest itself.
 - Anchors depend on the anchor namespace being bootstrapped with `checkpoint_anchor_policy`; the node only emits when its `checkpoint_anchor` block is configured.

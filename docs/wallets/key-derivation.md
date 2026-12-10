@@ -19,6 +19,10 @@ SLIP-0010 Hardened Derivation: m/44'/930'/0'/0'/0'
 Ed25519 Signer      X25519 Reader          
 (did:key:ed25519:)  (did:key:x25519:)      
 Transaction signing Data decryption        
+      │
+      ├──► ML-KEM-768 seed   HKDF-SHA256, "citizen.wallet.reader.mlkem.v1"
+      └──► ML-DSA-65 seed    HKDF-SHA256, "citizen.wallet.login.mldsa.v1"
+                             hybrid login signatures
 ```
 
 ## BIP39 Mnemonic
@@ -63,6 +67,22 @@ All components use hardened derivation (indicated by `'`), which is required for
 - **DID format**: `did:key:x25519:<multibase-encoded-public-key>`
 - **Derived from**: Same 32-byte secret as the Ed25519 signer
 
+### ML-DSA-65 Login Key
+
+- **Purpose**: Post-quantum half of the login signature, paired with Ed25519
+- **Derived from**: HKDF-SHA256 over the 32-byte protocol secret with info
+  `citizen.wallet.login.mldsa.v1`, output 32 bytes
+- **Public key**: `ed25519 (32) || ML-DSA-65 (1952)` bytes, hex encoded
+- **Account address**: still `ctzn:<sha256(ed25519 public key)[0:40]>`, so adding
+  the key does not change the wallet identity
+- **Interop**: the mobile wallet and the browser extension derive the same seed
+  from the same mnemonic, pinned by the shared vector
+  `be959d66bf0ab64feb272e39d68d784f41f4e0855fe63b23fc07a0cf991382b9` for a
+  secret of 32 bytes of `0x07`
+
+See [Post-Quantum Login](post-quantum-login.md) for the signature layout and the
+relay policy that requires it.
+
 ## Cross-Platform Compatibility
 
 Because all surfaces use the exact same derivation parameters:
@@ -83,3 +103,5 @@ Because all surfaces use the exact same derivation parameters:
 | **ChaCha20-Poly1305** | Hybrid transaction decryption (via X25519 ECDH) |
 | **AES-256-GCM** | Backup vault encryption (with PBKDF2 210K iterations) |
 | **PBKDF2-HMAC-SHA512** | Mnemonic → seed, backup password → key |
+| **HKDF-SHA256** | Protocol secret → ML-KEM-768 seed and ML-DSA-65 login seed |
+| **Ed25519 + ML-DSA-65** | Hybrid login signature |

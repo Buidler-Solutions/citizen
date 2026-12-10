@@ -2,6 +2,12 @@
 
 The Citizen mobile wallet no longer ships WalletConnect. Pairing now uses the Citizen-native relay protocol documented in `wallet/docs/CITIZEN_LINK_PROTOCOL.md`, which needs no third-party project id or cloud account. This document is kept as a reference for the shared `ctzn_*` method contract that both transports use.
 
+!!! tip "Post-quantum logins"
+    Login signatures can now be hybrid Ed25519 + ML-DSA-65, so a quantum
+    computer cannot forge a session for a stolen identity. See
+    [Post-Quantum Login](post-quantum-login.md) for the wire format, the relay
+    policy, and how each wallet produces the signature.
+
 ## Overview
 
 ```
@@ -52,7 +58,7 @@ const { uri } = await signClient.connect({
 
 | Method | Parameters | Returns | Use Case |
 |--------|-----------|---------|----------|
-| `ctzn_signAuthChallenge` | `{ challenge: string }` | `{ signature: base64url }` | dApp login |
+| `ctzn_signAuthChallenge` | `[message]` or `[{ message, scheme }]` | `{ signature, algorithm, loginPublicKeyHex? }` | dApp login, classical or hybrid |
 | `ctzn_signCitizenTx` | `{ payload: object }` | `{ signature: hex }` | Transaction signing |
 | `ctzn_decryptTransaction` | `{ ciphertext: string }` | `{ plaintext: string }` | Data decryption |
 | `ctzn_getKeyMaterial` | `{}` | `{ signerDid, publicKey }` | Key retrieval |
@@ -64,6 +70,8 @@ After pairing, the session exposes two accounts:
 
 - **Signer DID**: `did:key:ed25519:<hex>` - for transaction signing
 - **Reader DID**: `did:key:x25519:<hex>` - for data decryption
+- **Hybrid login key**: `account.loginPublicKeyHex` on the pairing, present only
+  when the wallet can sign post-quantum logins
 
 ### Send a Request
 
@@ -77,7 +85,20 @@ const result = await signClient.request({
   },
 });
 
-console.log(result.signature); // base64url signature
+console.log(result.signature); // base64url (classical) or hex hybrid signature
+
+// Post-quantum: ask for the hybrid scheme when the wallet published a key
+const hybrid = await signClient.request({
+  topic: session.topic,
+  chainId: 'citizen:mainnet',
+  request: {
+    method: 'ctzn_signAuthChallenge',
+    params: [{ message: 'login-challenge-12345', scheme: 'citizen_hybrid_ed25519_mldsa65' }],
+  },
+});
+
+console.log(hybrid.algorithm);        // hybrid-ed25519-mldsa65
+console.log(hybrid.loginPublicKeyHex); // 3968 hex characters
 ```
 
 ## For Wallet Users
