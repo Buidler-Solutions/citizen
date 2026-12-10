@@ -1,153 +1,97 @@
 /**
- * Ballot encryption utilities using Web Crypto API.
- * Zero external dependencies — uses P-256 ECDH + AES-256-GCM.
+ * Post-quantum ballot encryption (voter side).
  *
- * Flow:
- * 1. Election admin generates a P-256 keypair; public key goes in the
- *    OPEN_ELECTION payload as `tally_public_key`.
- * 2. Voter imports the election public key, generates an ephemeral
- *    keypair, derives a shared AES-256 key via ECDH, and encrypts
- *    the ballot selections.
- * 3. Admin decrypts each ballot using the election private key +
- *    the ballot's ephemeral public key.
+ * Hybrid KEM wrap: X25519 + ML-KEM-768, HKDF-SHA256, XChaCha20-Poly1305 (the
+ * same audited construction the protocol uses for KYC confidentiality). An
+ * adversary must break both the classical and the post-quantum KEM to
+ * recover a ballot, so ballots recorded today resist harvest-now-decrypt-
+ * later. The election admin console decrypts with the tally keyring it
+ * generated when opening the election (election-admin/src/ballotCrypto.ts).
  */
 
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
+import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { x25519 } from "@noble/curves/ed25519.js";
 
-function toBase64(bytes: ArrayBuffer): string {
-  const raw = new Uint8Array(bytes);
+import { HYBRID_KEM_WRAP_ALGORITHM, HYBRID_KEM_WRAP_VERSION, wrapDekHybrid } from "./pqkem";
+
+export const BALLOT_KEM_ALGORITHM = HYBRID_KEM_WRAP_ALGORITHM;
+export const BALLOT_WRAP_VERSION = HYBRID_KEM_WRAP_VERSION;
+
+const TEXT_ENCODER = new TextEncoder();
+const XCHACHA_NONCE_BYTES = 24;
+const DEK_BYTES = 32;
+
+export interface ElectionTallyPublicKeys {
+  x25519PublicKeyHex: string;
+  mlkemPublicKeyHex: string;
+}
+
+export interface EncryptedBallot {
+  enc_ballot: string;
+  epk: string;
+  wrapped_dek: string;
+  wrap_context: string;
+  reader_id: string;
+  wrap_version: number;
+  kem_algorithm: string;
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytes;
+}
+
+function toBase64(bytes: Uint8Array): string {
   let binary = "";
-  for (let i = 0; i < raw.length; i++) {
-    binary += String.fromCharCode(raw[i]);
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
 }
 
-function fromBase64(b64: string): ArrayBuffer {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer.slice(0);
-}
-
-export interface ElectionKeyPair {
-  publicKeyBase64: string;
-  privateKeyJwk: JsonWebKey;
-}
-
-export async function generateElectionKeyPair(): Promise<ElectionKeyPair> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey"],
-  );
-  const rawPublic = await crypto.subtle.exportKey("raw", keyPair.publicKey);
-  const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
-  return {
-    publicKeyBase64: toBase64(rawPublic),
-    privateKeyJwk: privateJwk,
-  };
-}
-
-export async function importElectionPublicKey(
-  publicKeyBase64: string,
-): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    fromBase64(publicKeyBase64),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-}
-
-export async function importElectionPrivateKey(
-  jwk: JsonWebKey,
-): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    ["deriveKey"],
-  );
-}
-
-export interface EncryptedBallot {
-  ciphertextBase64: string;
-  ephemeralPublicKeyBase64: string;
-  nonceBase64: string;
-}
-
-export async function encryptBallot(
+export function encryptBallot(
   selections: unknown,
-  electionPublicKeyBase64: string,
-): Promise<EncryptedBallot> {
-  const electionPublicKey = await importElectionPublicKey(electionPublicKeyBase64);
+  tallyKeys: ElectionTallyPublicKeys,
+  electionId: string,
+): EncryptedBallot {
+  const readerId = `did:key:x25519:${tallyKeys.x25519PublicKeyHex}`;
+  const wrapContext = `${electionId}:${readerId}`;
 
-  const ephemeralKeyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey"],
-  );
+  const dek = randomBytes(DEK_BYTES);
+  const ephemeralSecret = randomBytes(32);
+  const ephemeralPublic = x25519.getPublicKey(ephemeralSecret);
 
-  const sharedKey = await crypto.subtle.deriveKey(
-    { name: "ECDH", public: electionPublicKey },
-    ephemeralKeyPair.privateKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt"],
-  );
+  const wrappedDekHex = wrapDekHybrid({
+    dek,
+    authorX25519SecretKey: ephemeralSecret,
+    readerX25519PublicKeyHex: tallyKeys.x25519PublicKeyHex,
+    readerMlkemPublicKeyHex: tallyKeys.mlkemPublicKeyHex,
+    wrapContext,
+    readerDid: readerId,
+  });
 
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const nonce = randomBytes(XCHACHA_NONCE_BYTES);
   const plaintext = TEXT_ENCODER.encode(JSON.stringify(selections));
+  const ciphertext = xchacha20poly1305(dek, nonce).encrypt(plaintext);
 
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
-    sharedKey,
-    plaintext,
-  );
-
-  const ephemeralPublicKey = await crypto.subtle.exportKey(
-    "raw",
-    ephemeralKeyPair.publicKey,
-  );
+  const encBallot = new Uint8Array(nonce.length + ciphertext.length);
+  encBallot.set(nonce, 0);
+  encBallot.set(ciphertext, nonce.length);
 
   return {
-    ciphertextBase64: toBase64(ciphertext),
-    ephemeralPublicKeyBase64: toBase64(ephemeralPublicKey),
-    nonceBase64: toBase64(nonce.buffer.slice(0)),
+    enc_ballot: toBase64(encBallot),
+    epk: toHex(ephemeralPublic),
+    wrapped_dek: wrappedDekHex,
+    wrap_context: wrapContext,
+    reader_id: readerId,
+    wrap_version: BALLOT_WRAP_VERSION,
+    kem_algorithm: BALLOT_KEM_ALGORITHM,
   };
-}
-
-export async function decryptBallot(
-  encrypted: EncryptedBallot,
-  electionPrivateKey: CryptoKey,
-): Promise<unknown> {
-  const ephemeralPublicKey = await crypto.subtle.importKey(
-    "raw",
-    fromBase64(encrypted.ephemeralPublicKeyBase64),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-
-  const sharedKey = await crypto.subtle.deriveKey(
-    { name: "ECDH", public: ephemeralPublicKey },
-    electionPrivateKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["decrypt"],
-  );
-
-  const plaintext = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64(encrypted.nonceBase64) },
-    sharedKey,
-    fromBase64(encrypted.ciphertextBase64),
-  );
-
-  return JSON.parse(TEXT_DECODER.decode(plaintext));
 }

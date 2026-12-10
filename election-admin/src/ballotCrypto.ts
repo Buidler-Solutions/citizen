@@ -1,153 +1,137 @@
 /**
- * Ballot encryption utilities using Web Crypto API.
- * Zero external dependencies — uses P-256 ECDH + AES-256-GCM.
+ * Post-quantum ballot encryption for civic elections.
+ *
+ * Hybrid KEM wrap: X25519 + ML-KEM-768, HKDF-SHA256, XChaCha20-Poly1305 (the
+ * same audited construction the protocol uses for KYC confidentiality). An
+ * adversary must break both the classical and the post-quantum KEM to
+ * recover a ballot, so ballots recorded today resist harvest-now-decrypt-
+ * later.
  *
  * Flow:
- * 1. Election admin generates a P-256 keypair; public key goes in the
- *    OPEN_ELECTION payload as `tally_public_key`.
- * 2. Voter imports the election public key, generates an ephemeral
- *    keypair, derives a shared AES-256 key via ECDH, and encrypts
- *    the ballot selections.
- * 3. Admin decrypts each ballot using the election private key +
- *    the ballot's ephemeral public key.
+ * 1. Election admin generates a tally keyring (X25519 secret + ML-KEM-768
+ *    seed); both public keys are published in the OPEN_ELECTION payload.
+ * 2. Voter generates an ephemeral X25519 keypair and a random DEK, wraps
+ *    the DEK for the tally keyring, and encrypts the ballot selections
+ *    with the DEK (see civic-voting/src/ballotCrypto.ts).
+ * 3. Admin decrypts each ballot locally with the tally keyring.
  */
 
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
+import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 
-function toBase64(bytes: ArrayBuffer): string {
-  const raw = new Uint8Array(bytes);
+import {
+  HYBRID_KEM_WRAP_ALGORITHM,
+  HYBRID_KEM_WRAP_VERSION,
+  readerKeyringFromSecrets,
+  unwrapDekHybrid,
+} from "./pqkem";
+
+export const BALLOT_KEM_ALGORITHM = HYBRID_KEM_WRAP_ALGORITHM;
+export const BALLOT_WRAP_VERSION = HYBRID_KEM_WRAP_VERSION;
+
+const TEXT_DECODER = new TextDecoder();
+const XCHACHA_NONCE_BYTES = 24;
+const XCHACHA_TAG_BYTES = 16;
+const DEK_BYTES = 32;
+
+export interface ElectionTallyKeyPair {
+  x25519PublicKeyHex: string;
+  mlkemPublicKeyHex: string;
+  x25519SecretKeyHex: string;
+  mlkemSeedHex: string;
+}
+
+export interface ElectionTallySecrets {
+  x25519SecretKeyHex: string;
+  mlkemSeedHex: string;
+}
+
+export interface EncryptedBallotRecord {
+  enc_ballot: string;
+  epk: string;
+  wrapped_dek: string;
+  wrap_context: string;
+  reader_id: string;
+  wrap_version: number;
+  kem_algorithm: string;
+}
+
+function toBase64(bytes: Uint8Array): string {
   let binary = "";
-  for (let i = 0; i < raw.length; i++) {
-    binary += String.fromCharCode(raw[i]);
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
 }
 
-function fromBase64(b64: string): ArrayBuffer {
+function fromBase64(b64: string): Uint8Array {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes.buffer.slice(0);
+  return bytes;
 }
 
-export interface ElectionKeyPair {
-  publicKeyBase64: string;
-  privateKeyJwk: JsonWebKey;
+function randomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytes;
 }
 
-export async function generateElectionKeyPair(): Promise<ElectionKeyPair> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey"],
-  );
-  const rawPublic = await crypto.subtle.exportKey("raw", keyPair.publicKey);
-  const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export function generateElectionKeyPair(): ElectionTallyKeyPair {
+  const x25519SecretKey = randomBytes(32);
+  const mlkemSeed = randomBytes(64);
+  const keyring = readerKeyringFromSecrets({
+    x25519SecretKeyHex: toHex(x25519SecretKey),
+    mlkemSeedHex: toHex(mlkemSeed),
+  });
   return {
-    publicKeyBase64: toBase64(rawPublic),
-    privateKeyJwk: privateJwk,
+    x25519PublicKeyHex: toHex(keyring.x25519PublicKey),
+    mlkemPublicKeyHex: toHex(keyring.mlkemPublicKey),
+    x25519SecretKeyHex: toHex(x25519SecretKey),
+    mlkemSeedHex: toHex(mlkemSeed),
   };
 }
 
-export async function importElectionPublicKey(
-  publicKeyBase64: string,
-): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    fromBase64(publicKeyBase64),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
+export function tallyReaderId(x25519PublicKeyHex: string): string {
+  return `did:key:x25519:${x25519PublicKeyHex}`;
 }
 
-export async function importElectionPrivateKey(
-  jwk: JsonWebKey,
-): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    ["deriveKey"],
-  );
-}
+export function decryptBallot(
+  ballot: EncryptedBallotRecord,
+  secrets: ElectionTallySecrets,
+): unknown {
+  if (ballot.kem_algorithm !== BALLOT_KEM_ALGORITHM) {
+    throw new Error(`unsupported ballot KEM algorithm '${ballot.kem_algorithm}'`);
+  }
+  if (ballot.wrap_version !== BALLOT_WRAP_VERSION) {
+    throw new Error(`unsupported ballot wrap version ${ballot.wrap_version}`);
+  }
 
-export interface EncryptedBallot {
-  ciphertextBase64: string;
-  ephemeralPublicKeyBase64: string;
-  nonceBase64: string;
-}
+  const keyring = readerKeyringFromSecrets(secrets);
+  const dek = unwrapDekHybrid({
+    wrappedDekHex: ballot.wrapped_dek,
+    readerKeyring: keyring,
+    authorX25519PublicKeyHex: ballot.epk,
+    wrapContext: ballot.wrap_context,
+    readerDid: ballot.reader_id,
+  });
+  if (dek.length !== DEK_BYTES) {
+    throw new Error(`invalid DEK length: expected ${DEK_BYTES} bytes, got ${dek.length}`);
+  }
 
-export async function encryptBallot(
-  selections: unknown,
-  electionPublicKeyBase64: string,
-): Promise<EncryptedBallot> {
-  const electionPublicKey = await importElectionPublicKey(electionPublicKeyBase64);
-
-  const ephemeralKeyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveKey"],
-  );
-
-  const sharedKey = await crypto.subtle.deriveKey(
-    { name: "ECDH", public: electionPublicKey },
-    ephemeralKeyPair.privateKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt"],
-  );
-
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const plaintext = TEXT_ENCODER.encode(JSON.stringify(selections));
-
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
-    sharedKey,
-    plaintext,
-  );
-
-  const ephemeralPublicKey = await crypto.subtle.exportKey(
-    "raw",
-    ephemeralKeyPair.publicKey,
-  );
-
-  return {
-    ciphertextBase64: toBase64(ciphertext),
-    ephemeralPublicKeyBase64: toBase64(ephemeralPublicKey),
-    nonceBase64: toBase64(nonce.buffer.slice(0)),
-  };
-}
-
-export async function decryptBallot(
-  encrypted: EncryptedBallot,
-  electionPrivateKey: CryptoKey,
-): Promise<unknown> {
-  const ephemeralPublicKey = await crypto.subtle.importKey(
-    "raw",
-    fromBase64(encrypted.ephemeralPublicKeyBase64),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-
-  const sharedKey = await crypto.subtle.deriveKey(
-    { name: "ECDH", public: ephemeralPublicKey },
-    electionPrivateKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["decrypt"],
-  );
-
-  const plaintext = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64(encrypted.nonceBase64) },
-    sharedKey,
-    fromBase64(encrypted.ciphertextBase64),
-  );
-
+  const wire = fromBase64(ballot.enc_ballot);
+  if (wire.length < XCHACHA_NONCE_BYTES + XCHACHA_TAG_BYTES + 1) {
+    throw new Error(`ballot ciphertext too short: ${wire.length} bytes`);
+  }
+  const nonce = wire.slice(0, XCHACHA_NONCE_BYTES);
+  const ciphertext = wire.slice(XCHACHA_NONCE_BYTES);
+  const plaintext = xchacha20poly1305(dek, nonce).decrypt(ciphertext);
   return JSON.parse(TEXT_DECODER.decode(plaintext));
 }

@@ -100,13 +100,13 @@ Example payload:
 
 ### civic.election.ballot
 
-Accepts citizen ballots with per-race candidate selections — all races cast atomically in a single entry.
+Accepts citizen ballots with per-race candidate selections, all races cast atomically in a single entry. Ballots can be submitted in plaintext or sealed with the election's post-quantum hybrid tally wrap.
 
 | Action | Purpose | Fields |
 |--------|---------|--------|
-| `CAST_BALLOT` | Submits a multi-race ballot | `election_id`, `selections[]` |
+| `CAST_BALLOT` | Submits a multi-race ballot | `election_id` plus either `selections[]` or the encrypted ballot fields below |
 
-Each selection in `selections[]` has `race_id` and `candidate_ids`:
+Plaintext ballots carry each selection with `race_id` and `candidate_ids`:
 
 ```json
 {
@@ -118,18 +118,38 @@ Each selection in `selections[]` has `race_id` and `candidate_ids`:
 }
 ```
 
+Encrypted ballots seal the selections under the hybrid X25519 + ML-KEM-768 tally wrap. The election admin publishes the tally public keys when opening the election (`tally_x25519_public_key`, `tally_mlkem_public_key`, `tally_kem_algorithm`, `tally_reader_id`), and the civic-voting dApp wraps a random DEK for that keyring:
+
+```json
+{
+    "election_id": "elec-2026-national",
+    "race_ids": ["president", "senator"],
+    "enc_ballot": "<base64 nonce || XChaCha20-Poly1305 ciphertext>",
+    "epk": "<32-byte ephemeral X25519 public key, hex>",
+    "wrapped_dek": "<hybrid wrap wire bytes, hex>",
+    "wrap_context": "elec-2026-national:did:key:x25519:<tally key>",
+    "reader_id": "did:key:x25519:<tally key>",
+    "wrap_version": 2,
+    "kem_algorithm": "x25519-mlkem768-hkdfsha256-xchacha20poly1305"
+}
+```
+
+An adversary must break both X25519 and ML-KEM-768 to recover a ballot, so ballots recorded today resist harvest-now-decrypt-later. The wrap context binds the ballot to its election, so a wrap cannot be replayed against another election.
+
 ### election_ballot_policy
 
 Validates every election ballot against:
 
-1. **Election exists** — the referenced `election_id` must have an `OPEN_ELECTION` entry
-2. **Election is open** — no `CLOSE_ELECTION` entry exists for the election
-3. **Race exists** — each `race_id` in selections must match a race defined in the election
-4. **Valid candidates** — each `candidate_id` must be in the race's candidate list
-5. **Selection limit** — `candidate_ids.length` must not exceed `max_selections`
-6. **No duplicates** — no duplicate candidate IDs within a single race
-7. **No double voting** - the author must not have already cast a ballot for the same election
-8. **One vote per verified person** - when the author has an `APPROVE_KYC` identity, no other wallet sharing the same `person_ref` may have voted in that election
+1. **Election exists**: the referenced `election_id` must have an `OPEN_ELECTION` entry
+2. **Election is open**: no `CLOSE_ELECTION` entry exists for the election
+3. **Race exists**: each `race_id` in selections must match a race defined in the election
+4. **Valid candidates**: each `candidate_id` must be in the race's candidate list
+5. **Selection limit**: `candidate_ids.length` must not exceed `max_selections`
+6. **No duplicates**: no duplicate candidate IDs within a single race
+7. **No double voting**: the author must not have already cast a ballot for the same election
+8. **One vote per verified person**: when the author has an `APPROVE_KYC` identity, no other wallet sharing the same `person_ref` may have voted in that election
+
+For encrypted ballots, rules 3 through 6 are enforced at tally time by the console that holds the tally keyring, because the selections are sealed. The ledger validates what it can see without decrypting: the required wrap fields, their encodings (64-hex `epk`, the 1161-byte wrap wire, non-empty `enc_ballot`), `wrap_version = 2`, and the pinned `kem_algorithm`. Rules 1, 2, 7, and 8 apply unchanged, so one ballot per wallet and per verified person is still enforced on-chain.
 
 Configuration:
 

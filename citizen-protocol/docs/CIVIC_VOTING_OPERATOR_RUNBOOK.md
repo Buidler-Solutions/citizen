@@ -134,16 +134,19 @@ from the same records.
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                     civic.election                          │
-│  OPEN_ELECTION { races: [president, senator, congress] }    │
+│  OPEN_ELECTION { races: [president, senator, congress],     │
+│    tally_x25519_public_key, tally_mlkem_public_key,        │
+│    tally_kem_algorithm, tally_reader_id }                  │
 │  CLOSE_ELECTION                                             │
 └───────────────┬─────────────────────────────────────────────┘
                 │ referenced by
 ┌───────────────▼─────────────────────────────────────────────┐
 │                 civic.election.ballot                       │
-│  CAST_BALLOT { election_id, selections: [                   │
-│    { race_id: "president", candidate_ids: ["p1"] },         │
-│    { race_id: "senator", candidate_ids: ["s1","s3"] }       │
-│  ]}                                                         │
+│  CAST_BALLOT { election_id, race_ids,                       │
+│    enc_ballot, epk, wrapped_dek, wrap_context,             │
+│    reader_id, wrap_version: 2, kem_algorithm }             │
+│  (selections sealed under the hybrid X25519 + ML-KEM-768   │
+│   tally wrap; plaintext selections also accepted)          │
 │  Validated by: election_ballot_policy                       │
 └─────────────────────────────────────────────────────────────┘
 

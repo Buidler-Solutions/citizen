@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import QRCode from "qrcode";
-import { generateElectionKeyPair, importElectionPrivateKey, decryptBallot } from "./ballotCrypto";
+import { generateElectionKeyPair, decryptBallot, tallyReaderId, BALLOT_KEM_ALGORITHM } from "./ballotCrypto";
 import {
   createLinkSession,
   disconnectLinkSession,
@@ -665,21 +665,29 @@ export default function App() {
     setSuccess(null);
 
     try {
-      // 0. Generate election tally keypair for ballot encryption
-      const keyPair = await generateElectionKeyPair();
+      // 0. Generate the post-quantum election tally keyring (X25519 secret +
+      // ML-KEM-768 seed). The private half stays in this browser; the public
+      // half is published on-chain so voters can hybrid-wrap their ballots.
+      const keyPair = generateElectionKeyPair();
       localStorage.setItem(
         ELECTION_KEY_PREFIX + electionId.trim(),
-        JSON.stringify({ privateKeyJwk: keyPair.privateKeyJwk }),
+        JSON.stringify({
+          x25519SecretKeyHex: keyPair.x25519SecretKeyHex,
+          mlkemSeedHex: keyPair.mlkemSeedHex,
+        }),
       );
 
-      // 1. OPEN_ELECTION with empty races + tally public key
+      // 1. OPEN_ELECTION with empty races + PQ tally public keys
       const openEntry = buildEncryptedEntry(
         "OPEN_ELECTION",
         electionId.trim(),
         {
           title: electionTitle.trim(),
           races: [],
-          tally_public_key: keyPair.publicKeyBase64,
+          tally_kem_algorithm: BALLOT_KEM_ALGORITHM,
+          tally_x25519_public_key: keyPair.x25519PublicKeyHex,
+          tally_mlkem_public_key: keyPair.mlkemPublicKeyHex,
+          tally_reader_id: tallyReaderId(keyPair.x25519PublicKeyHex),
         },
       );
       await submitEntry(openEntry);
@@ -1119,10 +1127,14 @@ export default function App() {
 
       const keyStorage = localStorage.getItem(ELECTION_KEY_PREFIX + tallyElectionId.trim());
       if (!keyStorage) {
-        throw new Error("No tally private key found for this election. You may not be the election admin who created it.");
+        throw new Error("No tally keyring found for this election. You may not be the election admin who created it.");
       }
-      const { privateKeyJwk } = JSON.parse(keyStorage);
-      const privateKey = await importElectionPrivateKey(privateKeyJwk);
+      const keyData = JSON.parse(keyStorage);
+      if (!keyData.x25519SecretKeyHex || !keyData.mlkemSeedHex) {
+        throw new Error(
+          "The stored tally key is not a post-quantum keyring. Elections opened before the hybrid wrap rollout cannot be tallied here.",
+        );
+      }
 
       const tallyByRace: Record<string, Record<string, number>> = {};
       let decryptedCount = 0;
@@ -1130,15 +1142,19 @@ export default function App() {
 
       for (const ballot of ballots) {
         const p = ballot.payload;
-        if (p.enc_ballot && p.epk && p.nonce) {
+        if (p.enc_ballot && p.wrapped_dek && p.epk) {
           try {
-            const selections = await decryptBallot(
+            const selections = decryptBallot(
               {
-                ciphertextBase64: p.enc_ballot,
-                ephemeralPublicKeyBase64: p.epk,
-                nonceBase64: p.nonce,
+                enc_ballot: p.enc_ballot,
+                epk: p.epk,
+                wrapped_dek: p.wrapped_dek,
+                wrap_context: p.wrap_context,
+                reader_id: p.reader_id,
+                wrap_version: p.wrap_version,
+                kem_algorithm: p.kem_algorithm,
               },
-              privateKey,
+              keyData,
             ) as Array<{ race_id: string; candidate_ids: string[] }>;
 
             for (const sel of selections) {
@@ -1884,9 +1900,10 @@ export default function App() {
           <div className="card">
             <h3>Decrypt &amp; Tally Ballots</h3>
             <p className="muted" style={{ marginBottom: 16 }}>
-              Fetch encrypted ballots from the chain and decrypt them locally using
-              the election's private key. Only the admin who created the election
-              can decrypt the ballots.
+              Fetch post-quantum encrypted ballots from the chain and decrypt them
+              locally using this browser's hybrid tally keyring (X25519 +
+              ML-KEM-768). Only the admin who created the election can decrypt
+              the ballots.
             </p>
             <div className="form-row">
               <label className="field field-grow">

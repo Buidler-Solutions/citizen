@@ -64,6 +64,40 @@ silently downgrading to classical.
 
 Operator documentation: `docs/wallets/post-quantum-login.md`.
 
+## Civic election ballots
+
+Election ballots are confidentiality surface number two after the DEK wrap.
+A ballot recorded today under a purely classical key exchange could be
+decrypted later once a CRQC exists, which is exactly the harvest-now-decrypt-
+later threat the wrap construction addresses, so ballots now use the same
+hybrid KEM.
+
+- The election admin console generates a tally keyring (independent X25519
+  secret plus 64-byte ML-KEM-768 seed) when it opens the election. The
+  private half stays in the admin's browser; the public half is published in
+  the `OPEN_ELECTION` payload as `tally_x25519_public_key` and
+  `tally_mlkem_public_key`, with `tally_kem_algorithm` and `tally_reader_id`
+  pinned alongside.
+- The civic-voting dApp wraps a random 32-byte DEK with the hybrid
+  construction for the tally keyring, encrypts the selections with
+  XChaCha20-Poly1305 under that DEK, and casts a ballot carrying
+  `enc_ballot`, `epk`, `wrapped_dek`, `wrap_context`, `reader_id`,
+  `wrap_version`, and `kem_algorithm`. The wrap context is
+  `<election_id>:<reader_id>`, so a wrap cannot be replayed against a
+  different election.
+- `election_ballot_policy` validates the wrap metadata it can see without
+  decrypting (field presence, hex encodings, the 1161-byte wrap wire length,
+  `wrap_version = 2`, and the pinned KEM algorithm) and keeps enforcing one
+  ballot per wallet and per verified person. Candidate validity is enforced
+  at tally time by the console that holds the keyring, since the selections
+  are sealed.
+- Legacy elections opened with the classical P-256 `tally_public_key` are
+  rejected by the dApp with an explicit error instead of silently downgrading
+  to a classical wrap or a plaintext ballot.
+
+The tally keyring is browser-local key material: losing it loses the
+election's tally, so operators back it up alongside the election id.
+
 ## Migration order and rationale
 
 The migration follows the threat timeline rather than a big-bang switch. Confidentiality breaks retroactively, long-lived trust anchors must survive past CRQC arrival, and ordinary author signatures are only forgeable once a cryptographically relevant quantum computer actually exists. Each class therefore migrates on a different schedule, and enforcement flips only after every writer can sign hybrid.

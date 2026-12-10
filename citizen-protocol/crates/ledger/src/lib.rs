@@ -3018,15 +3018,27 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
                 )
             })?;
 
-        let selections = entry
-            .payload
-            .get("selections")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ProtocolError::ValidationFailed(
-                    "election_ballot_policy: payload.selections array is required".into(),
-                )
-            })?;
+        let selections: Vec<&Value> = if entry.payload.get("enc_ballot").is_some() {
+            // Post-quantum encrypted ballot: selections are sealed under the
+            // election tally keyring (X25519 + ML-KEM-768 hybrid wrap), so the
+            // ledger can only validate the wrap metadata. Race and candidate
+            // rules are enforced at tally time by the console that holds the
+            // tally keys.
+            self.validate_pq_ballot_wrap(entry)?;
+            Vec::new()
+        } else {
+            entry
+                .payload
+                .get("selections")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ProtocolError::ValidationFailed(
+                        "election_ballot_policy: payload.selections array is required".into(),
+                    )
+                })?
+                .iter()
+                .collect()
+        };
 
         let election_entries = self
             .storage
@@ -3053,15 +3065,20 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             )));
         }
 
-        let races = election_entry
-            .payload
-            .get("races")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ProtocolError::ValidationFailed(
-                    "election_ballot_policy: election payload missing races array".into(),
-                )
-            })?;
+        let races: Vec<Value> = if selections.is_empty() {
+            Vec::new()
+        } else {
+            election_entry
+                .payload
+                .get("races")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ProtocolError::ValidationFailed(
+                        "election_ballot_policy: election payload missing races array".into(),
+                    )
+                })?
+                .clone()
+        };
 
         for selection in selections {
             let race_id = selection
@@ -3189,6 +3206,95 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validates the hybrid (post-quantum) ballot wrap fields the ledger can
+    /// check without decrypting: presence, encoding, and algorithm pinning.
+    /// The selections themselves stay sealed; candidate and selection-count
+    /// rules are enforced at tally time by the console that holds the
+    /// election tally keyring.
+    fn validate_pq_ballot_wrap(&self, entry: &LedgerEntry) -> Result<()> {
+        let prefix = "election_ballot_policy";
+        let require_str = |field: &str| -> Result<&str> {
+            entry
+                .payload
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ProtocolError::ValidationFailed(format!(
+                        "{prefix}: encrypted ballot requires a non-empty payload.{field}"
+                    ))
+                })
+        };
+        let is_hex = |value: &str| -> bool {
+            !value.is_empty() && value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+
+        let race_ids = entry
+            .payload
+            .get("race_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ProtocolError::ValidationFailed(format!(
+                    "{prefix}: encrypted ballot requires payload.race_ids"
+                ))
+            })?;
+        if race_ids.is_empty() {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: encrypted ballot must list at least one race_id"
+            )));
+        }
+        if race_ids.iter().any(|v| v.as_str().is_none()) {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: payload.race_ids entries must be strings"
+            )));
+        }
+
+        let epk = require_str("epk")?;
+        if epk.len() != 64 || !is_hex(epk) {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: payload.epk must be 32-byte hex (ephemeral X25519 public key)"
+            )));
+        }
+
+        // Hybrid wrap wire blob: version (1) || wrap nonce (24) ||
+        // ML-KEM-768 ciphertext (1088) || wrapped DEK (32 + 16 tag).
+        const WRAP_WIRE_BYTES: usize = 1 + 24 + 1088 + 32 + 16;
+        let wrapped_dek = require_str("wrapped_dek")?;
+        if wrapped_dek.len() != WRAP_WIRE_BYTES * 2 || !is_hex(wrapped_dek) {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: payload.wrapped_dek must be hex of a {WRAP_WIRE_BYTES}-byte hybrid wrap (version, nonce, ML-KEM-768 ciphertext, wrapped DEK)"
+            )));
+        }
+
+        require_str("enc_ballot")?;
+
+        let wrap_version = entry
+            .payload
+            .get("wrap_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                ProtocolError::ValidationFailed(format!(
+                    "{prefix}: encrypted ballot requires numeric payload.wrap_version"
+                ))
+            })?;
+        if wrap_version != 2 {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: unsupported ballot wrap_version {wrap_version} (expected 2)"
+            )));
+        }
+
+        let kem_algorithm = require_str("kem_algorithm")?;
+        if kem_algorithm != "x25519-mlkem768-hkdfsha256-xchacha20poly1305" {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{prefix}: unsupported ballot kem_algorithm '{kem_algorithm}'"
+            )));
+        }
+
+        require_str("wrap_context")?;
+        require_str("reader_id")?;
         Ok(())
     }
 
@@ -6919,6 +7025,127 @@ mod tests {
             err.to_string().contains("does not match race"),
             "expected jurisdiction mismatch, got: {err}"
         );
+    }
+
+    fn pq_encrypted_ballot_entry(election_id: &str, author: &str) -> LedgerEntry {
+        let mlkem_ct_hex = "ab".repeat(1088);
+        let wrapped_dek_tail_hex = "cd".repeat(32 + 16);
+        let reader_id = format!("did:key:x25519:{}", "22".repeat(32));
+        let mut entry = test_entry("civic.election.ballot");
+        entry.action = "CAST_BALLOT".into();
+        entry.object_id = format!("ballot-{author}-{election_id}");
+        entry.author = author.into();
+        entry.payload = json!({
+            "election_id": election_id,
+            "race_ids": ["mayor"],
+            "enc_ballot": "bm9uY2UraGVyZQ==",
+            "epk": "11".repeat(32),
+            "wrapped_dek": format!("02{}{}{}", "00".repeat(24), mlkem_ct_hex, wrapped_dek_tail_hex),
+            "wrap_context": format!("{election_id}:{reader_id}"),
+            "reader_id": reader_id,
+            "wrap_version": 2,
+            "kem_algorithm": "x25519-mlkem768-hkdfsha256-xchacha20poly1305"
+        });
+        entry
+    }
+
+    #[test]
+    fn pq_encrypted_ballot_passes_wrap_validation() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(jurisdictional_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+        ledger
+            .apply_entry(jurisdictional_election("elec-pq"))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:manila",
+                &["PH", "NCR"],
+                "person-hash-manila",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        ledger
+            .apply_entry(pq_encrypted_ballot_entry("elec-pq", "did:citizen:manila"))
+            .expect("post-quantum encrypted ballot should validate against the wrap policy");
+
+        let err = ledger
+            .apply_entry(pq_encrypted_ballot_entry("elec-pq", "did:citizen:manila"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("already cast a ballot"),
+            "expected one-ballot-per-wallet enforcement, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pq_encrypted_ballot_rejects_missing_or_malformed_wrap_fields() {
+        let ledger = Ledger::in_memory();
+        ledger.bootstrap_namespaces(jurisdictional_namespaces());
+        assign_registrar(&ledger, "did:admin:registrar");
+        ledger
+            .apply_entry(jurisdictional_election("elec-pq-bad"))
+            .unwrap();
+        ledger
+            .apply_entry(attestation_entry(
+                "did:citizen:manila",
+                &["PH", "NCR"],
+                "person-hash-manila",
+                "did:admin:registrar",
+            ))
+            .unwrap();
+
+        let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            (
+                "missing wrapped_dek",
+                json!({"wrapped_dek": null}),
+                "wrapped_dek",
+            ),
+            (
+                "short wrapped_dek",
+                json!({"wrapped_dek": "02abcd"}),
+                "hybrid wrap",
+            ),
+            (
+                "non-hex epk",
+                json!({"epk": "zz".repeat(32)}),
+                "payload.epk",
+            ),
+            (
+                "wrong wrap_version",
+                json!({"wrap_version": 1}),
+                "wrap_version",
+            ),
+            (
+                "wrong kem algorithm",
+                json!({"kem_algorithm": "x25519-only"}),
+                "kem_algorithm",
+            ),
+            (
+                "empty race_ids",
+                json!({"race_ids": []}),
+                "at least one race_id",
+            ),
+        ];
+
+        for (name, patch, expected) in cases {
+            let mut entry = pq_encrypted_ballot_entry("elec-pq-bad", "did:citizen:manila");
+            if let Some(object) = patch.as_object() {
+                for (key, value) in object {
+                    if value.is_null() {
+                        entry.payload.as_object_mut().unwrap().remove(key);
+                    } else {
+                        entry.payload[key] = value.clone();
+                    }
+                }
+            }
+            let err = ledger.apply_entry(entry).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "{name}: expected '{expected}', got: {err}"
+            );
+        }
     }
 
     #[test]

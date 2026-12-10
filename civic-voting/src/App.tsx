@@ -29,6 +29,10 @@ interface Race {
 interface ElectionDetail extends ElectionSummary {
   races: Race[];
   tally_public_key?: string;
+  tally_x25519_public_key?: string;
+  tally_mlkem_public_key?: string;
+  tally_kem_algorithm?: string;
+  tally_reader_id?: string;
 }
 
 interface RaceTally {
@@ -195,11 +199,25 @@ export default function App() {
     const raceIds = raceSelections.map((s) => s.race_id);
 
     try {
-      // Encrypt ballot selections if election has a tally public key
-      let encryptedBallot: { ciphertextBase64: string; ephemeralPublicKeyBase64: string; nonceBase64: string } | null = null;
-      if (selectedElection.tally_public_key) {
-        encryptedBallot = await encryptBallot(raceSelections, selectedElection.tally_public_key);
+      // Post-quantum ballot encryption: the hybrid X25519 + ML-KEM-768 wrap
+      // is used whenever the election published PQ tally keys. Selections
+      // stay sealed until the console holding the tally keyring decrypts
+      // them at tally time.
+      const tallyKeys =
+        selectedElection.tally_x25519_public_key && selectedElection.tally_mlkem_public_key
+          ? {
+              x25519PublicKeyHex: selectedElection.tally_x25519_public_key,
+              mlkemPublicKeyHex: selectedElection.tally_mlkem_public_key,
+            }
+          : null;
+      if (selectedElection.tally_public_key && !tallyKeys) {
+        throw new Error(
+          "This election was opened with a legacy classical tally key. Post-quantum ballot encryption is required; ask the election admin to reopen the election.",
+        );
       }
+      const encryptedBallot = tallyKeys
+        ? encryptBallot(raceSelections, tallyKeys, selectedElection.election_id)
+        : null;
 
       const entry = {
         entry_id: crypto.randomUUID(),
@@ -210,9 +228,13 @@ export default function App() {
           ? {
               election_id: selectedElection.election_id,
               race_ids: raceIds,
-              enc_ballot: encryptedBallot.ciphertextBase64,
-              epk: encryptedBallot.ephemeralPublicKeyBase64,
-              nonce: encryptedBallot.nonceBase64,
+              enc_ballot: encryptedBallot.enc_ballot,
+              epk: encryptedBallot.epk,
+              wrapped_dek: encryptedBallot.wrapped_dek,
+              wrap_context: encryptedBallot.wrap_context,
+              reader_id: encryptedBallot.reader_id,
+              wrap_version: encryptedBallot.wrap_version,
+              kem_algorithm: encryptedBallot.kem_algorithm,
             }
           : {
               election_id: selectedElection.election_id,
