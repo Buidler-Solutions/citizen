@@ -39,6 +39,8 @@ class CryptoService implements KycPayloadCrypto {
 
   static const _defaultDerivationPath = "m/44'/930'/0'/0'/0'";
   static const readerMlkemSeedInfo = 'citizen.wallet.reader.mlkem.v1';
+  static const loginMldsaSeedInfo = 'citizen.wallet.login.mldsa.v1';
+  static const hybridLoginDomain = 'citizen.login.v1';
   static const _hybridWrapBytes = 1 + 24 + 1088 + 32 + 16;
   static const _legacyXchachaWrapBytes = 24 + 32 + 16;
   static const _legacyChachaWrapBytes = 12 + 32 + 16;
@@ -359,6 +361,52 @@ class CryptoService implements KycPayloadCrypto {
       info: utf8.encode(readerMlkemSeedInfo),
     );
     return Uint8List.fromList(await derived.extractBytes());
+  }
+
+  // ─── Post-Quantum Login Identity ──────────────────────────
+  //
+  // The login address stays derived from the Ed25519 key, so enrolling a
+  // post-quantum key does not change the wallet identity. The ML-DSA-65 seed is
+  // derived from the same mnemonic, so restoring the wallet restores the key.
+
+  Future<Uint8List> _deriveLoginMldsaSeed(Uint8List secret) async {
+    final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+    final derived = await hkdf.deriveKey(
+      secretKey: SecretKey(secret),
+      info: utf8.encode(loginMldsaSeedInfo),
+    );
+    return Uint8List.fromList(await derived.extractBytes());
+  }
+
+  Future<({String ed25519SeedHex, String mldsaSeedHex})> _hybridLoginSeeds(
+    StoredWallet wallet,
+  ) async {
+    final secret = await _resolveProtocolSecret(wallet);
+    final mldsaSeed = await _deriveLoginMldsaSeed(secret);
+    return (ed25519SeedHex: bytesToHex(secret), mldsaSeedHex: bytesToHex(mldsaSeed));
+  }
+
+  /// Hybrid login public key hex (Ed25519 then ML-DSA-65) for this wallet.
+  Future<String> hybridLoginPublicKeyHex(StoredWallet wallet) async {
+    final seeds = await _hybridLoginSeeds(wallet);
+    final service = await _loadPqWrapService();
+    return service.hybridPublicKeyHex(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+    );
+  }
+
+  /// Signs a login challenge with Ed25519 and ML-DSA-65 together. The returned
+  /// value carries the `hybrid-ed25519-mldsa65:` label the relay expects.
+  Future<String> signAuthChallengeHybrid(StoredWallet wallet, String message) async {
+    final seeds = await _hybridLoginSeeds(wallet);
+    final service = await _loadPqWrapService();
+    return service.hybridLoginSignature(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      domain: hybridLoginDomain,
+      message: message,
+    );
   }
 
   Future<Uint8List> _unwrapHybridDek({

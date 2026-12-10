@@ -34,6 +34,10 @@ class PqWrapService {
   static const int _encapsulationRandomnessLength = 32;
   static const int _wrapNonceLength = 24;
   static const int _wrappedDekHexLength = 2322;
+  // ed25519 (32) + ML-DSA-65 (1952) bytes, hex encoded.
+  static const int _hybridPublicKeyHexLength = 3968;
+  // "hybrid-ed25519-mldsa65:" + ed25519 (64) + ML-DSA-65 (3309) bytes in hex.
+  static const int _hybridSignatureHexLength = 6769;
 
   static Future<PqWrapService> load(Uint8List wasmBytes) async {
     await _ensureRuntime();
@@ -242,6 +246,86 @@ class PqWrapService {
     } finally {
       _dealloc(seedPtr, seed.length);
       _dealloc(outPtr, _mlkem768PublicKeyHexLength);
+    }
+  }
+
+  /// Returns the hybrid login public key hex (`ed25519 || ML-DSA-65`) for the
+  /// two 32-byte seeds that back the wallet identity.
+  Future<String> hybridPublicKeyHex({
+    required String ed25519SeedHex,
+    required String mldsaSeedHex,
+  }) async {
+    final edSeed = utf8.encode(ed25519SeedHex);
+    final mlSeed = utf8.encode(mldsaSeedHex);
+    final edPtr = _allocAndWrite(edSeed);
+    final mlPtr = _allocAndWrite(mlSeed);
+    final outPtr = _alloc(_hybridPublicKeyHexLength);
+    try {
+      final written = _call('pq_hybrid_public_key', [
+        edPtr,
+        edSeed.length,
+        mlPtr,
+        mlSeed.length,
+        outPtr,
+        _hybridPublicKeyHexLength,
+      ]);
+      if (written < 0) {
+        throw PqWrapException(written, _describe(written));
+      }
+      if (written != _hybridPublicKeyHexLength) {
+        throw PqWrapException(-1, 'unexpected hybrid public key length $written');
+      }
+      return ascii.decode(_read(outPtr, written));
+    } finally {
+      _dealloc(edPtr, edSeed.length);
+      _dealloc(mlPtr, mlSeed.length);
+      _dealloc(outPtr, _hybridPublicKeyHexLength);
+    }
+  }
+
+  /// Signs [message] with the hybrid login key and returns the
+  /// `hybrid-ed25519-mldsa65:` labelled signature the relay verifies.
+  Future<String> hybridLoginSignature({
+    required String ed25519SeedHex,
+    required String mldsaSeedHex,
+    required String domain,
+    required String message,
+  }) async {
+    final edSeed = utf8.encode(ed25519SeedHex);
+    final mlSeed = utf8.encode(mldsaSeedHex);
+    final domainBytes = utf8.encode(domain);
+    final messageBytes = utf8.encode(message);
+    final edPtr = _allocAndWrite(edSeed);
+    final mlPtr = _allocAndWrite(mlSeed);
+    final domainPtr = _allocAndWrite(domainBytes);
+    final messagePtr = _allocAndWrite(messageBytes);
+    final outPtr = _alloc(_hybridSignatureHexLength);
+    try {
+      final written = _call('pq_hybrid_sign', [
+        edPtr,
+        edSeed.length,
+        mlPtr,
+        mlSeed.length,
+        domainPtr,
+        domainBytes.length,
+        messagePtr,
+        messageBytes.length,
+        outPtr,
+        _hybridSignatureHexLength,
+      ]);
+      if (written < 0) {
+        throw PqWrapException(written, _describe(written));
+      }
+      if (written != _hybridSignatureHexLength) {
+        throw PqWrapException(-1, 'unexpected hybrid signature length $written');
+      }
+      return ascii.decode(_read(outPtr, written));
+    } finally {
+      _dealloc(edPtr, edSeed.length);
+      _dealloc(mlPtr, mlSeed.length);
+      _dealloc(domainPtr, domainBytes.length);
+      _dealloc(messagePtr, messageBytes.length);
+      _dealloc(outPtr, _hybridSignatureHexLength);
     }
   }
 

@@ -21,8 +21,24 @@ class CitizenRequestProcessor {
     final crypto = _crypto;
     switch (method) {
       case 'ctzn_signAuthChallenge':
-        final message = _extractParam(params) as String;
+        // dApps that know about post-quantum keys pass {"message", "scheme"}.
+        // Everything else keeps the classical Ed25519 answer.
+        final request = _extractParam(params);
+        final requestMap = request is Map ? request : null;
+        final message = (requestMap?['message'] ?? request) as String;
+        final scheme = requestMap?['scheme'] as String?;
         final signer = await crypto.getOrCreateProtocolSigner(wallet);
+        if (scheme == 'citizen_hybrid_ed25519_mldsa65') {
+          final signature = await crypto.signAuthChallengeHybrid(wallet, message);
+          return {
+            'signer': signer.did,
+            'verifyingKey': signer.verifyingKeyHex,
+            'loginPublicKeyHex': await crypto.hybridLoginPublicKeyHex(wallet),
+            'algorithm': 'hybrid-ed25519-mldsa65',
+            'signature': signature,
+            'signatureEncoding': 'hex',
+          };
+        }
         final signature = await crypto.signAuthChallenge(wallet, message);
         return {
           'signer': signer.did,

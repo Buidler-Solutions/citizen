@@ -745,6 +745,7 @@ const server = http.createServer(async (req, res) => {
     const address = normalizeCitizenAddress(account.address);
     const did = typeof account.did === "string" ? account.did.trim() : "";
     const publicKey = normalizeEd25519PublicKey(account.publicKey);
+    const loginKeys = normalizeHybridPublicKey(account.loginPublicKeyHex);
     const readerDid = typeof reader.did === "string" ? reader.did.trim() : "";
     const readerX25519 = typeof reader.x25519PublicKeyHex === "string"
       ? reader.x25519PublicKeyHex.trim().toLowerCase()
@@ -756,12 +757,39 @@ const server = http.createServer(async (req, res) => {
       writeJson(res, 422, { error: "account.address, account.did, and account.publicKey are required" }, origin);
       return;
     }
+    if (loginKeys) {
+      // The hybrid login key must belong to the identity it claims: its Ed25519
+      // half has to match the account key and derive the account address.
+      if (loginKeys.ed25519PublicKey !== publicKey) {
+        writeJson(
+          res,
+          422,
+          { error: "account.loginPublicKeyHex does not match account.publicKey" },
+          origin,
+        );
+        return;
+      }
+      if (citizenAddressFromEd25519PublicKey(loginKeys.ed25519PublicKey) !== address) {
+        writeJson(
+          res,
+          422,
+          { error: "account.loginPublicKeyHex does not belong to account.address" },
+          origin,
+        );
+        return;
+      }
+    }
     if (!readerDid || !/^[0-9a-f]{64}$/.test(readerX25519)) {
       writeJson(res, 422, { error: "reader.did and reader.x25519PublicKeyHex are required" }, origin);
       return;
     }
     session.walletToken = randomBytes(32).toString("base64url");
-    session.account = { address, did, publicKey };
+    session.account = {
+      address,
+      did,
+      publicKey,
+      loginPublicKeyHex: loginKeys?.publicKeyHex ?? null,
+    };
     session.reader = { did: readerDid, x25519PublicKeyHex: readerX25519, mlkemPublicKeyHex: readerMlkem };
     session.status = "active";
     appendAudit("link_session_approved", { sessionId: session.id, address, ipAddress });
@@ -794,7 +822,12 @@ const server = http.createServer(async (req, res) => {
         dapp: session.dapp,
         methods: session.methods,
         account: session.account
-          ? { address: session.account.address, did: session.account.did, publicKey: session.account.publicKey }
+          ? {
+              address: session.account.address,
+              did: session.account.did,
+              publicKey: session.account.publicKey,
+              loginPublicKeyHex: session.account.loginPublicKeyHex ?? null,
+            }
           : null,
         expiresAt: new Date(session.expiresAt).toISOString(),
       },

@@ -163,6 +163,15 @@ class CitizenLinkService {
     final signer = await _crypto.getOrCreateProtocolSigner(wallet);
     final reader = await _crypto.getOrCreateEncryptionReaderKey(wallet);
     final address = await citizenAddressForVerifyingKey(signer.verifyingKeyHex);
+    // Publish the hybrid login key so a dApp can request a post-quantum login
+    // challenge. Pairing still works when the WASM module cannot load, it just
+    // stays classical.
+    String? loginPublicKeyHex;
+    try {
+      loginPublicKeyHex = await _crypto.hybridLoginPublicKeyHex(wallet);
+    } catch (_) {
+      loginPublicKeyHex = null;
+    }
     final response = await _client.post(
       Uri.parse('${meta.relayBaseUrl}/link/sessions/${meta.sessionId}/approve'),
       headers: {'content-type': 'application/json'},
@@ -171,6 +180,7 @@ class CitizenLinkService {
           'address': address,
           'did': signer.did,
           'publicKey': signer.verifyingKeyHex,
+          if (loginPublicKeyHex != null) 'loginPublicKeyHex': loginPublicKeyHex,
         },
         'reader': {
           'did': reader.did,

@@ -7,6 +7,7 @@ pub const ERROR_INVALID_INPUT: i32 = -1;
 pub const ERROR_WRAP_FAILED: i32 = -2;
 pub const ERROR_UNWRAP_FAILED: i32 = -3;
 pub const ERROR_BUFFER_TOO_SMALL: i32 = -4;
+pub const ERROR_SIGN_FAILED: i32 = -5;
 
 pub const DEK_BYTES: usize = 32;
 pub const X25519_KEY_BYTES: usize = 32;
@@ -266,6 +267,98 @@ pub unsafe extern "C" fn pq_mlkem_public_key(
     write_out(out_ptr, out_capacity, public_hex.as_bytes())
 }
 
+// Hybrid login keys. Wallet logins can carry an Ed25519 + ML-DSA-65 signature so
+// a quantum computer cannot forge a session for a stolen identity. The domain is
+// supplied by the caller so the relay and the wallet stay in step, and the
+// signature layout is the shared pqsign wire format.
+pub const HYBRID_LOGIN_DOMAIN: &str = "citizen.login.v1";
+pub const HYBRID_PUBLIC_KEY_HEX_BYTES: usize = (citizen_pqsign::ED25519_PUBLIC_KEY_BYTES
+    + citizen_pqsign::MLDSA65_PUBLIC_KEY_BYTES)
+    * 2;
+pub const HYBRID_SIGNATURE_HEX_BYTES: usize =
+    citizen_pqsign::HYBRID_SIGNATURE_SCHEME_LABEL.len() + 1 + citizen_pqsign::HYBRID_SIGNATURE_BYTES * 2;
+
+pub fn hybrid_public_key_hex(
+    ed25519_seed_hex: &str,
+    mldsa_seed_hex: &str,
+) -> Result<String, String> {
+    let key = citizen_pqsign::HybridSigningKey::from_seeds(ed25519_seed_hex, mldsa_seed_hex)
+        .map_err(|err| err.to_string())?;
+    Ok(key.verifying_key().public_key_hex())
+}
+
+pub fn hybrid_login_signature(
+    ed25519_seed_hex: &str,
+    mldsa_seed_hex: &str,
+    domain: &str,
+    message: &str,
+) -> Result<String, String> {
+    let key = citizen_pqsign::HybridSigningKey::from_seeds(ed25519_seed_hex, mldsa_seed_hex)
+        .map_err(|err| err.to_string())?;
+    Ok(citizen_pqsign::sign_hybrid(&key, domain, message.as_bytes()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pq_hybrid_public_key(
+    ed25519_seed_ptr: *const u8,
+    ed25519_seed_len: usize,
+    mldsa_seed_ptr: *const u8,
+    mldsa_seed_len: usize,
+    out_ptr: *mut u8,
+    out_capacity: usize,
+) -> i32 {
+    let ed25519_seed_hex = match read_str(ed25519_seed_ptr, ed25519_seed_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let mldsa_seed_hex = match read_str(mldsa_seed_ptr, mldsa_seed_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let public_hex = match hybrid_public_key_hex(ed25519_seed_hex, mldsa_seed_hex) {
+        Ok(value) => value,
+        Err(_) => return ERROR_INVALID_INPUT,
+    };
+    write_out(out_ptr, out_capacity, public_hex.as_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pq_hybrid_sign(
+    ed25519_seed_ptr: *const u8,
+    ed25519_seed_len: usize,
+    mldsa_seed_ptr: *const u8,
+    mldsa_seed_len: usize,
+    domain_ptr: *const u8,
+    domain_len: usize,
+    message_ptr: *const u8,
+    message_len: usize,
+    out_ptr: *mut u8,
+    out_capacity: usize,
+) -> i32 {
+    let ed25519_seed_hex = match read_str(ed25519_seed_ptr, ed25519_seed_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let mldsa_seed_hex = match read_str(mldsa_seed_ptr, mldsa_seed_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let domain = match read_str(domain_ptr, domain_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let message = match read_str(message_ptr, message_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let signature = match hybrid_login_signature(ed25519_seed_hex, mldsa_seed_hex, domain, message)
+    {
+        Ok(value) => value,
+        Err(_) => return ERROR_SIGN_FAILED,
+    };
+    write_out(out_ptr, out_capacity, signature.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +547,59 @@ mod tests {
             encapsulation_randomness: &[0u8; ENCAPSULATION_RANDOMNESS_BYTES],
             nonce: &[0u8; NONCE_BYTES],
         })
+        .is_err());
+    }
+
+    #[test]
+    fn hybrid_public_key_matches_pqsign_layout() {
+        let ed25519_seed = "11".repeat(32);
+        let mldsa_seed = "22".repeat(32);
+        let public_hex = hybrid_public_key_hex(&ed25519_seed, &mldsa_seed).expect("public key");
+        assert_eq!(public_hex.len(), HYBRID_PUBLIC_KEY_HEX_BYTES);
+        let key = citizen_pqsign::HybridSigningKey::from_seeds(&ed25519_seed, &mldsa_seed)
+            .expect("keyring");
+        assert_eq!(public_hex, key.verifying_key().public_key_hex());
+    }
+
+    #[test]
+    fn hybrid_login_signature_verifies_and_addresses_the_classical_half() {
+        let ed25519_seed = "33".repeat(32);
+        let mldsa_seed = "44".repeat(32);
+        let message = "Citizen Wallet Login\nNonce: abcd";
+        let signature =
+            hybrid_login_signature(&ed25519_seed, &mldsa_seed, HYBRID_LOGIN_DOMAIN, message)
+                .expect("signature");
+        assert_eq!(signature.len(), HYBRID_SIGNATURE_HEX_BYTES);
+        assert!(signature.starts_with("hybrid-ed25519-mldsa65:"));
+
+        let key = citizen_pqsign::HybridSigningKey::from_seeds(&ed25519_seed, &mldsa_seed)
+            .expect("keyring");
+        citizen_pqsign::verify_hybrid(
+            &key.verifying_key(),
+            HYBRID_LOGIN_DOMAIN,
+            message.as_bytes(),
+            &signature,
+        )
+        .expect("signature verifies");
+
+        citizen_pqsign::verify_hybrid(
+            &key.verifying_key(),
+            "citizen.other.v1",
+            message.as_bytes(),
+            &signature,
+        )
+        .expect_err("domain separation must be enforced");
+    }
+
+    #[test]
+    fn hybrid_login_rejects_bad_seed_lengths() {
+        assert!(hybrid_public_key_hex("11", &"22".repeat(32)).is_err());
+        assert!(hybrid_login_signature(
+            &"33".repeat(32),
+            "44",
+            HYBRID_LOGIN_DOMAIN,
+            "message"
+        )
         .is_err());
     }
 }

@@ -292,3 +292,66 @@ test("policy always refuses classical logins for wallets with no enrolment", asy
   assert.equal(refused.status, 403, JSON.stringify(refused.body));
   assert.equal(refused.body.policy, "always");
 });
+
+function pairingKeys(seedByte) {
+  const keys = hybridKeysFor(seedByte);
+  return {
+    keys,
+    account: {
+      address: keys.address,
+      did: `did:key:ed25519:${toHex(keys.ed25519PublicKey)}`,
+      publicKey: toHex(keys.ed25519PublicKey),
+    },
+    reader: {
+      did: `did:key:x25519:${"aa".repeat(32)}`,
+      x25519PublicKeyHex: "bb".repeat(32),
+      mlkemPublicKeyHex: "cc".repeat(1184),
+    },
+  };
+}
+
+async function createLinkSession(baseUrl) {
+  const response = await fetch(`${baseUrl}/link/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ dapp: { name: "test" }, methods: ["ctzn_signAuthChallenge"] }),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+test("pairing records the hybrid login key for the dApp", async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.stop());
+  const { keys, account, reader } = pairingKeys(41);
+
+  const session = await createLinkSession(relay.baseUrl);
+  const approved = await postJson(
+    relay.baseUrl,
+    `/link/sessions/${session.sessionId}/approve`,
+    { account: { ...account, loginPublicKeyHex: keys.publicKeyHex }, reader },
+  );
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+
+  const status = await fetch(`${relay.baseUrl}/link/sessions/${session.sessionId}`, {
+    headers: { authorization: `Bearer ${session.dappToken}` },
+  });
+  const body = await status.json();
+  assert.equal(body.account.loginPublicKeyHex, keys.publicKeyHex);
+});
+
+test("pairing rejects a login key that does not belong to the account", async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.stop());
+  const { account, reader } = pairingKeys(43);
+  const other = hybridKeysFor(45);
+
+  const session = await createLinkSession(relay.baseUrl);
+  const approved = await postJson(
+    relay.baseUrl,
+    `/link/sessions/${session.sessionId}/approve`,
+    { account: { ...account, loginPublicKeyHex: other.publicKeyHex }, reader },
+  );
+  assert.equal(approved.status, 422, JSON.stringify(approved.body));
+  assert.match(approved.body.error, /does not match/);
+});

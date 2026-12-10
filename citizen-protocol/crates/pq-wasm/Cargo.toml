@@ -9,6 +9,7 @@ authors.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+citizen-pqsign = { path = "../pqsign", default-features = false }
 citizen-pqwrap = { path = "../pqwrap", default-features = false }
 hex = { workspace = true }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
