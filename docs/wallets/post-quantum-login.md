@@ -126,7 +126,10 @@ Audit events written to `data/wallet-auth-audit.log`:
 - Link pairings read `account.loginPublicKeyHex` from the session; extension
   connections read it from `ctzn_getCitizenSigner`.
 - Admin contract signatures (`assign_admin`, `revoke_admin`, `set_kyc_key`) are
-  also hybrid: the admin registry stores a composite `ed25519 || ML-DSA-65` key
+  also hybrid, and they are signed through whichever wallet the console is
+  connected with, extension or paired phone, because every transport exposes a
+  `signChallenge(message, scheme, domain)` used for the contract domain. The
+  hybrid key travels with the request as `admin_hybrid_public_key`: the admin registry stores a composite `ed25519 || ML-DSA-65` key
   per admin and requires a hybrid signature over `citizen.contract.v1` once the
   record holds one. Records without a key keep the classical rule until the
   admin enrols, which they do by re-assigning themselves with

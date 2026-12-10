@@ -14,6 +14,7 @@ import { kycReaderDid, decryptKycHybrid, type KycWrappedSecret } from "./kycCryp
 import { generateReaderKeyring, readerKeyringPublicKeys } from "./pqkem";
 import { hasWebCrypto, randomUuid } from "./uuid";
 import { authenticateWithWallet, normalizeSignerPublicKey, type LoginScheme } from "./walletLogin";
+import { signAdminMessage } from "./adminSigning";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -141,6 +142,13 @@ export default function App() {
     kind: "extension" | "mobile";
     getSigner: () => Promise<{ did: string }>;
     signPayload: (payload: Record<string, unknown>) => Promise<string>;
+    // Signs a challenge (login or admin) through this transport, so admin
+    // actions do not require the browser extension.
+    signChallenge: (
+      message: string,
+      scheme: LoginScheme,
+      domain: string,
+    ) => Promise<string>;
     close?: () => Promise<void>;
   };
   const transportRef = useRef<WalletTransport | null>(null);
@@ -214,6 +222,16 @@ export default function App() {
       transportRef.current = {
         kind: "extension",
         getSigner: async () => ({ did }),
+        signChallenge: async (message, scheme, domain) => {
+          const activeProvider = (window as any).ctzn ?? (window as any).citizen;
+          if (!activeProvider) throw new Error("Wallet extension disconnected.");
+          const result = await activeProvider.request({
+            method: "ctzn_signAuthChallenge",
+            params: [{ message, scheme, domain }],
+          });
+          const signature = result?.signature ?? result?.result?.signature;
+          return typeof signature === "string" ? signature : "";
+        },
         signPayload: async (payload) => {
           const activeProvider = (window as any).ctzn ?? (window as any).citizen;
           if (!activeProvider) throw new Error("Wallet extension disconnected.");
@@ -314,6 +332,12 @@ export default function App() {
       transportRef.current = {
         kind: "mobile",
         getSigner: async () => ({ did }),
+        signChallenge: async (message, scheme, domain) => {
+          const result = (await linkRequest(activeSession, "ctzn_signAuthChallenge", [
+            { message, scheme, domain },
+          ])) as { signature?: unknown } | null;
+          return typeof result?.signature === "string" ? result.signature : "";
+        },
         signPayload: async (payload) => {
           const result = (await linkRequest(activeSession, "ctzn_signCitizenTx", [payload])) as {
             signature?: unknown;
@@ -495,36 +519,31 @@ export default function App() {
   // Admin actions are signed over the contract domain. When the wallet holds a
   // post-quantum key the signature is hybrid, so forging an assign_admin with a
   // quantum computer is not enough to escalate privilege.
-  const ADMIN_SIGNING_DOMAIN = "citizen.contract.v1";
-
   const signAuthMessage = async (message: string): Promise<string> => {
+    const transport = transportRef.current;
+    const useHybrid = Boolean(walletHybridKey);
+    if (transport) {
+      return signAdminMessage({
+        message,
+        hybrid: useHybrid,
+        signChallenge: transport.signChallenge,
+      });
+    }
+    // Fallback for a provider that was injected but not wired into a transport.
     const provider = (window as any).ctzn ?? (window as any).citizen;
     if (!provider) throw new Error("Wallet not connected");
-    const useHybrid = Boolean(walletHybridKey);
-    const result = await provider.request({
-      method: "ctzn_signAuthChallenge",
-      params: [
-        {
-          message,
-          scheme: useHybrid ? "citizen_hybrid_ed25519_mldsa65" : "citizen_ed25519",
-          domain: ADMIN_SIGNING_DOMAIN,
-        },
-      ],
+    return signAdminMessage({
+      message,
+      hybrid: useHybrid,
+      signChallenge: async (challengeMessage, scheme, domain) => {
+        const result = await provider.request({
+          method: "ctzn_signAuthChallenge",
+          params: [{ message: challengeMessage, scheme, domain }],
+        });
+        const signature = result?.signature ?? result?.result?.signature;
+        return typeof signature === "string" ? signature : "";
+      },
     });
-    const signature = result?.signature ?? result?.result?.signature;
-    if (typeof signature !== "string" || !signature) {
-      throw new Error("Wallet did not return a signature");
-    }
-    if (useHybrid) {
-      // The wallet returns the labelled hybrid signature the host verifies.
-      return signature;
-    }
-    if (/^[0-9a-fA-F]{128}$/.test(signature)) {
-      return signature.toLowerCase();
-    }
-    const b64 = signature.replace(/-/g, "+").replace(/_/g, "/");
-    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
   };
 
   const executeAdminContract = async (params: Record<string, any>): Promise<any> => {
