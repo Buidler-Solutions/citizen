@@ -108,3 +108,16 @@ __pycache__/
 
 # Simulation golden reports (written by citizen-simulation runs)
 citizen-protocol/reports/
+
+# Local credentials and generated keys. Never commit these.
+# Dev fixtures under config/*.toml are public and must not be reused for
+# anything reachable; real keys belong here or in a secret store.
+credentials/
+*.local.toml
+IDENTITY
+IDENTITY.*
+localnet-keys/
+*.key
+*.pem
+*.p12
+secrets.env

@@ -115,13 +115,21 @@ target/wasm32-unknown-unknown/release/counter.wasm
 
 Contracts must be registered (uploaded) and activated (governance-approved) before they can execute. For local development:
 
+!!! warning "Governance seed is env-only"
+
+    The example reads the seed from `CITIZEN_GOVERNANCE_SEED` and fails closed when it is unset. The keys in `config/*.toml` are public development fixtures checked into the repository: never reuse them on a reachable deployment. Generate your own seed with `openssl rand -hex 32` (or `cargo run -p citizen-validator-keygen -- --validator-id <ID> --scheme hybrid-ed25519-mldsa65`), store it securely (mode 600, outside git), and export it before running the script:
+
+    ```bash
+    export CITIZEN_GOVERNANCE_SEED=$(cat governance-seed.txt)
+    ```
+
 ```python
 # register_contract.py
-import json, time, uuid, hashlib, base64, urllib.request
+import json, time, uuid, hashlib, base64, urllib.request, os
 import nacl.signing, nacl.encoding
 
 BASE = "http://127.0.0.1:8091"
-GOV_SEED = b"citizen-gov-bootstrap-key-32b!!!"
+GOV_SEED = bytes.fromhex(os.environ["CITIZEN_GOVERNANCE_SEED"])
 gov_key = nacl.signing.SigningKey(GOV_SEED)
 gov_pub = gov_key.verify_key.encode(encoder=nacl.encoding.RawEncoder)
 GOV_DID = f"did:key:ed25519:{gov_pub.hex()}"

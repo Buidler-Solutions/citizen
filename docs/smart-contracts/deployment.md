@@ -22,14 +22,36 @@ Output: `target/wasm32-unknown-unknown/release/your_contract.wasm`
 
 ## Step 2: Submit governance approval
 
+!!! warning "Never reuse development keys on a reachable deployment"
+
+    The keys in `config/*.toml` are **public development fixtures** checked into the repository. Anyone can read them, so they must never be used as a governance seed on any network that is reachable beyond your own machine. Generate your own seed instead:
+
+    ```bash
+    openssl rand -hex 32 > governance-seed.txt   # store it securely, mode 600
+    ```
+
+    or derive a fresh validator identity with:
+
+    ```bash
+    cargo run -p citizen-validator-keygen -- --validator-id <ID> --scheme hybrid-ed25519-mldsa65
+    ```
+
+    Then export it before running any script that signs governance entries:
+
+    ```bash
+    export CITIZEN_GOVERNANCE_SEED=$(cat governance-seed.txt)
+    ```
+
+    The scripts in `scripts/` fail closed when `CITIZEN_GOVERNANCE_SEED` is not set.
+
 Before a module can be activated, a governance proposal must be submitted and approved:
 
 ```python
-import json, uuid, time, urllib.request
+import json, uuid, time, urllib.request, os
 import nacl.signing, nacl.encoding
 
 BASE = "http://127.0.0.1:8091"
-GOV_SEED = b"citizen-gov-bootstrap-key-32b!!!"
+GOV_SEED = bytes.fromhex(os.environ["CITIZEN_GOVERNANCE_SEED"])
 gov_key = nacl.signing.SigningKey(GOV_SEED)
 gov_pub = gov_key.verify_key.encode(encoder=nacl.encoding.RawEncoder)
 GOV_DID = f"did:key:ed25519:{gov_pub.hex()}"

@@ -9,7 +9,7 @@ Usage:
 
 Defaults to a test admin DID if none provided.
 """
-import json, sys, time, uuid, hashlib, base64, argparse, urllib.request, urllib.parse, os
+import json, re, sys, time, uuid, hashlib, base64, argparse, urllib.request, urllib.parse, os
 import nacl.signing
 import nacl.encoding
 
@@ -99,8 +99,10 @@ def main():
     parser.add_argument("admin_did", nargs="?",
                         default="did:key:ed25519:f0481295842742b61db58ad33c721f7f61c273e58c837804b5126ea4946b40ad",
                         help="DID of the initial admin to bootstrap")
-    parser.add_argument("--governance-seed", default="citizen-gov-bootstrap-key-32b!!!",
-                        help="32-byte governance seed key")
+    parser.add_argument("--governance-seed", default=os.environ.get("CITIZEN_GOVERNANCE_SEED"),
+                        help="32-byte governance seed (hex or raw). Required: set "
+                             "CITIZEN_GOVERNANCE_SEED or pass this flag. Generate one with "
+                             "openssl rand -hex 32 and store it outside the repository.")
     parser.add_argument("--wasm-path", default=WASM_PATH,
                         help="Path to the compiled admin_registry_v2.wasm")
     parser.add_argument("--bootstrap-hybrid-key", default="",
@@ -109,11 +111,20 @@ def main():
                              "must carry a hybrid signature")
     args = parser.parse_args()
 
-    # Governance keypair
-    gov_seed = args.governance_seed.encode()
-    if len(gov_seed) < 32:
-        gov_seed = gov_seed.ljust(32, b'!')
-    gov_key = nacl.signing.SigningKey(gov_seed[:32])
+    # Governance keypair. There is no default seed: a committed seed would let
+    # anyone approve governance actions on any chain that reused it.
+    if not args.governance_seed:
+        sys.exit(
+            "error: governance seed is required.\n"
+            "  export CITIZEN_GOVERNANCE_SEED=$(openssl rand -hex 32)\n"
+            "or pass --governance-seed <hex>. Store it in a secret manager or a\n"
+            "gitignored file; never commit it."
+        )
+    raw_seed = args.governance_seed.strip()
+    gov_seed = bytes.fromhex(raw_seed) if re.fullmatch(r"[0-9a-fA-F]{64}", raw_seed) else raw_seed.encode()
+    if len(gov_seed) != 32:
+        sys.exit(f"error: governance seed must be 32 bytes, got {len(gov_seed)}")
+    gov_key = nacl.signing.SigningKey(gov_seed)
     gov_pub = gov_key.verify_key.encode(encoder=nacl.encoding.RawEncoder)
     GOV_DID = f"did:key:ed25519:{gov_pub.hex()}"
 

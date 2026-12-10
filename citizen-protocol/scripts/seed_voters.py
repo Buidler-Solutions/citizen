@@ -18,7 +18,18 @@ BASE = "http://127.0.0.1:8091"
 MODULE_ID = "ctzn-token.v1"
 ADMIN_DID = sys.argv[1] if len(sys.argv) > 1 else "did:key:ed25519:f0481295842742b61db58ad33c721f7f61c273e58c837804b5126ea4946b40ad"
 
-GOVERNANCE_SEED = b"citizen-gov-bootstrap-key-32b!!!"
+# Governance seed comes from the environment. A committed seed would let anyone
+# approve governance actions on any chain that reused it.
+_seed_raw = os.environ.get("CITIZEN_GOVERNANCE_SEED", "").strip()
+if not _seed_raw:
+    sys.exit(
+        "error: CITIZEN_GOVERNANCE_SEED is required.\n"
+        "  export CITIZEN_GOVERNANCE_SEED=$(openssl rand -hex 32)\n"
+        "Store it outside the repository; never commit it."
+    )
+GOVERNANCE_SEED = bytes.fromhex(_seed_raw) if len(_seed_raw) == 64 else _seed_raw.encode()
+if len(GOVERNANCE_SEED) != 32:
+    sys.exit(f"error: governance seed must be 32 bytes, got {len(GOVERNANCE_SEED)}")
 governance_key = nacl.signing.SigningKey(GOVERNANCE_SEED)
 governance_pub = governance_key.verify_key.encode(encoder=nacl.encoding.RawEncoder)
 GOVERNANCE_DID = f"did:key:ed25519:{governance_pub.hex()}"
