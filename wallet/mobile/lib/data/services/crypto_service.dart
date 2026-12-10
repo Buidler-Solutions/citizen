@@ -378,6 +378,12 @@ class CryptoService implements KycPayloadCrypto {
     return Uint8List.fromList(await derived.extractBytes());
   }
 
+  /// HKDF output for the login ML-DSA-65 seed. Public so the derivation can be
+  /// pinned against the browser extension in tests.
+  Future<String> deriveLoginMldsaSeedHex(Uint8List secret) async {
+    return bytesToHex(await _deriveLoginMldsaSeed(secret));
+  }
+
   Future<({String ed25519SeedHex, String mldsaSeedHex})> _hybridLoginSeeds(
     StoredWallet wallet,
   ) async {

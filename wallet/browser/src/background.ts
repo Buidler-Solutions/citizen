@@ -38,6 +38,11 @@ import {
 } from './ownedTransactionDecrypt';
 import { readerKeyringFromSecrets, readerKeyringPublicKeys } from './pqkem';
 import { encryptKycDataHybrid, decryptKycAsHolderHybrid } from './kycCrypto';
+import {
+  HYBRID_LOGIN_SCHEME,
+  hybridLoginIdentity,
+  signHybridLogin,
+} from './loginIdentity';
 
 type WalletRequest = {
   method: string;
@@ -1198,12 +1203,31 @@ async function createSignedCitizenResult(envelope: DappSigningRequestEnvelope): 
   };
 }
 
-async function createAuthChallengeSignatureResult(message: string): Promise<WalletResponse> {
+async function createAuthChallengeSignatureResult(
+  message: string,
+  scheme?: string,
+): Promise<WalletResponse> {
   const activeWalletRecord = await getActiveWalletRecord();
   if (!activeWalletRecord) {
     return walletError('ERR_WALLET_NOT_CONFIGURED', 'No active wallet is configured.');
   }
   const signer = await getOrCreateProtocolSigner(activeWalletRecord);
+  if (scheme === HYBRID_LOGIN_SCHEME) {
+    // Post-quantum login: Ed25519 and ML-DSA-65 over the same preimage.
+    const secret = await resolveProtocolSecretForWallet(activeWalletRecord);
+    const hybrid = signHybridLogin(secret, message);
+    return {
+      ok: true,
+      result: {
+        signer: signer.did,
+        verifyingKey: signer.verifyingKeyHex,
+        loginPublicKeyHex: hybrid.publicKeyHex,
+        algorithm: 'hybrid-ed25519-mldsa65',
+        signature: hybrid.signature,
+        signatureEncoding: 'hex',
+      },
+    };
+  }
   const payloadBytes = new TextEncoder().encode(message);
   const privateKey = await crypto.subtle.importKey(
     'pkcs8',
@@ -2679,9 +2703,17 @@ async function handleWalletRequest(
         return walletError('ERR_WALLET_NOT_CONFIGURED', 'No active wallet is configured.');
       }
       const material = await getCitizenKeyMaterial(activeWalletRecord.id);
+      let loginPublicKeyHex: string | null = null;
+      try {
+        const secret = await resolveProtocolSecretForWallet(activeWalletRecord);
+        loginPublicKeyHex = hybridLoginIdentity(secret).publicKeyHex;
+      } catch {
+        // Without the post-quantum half the wallet still logs in classically.
+        loginPublicKeyHex = null;
+      }
       return {
         ok: true,
-        result: material.signer,
+        result: { ...material.signer, loginPublicKeyHex },
       };
     }
     case 'ctzn_getEncryptionPublicKey': {
@@ -2738,11 +2770,17 @@ async function handleWalletRequest(
       return confirmSubmittedRequestFromBuilderApp(requestId, receiptHash, request.origin);
     }
     case 'ctzn_signAuthChallenge': {
-      const [message] = request.params ?? [];
+      const [rawParams] = request.params ?? [];
+      const params =
+        rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+          ? (rawParams as { message?: unknown; scheme?: unknown })
+          : null;
+      const message = params ? params.message : rawParams;
       if (typeof message !== 'string' || message.trim().length === 0) {
         return walletError('ERR_MALFORMED_REQUEST', 'ctzn_signAuthChallenge requires a non-empty challenge message.');
       }
-      return createAuthChallengeSignatureResult(message);
+      const scheme = typeof params?.scheme === 'string' ? params.scheme : undefined;
+      return createAuthChallengeSignatureResult(message, scheme);
     }
     case 'wallet_decryptOwnedTransactionCiphertext': {
       if (!isUiRequest) {

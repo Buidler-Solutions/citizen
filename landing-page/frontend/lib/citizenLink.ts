@@ -9,7 +9,12 @@ type LinkCreateResponse = {
 
 type LinkStatusResponse = {
   status: 'waiting' | 'active' | 'disconnected';
-  account?: { address: string; did: string } | null;
+  account?: {
+    address: string;
+    did: string;
+    publicKey?: string;
+    loginPublicKeyHex?: string | null;
+  } | null;
 };
 
 type LinkRequestResult = {
@@ -85,6 +90,30 @@ export async function waitForLinkSession(
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
   throw new Error('Timed out waiting for the mobile wallet to pair.');
+}
+
+/**
+ * Returns the account the wallet published for this pairing. The hybrid login
+ * public key is present only for wallets that can sign post-quantum logins.
+ */
+export async function fetchLinkAccount(session: CitizenLinkSession): Promise<{
+  address: string;
+  did: string;
+  publicKey?: string;
+  loginPublicKeyHex: string | null;
+} | null> {
+  const response = await fetch(`${session.baseUrl}/link/sessions/${session.sessionId}`, {
+    headers: { authorization: `Bearer ${session.dappToken}` },
+  });
+  if (!response.ok) return null;
+  const body = (await response.json()) as LinkStatusResponse;
+  if (!body.account) return null;
+  return {
+    address: body.account.address,
+    did: body.account.did,
+    publicKey: body.account.publicKey,
+    loginPublicKeyHex: body.account.loginPublicKeyHex ?? null,
+  };
 }
 
 export async function linkRequest(

@@ -7,6 +7,7 @@ import QRCode from 'qrcode';
 import {
   createLinkSession,
   disconnectLinkSession,
+  fetchLinkAccount,
   linkRequest,
   waitForLinkSession,
   type CitizenLinkSession,
@@ -24,6 +25,7 @@ type WalletProvider = {
 type WalletAuthChallengeResponse = {
   challengeId: string;
   message: string;
+  scheme?: string;
 };
 
 type WalletAuthVerifyResponse = {
@@ -34,6 +36,7 @@ type CitizenSigner = {
   did?: string;
   verifyingKey?: string;
   algorithm?: string;
+  loginPublicKeyHex?: string | null;
 };
 
 type CitizenChallengeSignature = {
@@ -41,10 +44,15 @@ type CitizenChallengeSignature = {
   algorithm?: string;
 };
 
+type LoginScheme = 'citizen_ed25519' | 'citizen_hybrid_ed25519_mldsa65';
+
 type WalletTransport = {
   label: string;
   getSigner: () => Promise<CitizenSigner>;
-  signChallenge: (message: string) => Promise<string>;
+  signChallenge: (message: string, scheme?: LoginScheme) => Promise<string>;
+  // Hybrid login public key (Ed25519 then ML-DSA-65), published by the wallet
+  // when it supports post-quantum login.
+  loginPublicKeyHex?: string | null;
   close?: () => Promise<void>;
 };
 
@@ -96,6 +104,19 @@ export function WalletOnboardingLogin() {
     }
     return withoutDidPrefix;
   }, []);
+
+  const normalizeHybridLoginKey = (
+    value: string | null | undefined,
+  ): { publicKeyHex: string; ed25519PublicKeyHex: string } | null => {
+    const normalized = (value ?? '').trim().toLowerCase();
+    if (!/^[a-f0-9]{3968}$/.test(normalized)) {
+      return null;
+    }
+    return {
+      publicKeyHex: normalized,
+      ed25519PublicKeyHex: normalized.slice(0, 64),
+    };
+  };
 
   const formatWalletButtonLabel = useCallback((didKeyPublicKey: string | null): string => {
     if (!didKeyPublicKey) {
@@ -170,6 +191,18 @@ export function WalletOnboardingLogin() {
     const citizenAddress = await deriveCitizenAddress(signerPublicKey);
     setWalletPublicKey(`${DID_KEY_PREFIX}${signerPublicKey}`);
 
+    // Prefer the hybrid login key when the wallet published one for this
+    // session. Its Ed25519 half must be the account key, otherwise the relay
+    // would reject the challenge anyway, so fall back to the classical scheme.
+    const hybridKey = normalizeHybridLoginKey(
+      transport.loginPublicKeyHex ?? signerResult?.loginPublicKeyHex,
+    );
+    const useHybrid = hybridKey !== null && hybridKey.ed25519PublicKeyHex === signerPublicKey;
+    const scheme: LoginScheme = useHybrid
+      ? 'citizen_hybrid_ed25519_mldsa65'
+      : 'citizen_ed25519';
+    const challengePublicKey = useHybrid ? hybridKey.publicKeyHex : signerPublicKey;
+
     const challengeResponse = await fetch(`${authApiUrl}/auth/challenge`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -178,8 +211,8 @@ export function WalletOnboardingLogin() {
         domain: window.location.host,
         uri: `${window.location.origin}/onboarding`,
         chainId: 3096,
-        scheme: 'citizen_ed25519',
-        publicKey: signerPublicKey,
+        scheme,
+        publicKey: challengePublicKey,
       }),
     });
     if (!challengeResponse.ok) {
@@ -187,7 +220,7 @@ export function WalletOnboardingLogin() {
     }
     const challenge = (await challengeResponse.json()) as WalletAuthChallengeResponse;
 
-    const signature = await transport.signChallenge(challenge.message);
+    const signature = await transport.signChallenge(challenge.message, scheme);
     if (!signature) {
       throw new Error('Wallet returned an invalid auth challenge signature.');
     }
@@ -200,12 +233,15 @@ export function WalletOnboardingLogin() {
         message: challenge.message,
         address: citizenAddress,
         signature,
-        scheme: 'citizen_ed25519',
-        publicKey: signerPublicKey,
+        scheme,
+        publicKey: challengePublicKey,
       }),
     });
     if (!verifyResponse.ok) {
-      throw new Error(`Signature verification failed with status ${verifyResponse.status}.`);
+      const body = await verifyResponse.text();
+      throw new Error(
+        `Signature verification failed with status ${verifyResponse.status}: ${body}`,
+      );
     }
     const verified = (await verifyResponse.json()) as WalletAuthVerifyResponse;
     const token = typeof verified.token === 'string' ? verified.token.trim() : '';
@@ -215,7 +251,7 @@ export function WalletOnboardingLogin() {
     window.localStorage.setItem(AUTH_SESSION_KEY, token);
     await syncWalletHandshakeState();
     setStatus(
-      `Wallet login successful via ${transport.label}. `
+      `Wallet login successful via ${transport.label} (${useHybrid ? 'post-quantum' : 'classical'} signature). `
       + `Signer ${DID_KEY_PREFIX}${signerPublicKey.slice(0, 12)}… (derived login id ${citizenAddress}).`,
     );
   }, [authApiUrl, deriveCitizenAddress, normalizeSignerPublicKey, syncWalletHandshakeState]);
@@ -273,18 +309,22 @@ export function WalletOnboardingLogin() {
       setStatus('Mobile wallet paired. Requesting login signature...');
 
       const linkedSession = session;
+      const account = await fetchLinkAccount(linkedSession);
       await runAuthFlow({
         label: 'mobile app',
+        loginPublicKeyHex: account?.loginPublicKeyHex ?? null,
         getSigner: async () => (await linkRequest(
           linkedSession,
           'ctzn_getCitizenSigner',
           [],
         )) as CitizenSigner,
-        signChallenge: async (message) => {
+        signChallenge: async (message, scheme) => {
           const result = await linkRequest(
             linkedSession,
             'ctzn_signAuthChallenge',
-            [message],
+            scheme === 'citizen_hybrid_ed25519_mldsa65'
+              ? [{ message, scheme }]
+              : [message],
           ) as CitizenChallengeSignature;
           return typeof result?.signature === 'string' ? result.signature.trim() : '';
         },
