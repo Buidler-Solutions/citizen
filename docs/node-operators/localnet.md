@@ -30,6 +30,14 @@ scripts/run_triolet_lan.sh --transport tcp
 
 Allow the peer ports on both UDP and TCP if you want both transports available; allowing only TCP still syncs with `transport = "tcp"`.
 
+### Read-only observer replicas
+
+A city that needs a local API without consensus weight can run an observer: `node_role = "observer"`, its own keypair, `[[validators]]` with the trusted validator public keys, and `[[peers]]` pointing at them. Each validator must allowlist the observer under `[[observers]]`.
+
+Share the chain root: export the genesis once (`citizen-node export-genesis <config> --out genesis.json`) and set `genesis_source = "genesis.json"` on every joining node, observers included. Nodes that mint their own genesis reject blocks from the real chain.
+
+Observers ask every configured peer for missing blocks on each poll, so they keep syncing while half the validators are unreachable; replies arrive on the connection the observer opened, so no inbound address is required. Write endpoints return HTTP 403 on observers.
+
 ### Solo (1 validator)
 
 Single-node mode for rapid API and SDK development. No consensus quorum needed - the single validator produces blocks immediately.

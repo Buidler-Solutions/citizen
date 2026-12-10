@@ -1034,21 +1034,27 @@ where
             from, to, peers = peer_ids.len(),
             "sync: requesting block window"
         );
+        // Fan out without awaiting so an unreachable peer cannot delay the
+        // request to peers that are still reachable.
         for peer in &peer_ids {
-            if let Err(err) = self
-                .network
-                .unicast(
-                    peer,
-                    ConsensusMessage::SyncRequest {
-                        requester: self.validator_id.clone(),
-                        from_height: from,
-                        to_height: to,
-                    },
-                )
-                .await
-            {
-                warn!(peer = %peer, ?err, "sync: failed to send request");
-            }
+            let network = Arc::clone(&self.network);
+            let requester = self.validator_id.clone();
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                if let Err(err) = network
+                    .unicast(
+                        &peer,
+                        ConsensusMessage::SyncRequest {
+                            requester,
+                            from_height: from,
+                            to_height: to,
+                        },
+                    )
+                    .await
+                {
+                    warn!(peer = %peer, ?err, "sync: failed to send request");
+                }
+            });
         }
         Ok(())
     }

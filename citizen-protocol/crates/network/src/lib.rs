@@ -1018,7 +1018,7 @@ pub enum TransportMode {
 /// bidirectional stream; TCP keeps one link open and frames messages with a
 /// 4-byte big-endian length prefix.
 struct TcpSession {
-    write: tokio::sync::Mutex<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
+    write: tokio::sync::Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
 }
 
 #[derive(Clone)]
@@ -1348,22 +1348,14 @@ impl QuicNetwork {
                 tokio::spawn(async move {
                     match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                         Ok(Ok(conn)) => {
-                            loop {
-                                match conn.accept_bi().await {
-                                    Ok((send, recv)) => {
-                                        QuicNetwork::spawn_reader(
-                                            tx.clone(),
-                                            admission.clone(),
-                                            recv,
-                                            Arc::clone(&health),
-                                            Arc::clone(&connections),
-                                            Arc::clone(&last_inbound),
-                                        );
-                                        drop(send);
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
+                            QuicNetwork::spawn_connection_reader(
+                                conn,
+                                tx.clone(),
+                                admission.clone(),
+                                Arc::clone(&health),
+                                Arc::clone(&connections),
+                                Arc::clone(&last_inbound),
+                            );
                         }
                         Ok(Err(_)) => {}
                         Err(_) => {
@@ -1375,9 +1367,43 @@ impl QuicNetwork {
         });
     }
 
+    /// Reads every bidirectional stream a peer opens on an established
+    /// connection. Both sides run this, so a response (for example a
+    /// SyncResponse to an observer) can travel back on the connection the
+    /// request used, even when the responder cannot dial the requester.
+    fn spawn_connection_reader(
+        conn: quinn::Connection,
+        tx: broadcast::Sender<ConsensusMessage>,
+        admission: Arc<AdmissionControl>,
+        health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
+        connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>>,
+        last_inbound: Arc<RwLock<HashMap<ValidatorId, Instant>>>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                match conn.accept_bi().await {
+                    Ok((send, recv)) => {
+                        QuicNetwork::spawn_reader(
+                            tx.clone(),
+                            admission.clone(),
+                            conn.clone(),
+                            recv,
+                            Arc::clone(&health),
+                            Arc::clone(&connections),
+                            Arc::clone(&last_inbound),
+                        );
+                        drop(send);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
     fn spawn_reader(
         tx: broadcast::Sender<ConsensusMessage>,
         admission: Arc<AdmissionControl>,
+        conn: quinn::Connection,
         mut recv: RecvStream,
         health: Arc<RwLock<HashMap<ValidatorId, PeerStatus>>>,
         connections: Arc<tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>>,
@@ -1389,7 +1415,7 @@ impl QuicNetwork {
                     Ok(data) if data.is_empty() => break,
                     Ok(data) => match serde_json::from_slice::<WireMessage>(&data) {
                         Ok(wire) => {
-                            let keep = QuicNetwork::handle_wire(
+                            let admitted = QuicNetwork::handle_wire(
                                 wire,
                                 &tx,
                                 &admission,
@@ -1398,9 +1424,18 @@ impl QuicNetwork {
                                 &last_inbound,
                             )
                             .await;
-                            if !keep {
+                            let Some(validator_id) = admitted else {
                                 break;
-                            }
+                            };
+                            // Cache the peer-initiated link so replies (for
+                            // example a SyncResponse to an observer, which
+                            // usually cannot be dialled back) ride the
+                            // connection the peer opened.
+                            connections
+                                .lock()
+                                .await
+                                .entry(validator_id)
+                                .or_insert_with(|| PeerLink::Quic(conn.clone()));
                         }
                         Err(err) => {
                             tracing::warn!(bytes = data.len(), ?err, "quic deserialize failed");
@@ -1433,7 +1468,7 @@ impl QuicNetwork {
                 let connections = Arc::clone(&connections);
                 let last_inbound = Arc::clone(&last_inbound);
                 tokio::spawn(async move {
-                    let mut tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
+                    let tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(err)) => {
                             tracing::debug!(%addr, %err, "TCP TLS handshake failed");
@@ -1444,11 +1479,15 @@ impl QuicNetwork {
                             return;
                         }
                     };
+                    let (mut read_half, write_half) = tokio::io::split(tls);
+                    let session = Arc::new(TcpSession {
+                        write: tokio::sync::Mutex::new(Box::new(write_half)),
+                    });
                     loop {
-                        match read_frame(&mut tls).await {
+                        match read_frame(&mut read_half).await {
                             Ok(data) => match serde_json::from_slice::<WireMessage>(&data) {
                                 Ok(wire) => {
-                                    let keep = QuicNetwork::handle_wire(
+                                    let admitted = QuicNetwork::handle_wire(
                                         wire,
                                         &tx,
                                         &admission,
@@ -1457,9 +1496,14 @@ impl QuicNetwork {
                                         &last_inbound,
                                     )
                                     .await;
-                                    if !keep {
+                                    let Some(validator_id) = admitted else {
                                         break;
-                                    }
+                                    };
+                                    connections
+                                        .lock()
+                                        .await
+                                        .entry(validator_id)
+                                        .or_insert_with(|| PeerLink::Tcp(Arc::clone(&session)));
                                 }
                                 Err(err) => {
                                     tracing::warn!(%addr, bytes = data.len(), ?err, "tcp deserialize failed");
@@ -1473,8 +1517,9 @@ impl QuicNetwork {
         });
     }
 
-    /// Shared message handling for both transports. Returns false when the
-    /// admission policy rejected the peer, which closes the stream/link.
+    /// Shared message handling for both transports. Returns the authenticated
+    /// validator id when the admission policy accepted the peer, and `None`
+    /// when it rejected the peer, which closes the stream/link.
     async fn handle_wire(
         wire: WireMessage,
         tx: &broadcast::Sender<ConsensusMessage>,
@@ -1482,7 +1527,7 @@ impl QuicNetwork {
         health: &RwLock<HashMap<ValidatorId, PeerStatus>>,
         connections: &tokio::sync::Mutex<HashMap<ValidatorId, PeerLink>>,
         last_inbound: &RwLock<HashMap<ValidatorId, Instant>>,
-    ) -> bool {
+    ) -> Option<ValidatorId> {
         let msg_type = match &wire.message {
             ConsensusMessage::Propose(_) => "Propose",
             ConsensusMessage::Heartbeat { .. } => "Heartbeat",
@@ -1542,10 +1587,11 @@ impl QuicNetwork {
                         msg = msg_type,
                         "dropping message a read-only observer may not send"
                     );
-                    return true;
+                    return Some(wire.handshake.validator_id);
                 }
+                let validator_id = wire.handshake.validator_id.clone();
                 let _ = tx.send(wire.message);
-                true
+                Some(validator_id)
             }
             Err(reason) => {
                 warn!(
@@ -1553,7 +1599,7 @@ impl QuicNetwork {
                     ?reason,
                     "message rejected by admission policy; closing stream"
                 );
-                false
+                None
             }
         }
     }
@@ -1574,6 +1620,16 @@ impl QuicNetwork {
             }
         }
         let link = self.dial(target).await?;
+        if let PeerLink::Quic(conn) = &link {
+            QuicNetwork::spawn_connection_reader(
+                conn.clone(),
+                self.subscribers.clone(),
+                Arc::clone(&self.admission),
+                Arc::clone(&self.peer_health),
+                Arc::clone(&self.connections),
+                Arc::clone(&self.peer_last_inbound),
+            );
+        }
         self.write_link(&link, data, TIMEOUT).await?;
         self.connections.lock().await.insert(target.clone(), link);
         Ok(())
@@ -1666,9 +1722,40 @@ impl QuicNetwork {
             ProtocolError::timeout(format!("TCP TLS handshake with {addr} timed out"))
         })?
         .map_err(ProtocolError::storage)?;
-        let (_read, write) = tokio::io::split(tls);
+        let (mut read_half, write_half) = tokio::io::split(tls);
+        let tx = self.subscribers.clone();
+        let admission = Arc::clone(&self.admission);
+        let health = Arc::clone(&self.peer_health);
+        let connections = Arc::clone(&self.connections);
+        let last_inbound = Arc::clone(&self.peer_last_inbound);
+        tokio::spawn(async move {
+            loop {
+                match read_frame(&mut read_half).await {
+                    Ok(data) => match serde_json::from_slice::<WireMessage>(&data) {
+                        Ok(wire) => {
+                            let admitted = QuicNetwork::handle_wire(
+                                wire,
+                                &tx,
+                                &admission,
+                                &health,
+                                &connections,
+                                &last_inbound,
+                            )
+                            .await;
+                            if admitted.is_none() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%addr, bytes = data.len(), ?err, "tcp deserialize failed");
+                        }
+                    },
+                    Err(_) => break,
+                }
+            }
+        });
         Ok(Arc::new(TcpSession {
-            write: tokio::sync::Mutex::new(write),
+            write: tokio::sync::Mutex::new(Box::new(write_half)),
         }))
     }
 }

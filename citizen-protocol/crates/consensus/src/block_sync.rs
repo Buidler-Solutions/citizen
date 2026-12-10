@@ -123,21 +123,29 @@ where
             from, to, peers = self.peers.len(),
             "observer sync: requesting block window"
         );
+        // Fan out without awaiting: a peer that is offline (or whose link is
+        // filtered) must not delay the request to the peers that are up. Each
+        // dial has its own connect timeout and the responses arrive through
+        // the inbox, so the tick returns immediately.
         for peer in &self.peers {
-            if let Err(err) = self
-                .network
-                .unicast(
-                    peer,
-                    ConsensusMessage::SyncRequest {
-                        requester: self.validator_id.clone(),
-                        from_height: from,
-                        to_height: to,
-                    },
-                )
-                .await
-            {
-                warn!(peer = %peer, ?err, "observer sync: request failed");
-            }
+            let network = Arc::clone(&self.network);
+            let requester = self.validator_id.clone();
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                if let Err(err) = network
+                    .unicast(
+                        &peer,
+                        ConsensusMessage::SyncRequest {
+                            requester,
+                            from_height: from,
+                            to_height: to,
+                        },
+                    )
+                    .await
+                {
+                    warn!(peer = %peer, ?err, "observer sync: request failed");
+                }
+            });
         }
         Ok(())
     }

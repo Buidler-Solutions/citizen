@@ -91,6 +91,33 @@ and TCP to keep both transports available; allowing only TCP still syncs with
 > chain as QUIC, so the handshake stays post-quantum (X25519MLKEM768 key
 > exchange plus ML-DSA-65 certificate authentication) on both transports.
 
+### Read-only observer replicas
+
+An observer serves API reads and follows the chain without voting. It is the
+right node profile for a city that needs a local replica (Manila, Cebu,
+Davao) without adding consensus weight.
+
+- Set `node_role = "observer"`, give the node its own keypair, and list the
+  validators it must trust under `[[validators]]` with their public keys.
+- Point `[[peers]]` at the validators. On every validator, allowlist the
+  observer under `[[observers]]` with its public key, otherwise the handshake
+  is rejected as an unknown peer.
+- Share the genesis: export once from the founding node
+  (`citizen-node export-genesis <config> --out genesis.json`) and set
+  `genesis_source = "genesis.json"` on every node that joins later, observers
+  included. Nodes that mint their own genesis cannot accept blocks from the
+  real chain.
+- Sync tolerates an unreachable half of the network: the observer asks every
+  configured peer for the next block window on each poll and applies any
+  response, and it keeps polling while dead peers time out. Replies travel
+  back over the connection the observer opened, so the observer does not need
+  a dialable address.
+- Observers are read-only: the write endpoints return HTTP 403.
+
+A worked example of this profile is a three-validator triolet plus one
+observer that starts after two of the three validators are already down; the
+observer catches up from the remaining validator alone.
+
 3. In another shell, issue API reads/writes against any node (e.g. using `curl`
    against `http://127.0.0.1:8081`).
 4. Press `Ctrl+C` in the launcher to stop all nodes cleanly.
