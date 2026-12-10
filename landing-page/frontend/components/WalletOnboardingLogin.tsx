@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 
+import { sha256Hex } from '../lib/sha256Hex';
+
 import {
   createLinkSession,
   disconnectLinkSession,
@@ -89,10 +91,7 @@ export function WalletOnboardingLogin() {
     const keyBytes = Uint8Array.from(
       normalized.match(/.{1,2}/g)?.map((pair) => Number.parseInt(pair, 16)) ?? [],
     );
-    const digest = await crypto.subtle.digest('SHA-256', keyBytes);
-    const digestHex = Array.from(new Uint8Array(digest))
-      .map((byte) => byte.toString(16).padStart(2, '0'))
-      .join('');
+    const digestHex = sha256Hex(keyBytes);
     return `ctzn:${digestHex.slice(0, 40)}`;
   }, []);
 

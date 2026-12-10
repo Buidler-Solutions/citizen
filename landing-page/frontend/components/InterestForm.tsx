@@ -4,6 +4,7 @@ import { CSSProperties, ChangeEvent, FormEvent, ReactNode, useEffect, useMemo, u
 import { AsciinemaModal } from '@/components/AsciinemaModal';
 import { ensureGsap } from '@/lib/gsapLoader';
 import { requestWallet, WalletTransportError } from '@/lib/walletTransport';
+import { sha256Hex } from '../lib/sha256Hex';
 
 type RoleId = string;
 type MotionDirection = 'forward' | 'backward';
@@ -797,8 +798,7 @@ export function InterestForm() {
       return;
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const hashBuffer = await crypto.subtle.digest('SHA-256', bytes);
-    const hashHex = Array.from(new Uint8Array(hashBuffer)).map((value) => value.toString(16).padStart(2, '0')).join('');
+    const hashHex = sha256Hex(bytes);
     let binary = '';
     bytes.forEach((value) => {
       binary += String.fromCharCode(value);
