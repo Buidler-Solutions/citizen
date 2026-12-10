@@ -1950,6 +1950,32 @@ export default function App() {
               Admin assignments are powered by the <code>admin-registry</code> WASM smart contract.
               All operations require a wallet signature verified on-chain by the contract.
             </p>
+            <div style={{ marginBottom: 20 }}>
+              <h4 style={{ marginBottom: 8 }}>Your post-quantum key</h4>
+              {walletHybridKey ? (
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <code className="mono" style={{ fontSize: "0.68rem", wordBreak: "break-all" }}>
+                    {walletHybridKey}
+                  </code>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void navigator.clipboard.writeText(walletHybridKey)}
+                  >
+                    Copy
+                  </button>
+                  <span className="meta-text">
+                    Paste this into the target key below and assign yourself to enrol it.
+                  </span>
+                </div>
+              ) : (
+                <p className="muted" style={{ margin: 0 }}>
+                  The connected wallet did not publish a hybrid key, so admin actions
+                  are signed classically. Connect a wallet that supports post-quantum
+                  login to enrol one.
+                </p>
+              )}
+            </div>
+
             <div style={{ marginBottom: 24 }}>
               <h4 style={{ marginBottom: 12 }}>Assign New Admin</h4>
               <div className="form-row">
