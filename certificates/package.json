@@ -1,0 +1,16 @@
+{
+  "name": "citizen-certificates",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Encrypted certificate submission app — form + PDF attachment, hybrid encryption, chain-only storage (no database).",
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "smoke": "node scripts/smoke.mjs",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "typescript": "^5.9.3"
+  }
+}
