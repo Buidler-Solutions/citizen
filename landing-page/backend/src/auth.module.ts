@@ -1,6 +1,6 @@
 import { forwardRef, Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { JwtModule } from '@nestjs/jwt';
+import { JwtModule, JwtModuleOptions } from '@nestjs/jwt';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthChallenge } from './auth/auth-challenge.entity';
 import { AuthSession } from './auth/auth-session.entity';
@@ -20,10 +20,12 @@ import { WalletAuthService } from './wallet-auth.service';
     forwardRef(() => MailModule),
     JwtModule.registerAsync({
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
+      useFactory: (config: ConfigService): JwtModuleOptions => ({
         secret: config.get<string>('JWT_SECRET', 'change-me-in-production'),
         signOptions: {
-          expiresIn: config.get<string>('JWT_EXPIRES_IN', '1d'),
+          expiresIn: config.get<string>('JWT_EXPIRES_IN', '1d') as NonNullable<
+            JwtModuleOptions['signOptions']
+          >['expiresIn'],
           issuer: config.get<string>('AUTH_JWT_ISSUER', 'citizen-landing-backend'),
           audience: config.get<string>('AUTH_JWT_AUDIENCE', 'citizen-landing-frontend'),
         },

@@ -64,7 +64,7 @@ export function validateMeshApprovals(
   }
   const nowMs = Date.now();
   merged.forEach((approval, index) => {
-    const record = approval as Record<string, unknown>;
+    const record = approval as unknown as Record<string, unknown>;
     const label = `admin approval ${index + 1}`;
     if (record.format !== MESH_APPROVAL_FORMAT) {
       throw new Error(
