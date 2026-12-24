@@ -121,8 +121,8 @@ The chain is append-only, so a grant does **not** mutate the original entry:
 | --- | --- | --- |
 | `PORT` | `7790` | HTTP listen port |
 | `CERT_NODE_URL` | `http://127.0.0.1:8091` | Citizen node base URL |
-| `CERT_RUNTIME_KEY_HEX` | dev service key | Ed25519 signing key for envelopes/consent |
-| `CERT_AUTHOR_X25519_PRIVATE_KEY_HEX` | dev author key | Persistent X25519 sealing-author key (author-path decrypt) |
+| `CERT_RUNTIME_KEY_HEX` | required | Ed25519 signing key for envelopes/consent (`openssl rand -hex 32`) |
+| `CERT_AUTHOR_X25519_PRIVATE_KEY_HEX` | required | Persistent X25519 sealing-author key for author-path decrypt (`openssl rand -hex 32`) |
 | `CERT_ADMIN_SIGNER_DID` | `did:key:ed25519:f04812…` | Admin wallet signer DID gating `/admin` |
 | `CERT_ADMIN_READER_DID` | `did:key:x25519:0db0fb…` | Admin reader identity wrapped on every submission |
 | `CERT_SESSION_TTL_SECONDS` | `43200` | Wallet session lifetime |

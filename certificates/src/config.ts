@@ -31,6 +31,16 @@ export interface CertConfig {
   explorerUrl: string;
 }
 
+function requiredEnv(name: string): string {
+  const value = env(name);
+  if (!value) {
+    throw new Error(
+      `${name} is required; provide 32 random bytes as hex (for example: openssl rand -hex 32)`
+    );
+  }
+  return value;
+}
+
 function env(name: string, fallback?: string): string | undefined {
   const raw = process.env[name];
   if (typeof raw !== "string") return fallback;
@@ -74,7 +84,7 @@ function readerDidToPublicKeyHex(did: string): string | null {
 }
 
 export function loadConfig(): CertConfig {
-  const runtimeKeyHex = env("CERT_RUNTIME_KEY_HEX", "78c1c7c423daa5ebae939e42434f9438d2d091aa38a5c59788cc3b95626bff8e")!;
+  const runtimeKeyHex = requiredEnv("CERT_RUNTIME_KEY_HEX");
   const readers = parseReaders(env("CERT_READER_X25519_PUBLIC_KEYS_JSON"));
   const adminReaderDid = env("CERT_ADMIN_READER_DID", DEFAULT_ADMIN_READER_DID)!;
   const adminReaderPublicKeyHex =
@@ -90,10 +100,7 @@ export function loadConfig(): CertConfig {
     author: env("CERT_AUTHOR", "forms.commitment")!,
     filesNamespace: env("CERT_FILES_NAMESPACE", "certificates.files")!,
     runtimeKeyHex,
-    authorX25519PrivateKeyHex: env(
-      "CERT_AUTHOR_X25519_PRIVATE_KEY_HEX",
-      "e0fe42e4bf845a8ad1af1fbbd825c3e78b7f4951586332e48dc4ab38348f0c64"
-    )!,
+    authorX25519PrivateKeyHex: requiredEnv("CERT_AUTHOR_X25519_PRIVATE_KEY_HEX"),
     readers,
     maxPdfBytes: Number(env("CERT_MAX_PDF_BYTES", String(10 * 1024 * 1024))),
     consentTtlSecs: Number(env("CERT_CONSENT_TTL_SECONDS", String(365 * 86_400))),

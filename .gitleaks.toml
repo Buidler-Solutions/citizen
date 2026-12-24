@@ -33,3 +33,17 @@ regexTarget = "line"
 regexes = [
     '''00112233445566778899aabbccddeeff''',
 ]
+
+[[allowlists]]
+description = "Protocol algorithm identifiers that look like high-entropy secrets"
+regexTarget = "line"
+regexes = [
+    '''X25519MLKEM768 \(rustls pq-tls provider\)''',
+]
+
+[[allowlists]]
+description = "Retired dev default signing key from certificates/src/config.ts (now required from env)"
+regexTarget = "secret"
+regexes = [
+    '''^78c1c7c423daa5ebae939e42434f9438d2d091aa38a5c59788cc3b95626bff8e$''',
+]

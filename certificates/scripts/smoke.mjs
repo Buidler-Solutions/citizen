@@ -19,7 +19,7 @@
  * Usage: node scripts/smoke.mjs [appUrl]
  */
 
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as cryptoSign, randomUUID } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as cryptoSign, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -140,6 +140,8 @@ async function main() {
         PORT: new URL(APP_URL).port,
         CERT_NODE_URL: NODE_URL,
         CERT_ADMIN_SIGNER_DID: adminWallet.did,
+        CERT_RUNTIME_KEY_HEX: randomBytes(32).toString("hex"),
+        CERT_AUTHOR_X25519_PRIVATE_KEY_HEX: randomBytes(32).toString("hex"),
       },
     });
     child.stdout.on("data", (chunk) => process.stdout.write(`[app] ${chunk}`));
