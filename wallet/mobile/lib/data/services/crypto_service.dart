@@ -6,6 +6,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/utils/canonical_json.dart';
 import '../../core/utils/hex_utils.dart';
 import '../models/wallet_models.dart';
 import 'pq_wrap_service.dart';
@@ -402,6 +403,280 @@ class CryptoService implements KycPayloadCrypto {
     );
   }
 
+  /// Domain and format of a mesh admission binding. The signature is produced by
+  /// the same login identity that signs a login challenge, so the `did:key` that
+  /// admits a mesh node is the DID this wallet already shows.
+  static const meshBindingDomain = 'citizen.mesh.binding.v1';
+  static const meshApprovalDomain = 'citizen.mesh.approval.v1';
+  static const meshRotationDomain = 'citizen.mesh.rotation.v1';
+  static const meshApprovalFormat = 'citizen-mesh-approval/v1';
+  static const meshRotationFormat = 'citizen-mesh-rotation-delegation/v1';
+  static const meshBindingFormat = 'citizen-mesh-binding/v1';
+  static const hybridDidPrefix = 'did:key:hybrid-ed25519-mldsa65:';
+
+  /// Fills the wallet half of a binding request and signs it.
+  ///
+  /// [approvals] are signed admin approvals scanned separately from the binding
+  /// request; they are embedded under the binding signature so a wallet-locked
+  /// mesh can admit this join. Each one is validated first: an approval the
+  /// coordinator would reject (wrong node, wrong nonce, expired, unsigned)
+  /// fails here, in the wallet, with a message the operator can act on.
+  Future<Map<String, dynamic>> signMeshBinding(
+    StoredWallet wallet,
+    Map<String, dynamic> request, {
+    List<Map<String, dynamic>>? approvals,
+  }) async {
+    final seeds = await _hybridLoginSeeds(wallet);
+    return signMeshBindingWithSeeds(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      request: request,
+      approvals: approvals,
+    );
+  }
+
+  /// Signs an admin approval for a privileged join (mesh wallet lock).
+  ///
+  /// The approval is scoped to the binding's nonce, so it cannot be replayed
+  /// against a re-issued request for the same node.
+  Future<Map<String, dynamic>> signMeshApproval(
+    StoredWallet wallet,
+    Map<String, dynamic> request,
+  ) async {
+    final bindingNonce = request['binding_nonce'];
+    if (bindingNonce is double) {
+      throw StateError(
+        'this approval request has an unsafe nonce; regenerate it on the node',
+      );
+    }
+    final existing = request['signature'];
+    if (existing is String && existing.isNotEmpty) {
+      throw StateError(
+        'approval is already signed; sign the request, not a signed approval',
+      );
+    }
+    final seeds = await _hybridLoginSeeds(wallet);
+    final service = await _loadPqWrapService();
+    final publicKeyHex = await service.hybridPublicKeyHex(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+    );
+    final filled = <String, dynamic>{
+      ...request,
+      'format': (request['format'] as String?)?.isNotEmpty == true
+          ? request['format']
+          : meshApprovalFormat,
+      'admin_wallet_did': '$hybridDidPrefix$publicKeyHex',
+      'admin_wallet_public_key': publicKeyHex,
+    };
+    final unsigned = Map<String, dynamic>.from(filled)..remove('signature');
+    final signature = await service.hybridLoginSignature(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      domain: meshApprovalDomain,
+      message: canonicalJson(unsigned),
+    );
+    return <String, dynamic>{...filled, 'signature': signature};
+  }
+
+  /// Signs a delegation that lets one node rotate its own keys.
+  ///
+  /// The wallet signs once; the node then proves each rotation with the key it
+  /// is retiring, so routine rotation never needs the phone.
+  Future<Map<String, dynamic>> signMeshRotation(
+    StoredWallet wallet,
+    Map<String, dynamic> request,
+  ) async {
+    final nonce = request['nonce'];
+    if (nonce is double) {
+      throw StateError(
+        'this delegation request has an unsafe nonce; regenerate it on the node',
+      );
+    }
+    final existing = request['signature'];
+    if (existing is String && existing.isNotEmpty) {
+      throw StateError(
+        'delegation is already signed; sign the request, not a signed delegation',
+      );
+    }
+    final seeds = await _hybridLoginSeeds(wallet);
+    final service = await _loadPqWrapService();
+    final publicKeyHex = await service.hybridPublicKeyHex(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+    );
+    final filled = <String, dynamic>{
+      ...request,
+      'format': (request['format'] as String?)?.isNotEmpty == true
+          ? request['format']
+          : meshRotationFormat,
+      'wallet_did': '$hybridDidPrefix$publicKeyHex',
+      'wallet_public_key': publicKeyHex,
+    };
+    final unsigned = Map<String, dynamic>.from(filled)..remove('signature');
+    final signature = await service.hybridLoginSignature(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      domain: meshRotationDomain,
+      message: canonicalJson(unsigned),
+    );
+    return <String, dynamic>{...filled, 'signature': signature};
+  }
+
+  /// Signs whichever mesh artifact was scanned or pasted.
+  ///
+  /// One entry point for the three things a node operator can hand you: a join
+  /// binding, an admin approval for a wallet-locked mesh, or a rotation
+  /// delegation. An unknown format fails loudly instead of signing the wrong
+  /// domain. [approvals] only applies to a binding: signed admin approvals to
+  /// embed under the binding signature.
+  Future<Map<String, dynamic>> signMeshArtifact(
+    StoredWallet wallet,
+    Map<String, dynamic> request, {
+    List<Map<String, dynamic>>? approvals,
+  }) async {
+    final format = request['format'];
+    if (format == meshApprovalFormat) {
+      return signMeshApproval(wallet, request);
+    }
+    if (format == meshRotationFormat) {
+      return signMeshRotation(wallet, request);
+    }
+    if (format == null || format == '' || format == meshBindingFormat) {
+      return signMeshBinding(wallet, request, approvals: approvals);
+    }
+    throw FormatException('unknown mesh artifact format: $format');
+  }
+
+  /// Validates the admin approvals that will be embedded in a binding, the
+  /// same way the coordinator validates them, so a bad approval fails at
+  /// signing time instead of at join time. Merges approvals already riding on
+  /// the request with separately scanned ones; the returned list is what gets
+  /// embedded under the binding signature.
+  static List<Map<String, dynamic>> validateMeshApprovals(
+    Map<String, dynamic> request,
+    List<Map<String, dynamic>>? approvals,
+  ) {
+    final merged = <Map<String, dynamic>>[];
+    final embedded = request['approvals'];
+    if (embedded is List) {
+      for (final entry in embedded) {
+        if (entry is Map<String, dynamic>) {
+          merged.add(entry);
+        }
+      }
+    }
+    if (approvals != null) {
+      merged.addAll(approvals);
+    }
+    if (merged.isEmpty) {
+      return merged;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    for (var index = 0; index < merged.length; index++) {
+      final approval = merged[index];
+      final label = 'admin approval ${index + 1}';
+      if (approval['format'] != meshApprovalFormat) {
+        throw StateError(
+          '$label is not a $meshApprovalFormat document; scan the signed approval, not the approval request',
+        );
+      }
+      final signature = approval['signature'];
+      if (signature is! String || signature.isEmpty) {
+        throw StateError(
+          '$label is not signed; approvals must be signed by an admin wallet first',
+        );
+      }
+      final adminKey = approval['admin_wallet_public_key'];
+      if (adminKey is! String || adminKey.isEmpty) {
+        throw StateError('$label has no admin wallet public key');
+      }
+      final adminDid = approval['admin_wallet_did'];
+      if (adminDid != '$hybridDidPrefix$adminKey') {
+        throw StateError(
+          '$label has an admin wallet did that does not match its public key',
+        );
+      }
+      final bindingNonce = approval['binding_nonce'];
+      if (bindingNonce is double) {
+        throw StateError(
+          '$label has an unsafe nonce; ask the admin to regenerate the approval',
+        );
+      }
+      final covered = <String, Object?>{
+        'mesh': request['mesh'],
+        'node_id': request['node_id'],
+        'public_key': request['public_key'],
+        'role': request['role'],
+        'binding_nonce': request['nonce'],
+      };
+      covered.forEach((field, expected) {
+        if (approval[field] != expected) {
+          throw StateError(
+            '$label does not cover this binding request ($field differs); ask the admin to re-approve the current request',
+          );
+        }
+      });
+      final notAfter = approval['not_after_ms'];
+      if (notAfter is! num) {
+        throw StateError('$label has no valid expiry');
+      }
+      if (notAfter <= nowMs) {
+        throw StateError(
+          '$label is expired; ask the admin for a fresh approval',
+        );
+      }
+    }
+    return merged;
+  }
+
+  /// Same signing step for callers that already hold the login seeds.
+  Future<Map<String, dynamic>> signMeshBindingWithSeeds({
+    required String ed25519SeedHex,
+    required String mldsaSeedHex,
+    required Map<String, dynamic> request,
+    List<Map<String, dynamic>>? approvals,
+  }) async {
+    final nonce = request['nonce'];
+    if (nonce is double) {
+      // A u64 above 2^63 arrives as a double, and can never be read back as a
+      // u64 by the coordinator. Refuse instead of signing a binding the mesh
+      // will reject.
+      throw StateError(
+        'this binding request has an unsafe nonce; regenerate it on the desktop',
+      );
+    }
+    final existing = request['signature'];
+    if (existing is String && existing.isNotEmpty) {
+      throw StateError(
+        'binding is already signed; sign the request, not a signed binding',
+      );
+    }
+    final validatedApprovals = validateMeshApprovals(request, approvals);
+    final service = await _loadPqWrapService();
+    final publicKeyHex = await service.hybridPublicKeyHex(
+      ed25519SeedHex: ed25519SeedHex,
+      mldsaSeedHex: mldsaSeedHex,
+    );
+    final filled = <String, dynamic>{
+      ...request,
+      'format': (request['format'] as String?)?.isNotEmpty == true
+          ? request['format']
+          : meshBindingFormat,
+      'wallet_did': '$hybridDidPrefix$publicKeyHex',
+      'wallet_public_key': publicKeyHex,
+      if (validatedApprovals.isNotEmpty) 'approvals': validatedApprovals,
+    };
+    final unsigned = Map<String, dynamic>.from(filled)..remove('signature');
+    final signature = await service.hybridLoginSignature(
+      ed25519SeedHex: ed25519SeedHex,
+      mldsaSeedHex: mldsaSeedHex,
+      domain: meshBindingDomain,
+      message: canonicalJson(unsigned),
+    );
+    return <String, dynamic>{...filled, 'signature': signature};
+  }
+
   /// Signs a login challenge with Ed25519 and ML-DSA-65 together. The returned
   /// value carries the `hybrid-ed25519-mldsa65:` label the relay expects.
   Future<String> signAuthChallengeHybrid(
@@ -417,6 +692,18 @@ class CryptoService implements KycPayloadCrypto {
       domain: domain,
       message: message,
     );
+  }
+
+  /// The wallet's hybrid DID: the identity mesh bindings, approvals and
+  /// desktop sign-ins are keyed on.
+  Future<String> hybridDid(StoredWallet wallet) async {
+    final seeds = await _hybridLoginSeeds(wallet);
+    final service = await _loadPqWrapService();
+    final publicKeyHex = await service.hybridPublicKeyHex(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+    );
+    return '$hybridDidPrefix$publicKeyHex';
   }
 
   Future<Uint8List> _unwrapHybridDek({

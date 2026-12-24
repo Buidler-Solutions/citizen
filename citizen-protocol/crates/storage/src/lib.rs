@@ -1,6 +1,7 @@
 use citizen_types::{
-    Block, BlockHeight, DeterministicReceipt, GovernanceProposal, LedgerEntry, NamespaceDescriptor,
-    NamespaceId, ProtocolError, ValidatorId, ValidatorSetSnapshot,
+    Block, BlockHeight, DeterministicReceipt, GovernanceGrants, GovernanceProposal, GovernanceVote,
+    LedgerEntry, NamespaceDescriptor, NamespaceId, NamespaceRetirement, NamespaceRuleset,
+    ProtocolError, ValidatorId, ValidatorSetSnapshot,
 };
 #[cfg(feature = "rocksdb-backend")]
 use lru::LruCache;
@@ -28,10 +29,35 @@ pub trait LedgerStorage: Send + Sync {
     fn namespace_entries(&self, namespace: &NamespaceId) -> Result<Vec<LedgerEntry>>;
     fn upsert_namespace(&self, descriptor: NamespaceDescriptor) -> Result<()>;
     fn namespace_registry(&self) -> Result<Vec<NamespaceDescriptor>>;
+
+    /// Full rulesets activated by governance. Kept apart from the bootstrap
+    /// configuration so a restart can rehydrate what governance decided.
+    fn upsert_namespace_ruleset(&self, ruleset: NamespaceRuleset) -> Result<()>;
+    fn namespace_rulesets(&self) -> Result<Vec<NamespaceRuleset>>;
+
+    /// Remove a namespace's descriptor and ruleset when governance retires it.
+    /// Committed entries stay as history; only the namespace ceases to accept
+    /// new entries.
+    fn remove_namespace(&self, namespace: &str) -> Result<()>;
+
+    /// Record the retirement so operators can see when and why a namespace
+    /// stopped accepting entries.
+    fn record_namespace_retirement(&self, retirement: NamespaceRetirement) -> Result<()>;
+    fn namespace_retirements(&self) -> Result<Vec<NamespaceRetirement>>;
+
     fn store_validator_set(&self, snapshot: ValidatorSetSnapshot) -> Result<()>;
     fn latest_validator_set(&self) -> Result<Option<ValidatorSetSnapshot>>;
     fn track_governance_proposal(&self, proposal: GovernanceProposal) -> Result<()>;
     fn governance_proposals(&self) -> Result<Vec<GovernanceProposal>>;
+
+    /// One vote per validator per proposal; a later vote from the same
+    /// validator replaces the earlier one in commit order.
+    fn track_governance_vote(&self, vote: GovernanceVote) -> Result<()>;
+    fn governance_votes(&self, proposal_id: &str) -> Result<Vec<GovernanceVote>>;
+
+    /// The group grant map the chain's latest governance decision approved.
+    fn record_governance_grants(&self, grants: GovernanceGrants) -> Result<()>;
+    fn governance_grants(&self) -> Result<Option<GovernanceGrants>>;
     fn store_receipt(&self, receipt: DeterministicReceipt) -> Result<()>;
     fn get_receipt(&self, receipt_id: Uuid) -> Result<Option<DeterministicReceipt>>;
 
@@ -68,8 +94,12 @@ struct Inner {
     blocks: BTreeMap<BlockHeight, Block>,
     entries: BTreeMap<NamespaceId, Vec<LedgerEntry>>,
     namespaces: BTreeMap<NamespaceId, NamespaceDescriptor>,
+    namespace_rulesets: BTreeMap<NamespaceId, NamespaceRuleset>,
+    namespace_retirements: BTreeMap<NamespaceId, NamespaceRetirement>,
     validator_sets: BTreeMap<BlockHeight, ValidatorSetSnapshot>,
     governance: BTreeMap<String, GovernanceProposal>,
+    governance_votes: BTreeMap<String, BTreeMap<ValidatorId, GovernanceVote>>,
+    governance_grants: Option<GovernanceGrants>,
     receipts: BTreeMap<Uuid, DeterministicReceipt>,
     included_entries: std::collections::HashSet<String>,
 }
@@ -145,6 +175,49 @@ impl LedgerStorage for MemoryStorage {
         Ok(self.inner.read().namespaces.values().cloned().collect())
     }
 
+    fn upsert_namespace_ruleset(&self, ruleset: NamespaceRuleset) -> Result<()> {
+        self.inner
+            .write()
+            .namespace_rulesets
+            .insert(ruleset.descriptor.namespace.clone(), ruleset);
+        Ok(())
+    }
+
+    fn namespace_rulesets(&self) -> Result<Vec<NamespaceRuleset>> {
+        Ok(self
+            .inner
+            .read()
+            .namespace_rulesets
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    fn remove_namespace(&self, namespace: &str) -> Result<()> {
+        let mut guard = self.inner.write();
+        guard.namespaces.remove(namespace);
+        guard.namespace_rulesets.remove(namespace);
+        Ok(())
+    }
+
+    fn record_namespace_retirement(&self, retirement: NamespaceRetirement) -> Result<()> {
+        self.inner
+            .write()
+            .namespace_retirements
+            .insert(retirement.namespace.clone(), retirement);
+        Ok(())
+    }
+
+    fn namespace_retirements(&self) -> Result<Vec<NamespaceRetirement>> {
+        Ok(self
+            .inner
+            .read()
+            .namespace_retirements
+            .values()
+            .cloned()
+            .collect())
+    }
+
     fn store_validator_set(&self, snapshot: ValidatorSetSnapshot) -> Result<()> {
         self.inner
             .write()
@@ -173,6 +246,35 @@ impl LedgerStorage for MemoryStorage {
 
     fn governance_proposals(&self) -> Result<Vec<GovernanceProposal>> {
         Ok(self.inner.read().governance.values().cloned().collect())
+    }
+
+    fn track_governance_vote(&self, vote: GovernanceVote) -> Result<()> {
+        self.inner
+            .write()
+            .governance_votes
+            .entry(vote.proposal_id.clone())
+            .or_default()
+            .insert(vote.validator.clone(), vote);
+        Ok(())
+    }
+
+    fn governance_votes(&self, proposal_id: &str) -> Result<Vec<GovernanceVote>> {
+        Ok(self
+            .inner
+            .read()
+            .governance_votes
+            .get(proposal_id)
+            .map(|votes| votes.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn record_governance_grants(&self, grants: GovernanceGrants) -> Result<()> {
+        self.inner.write().governance_grants = Some(grants);
+        Ok(())
+    }
+
+    fn governance_grants(&self) -> Result<Option<GovernanceGrants>> {
+        Ok(self.inner.read().governance_grants.clone())
     }
 
     fn store_receipt(&self, receipt: DeterministicReceipt) -> Result<()> {
@@ -221,6 +323,14 @@ const CF_NAMESPACES: &str = "namespaces";
 const CF_VALIDATORS: &str = "validators";
 #[cfg(feature = "rocksdb-backend")]
 const CF_GOVERNANCE: &str = "governance";
+#[cfg(feature = "rocksdb-backend")]
+const CF_NAMESPACE_RULESETS: &str = "namespace_rulesets";
+#[cfg(feature = "rocksdb-backend")]
+const CF_NAMESPACE_RETIREMENTS: &str = "namespace_retirements";
+#[cfg(feature = "rocksdb-backend")]
+const CF_GOVERNANCE_VOTES: &str = "governance_votes";
+#[cfg(feature = "rocksdb-backend")]
+const CF_GOVERNANCE_GRANTS: &str = "governance_grants";
 #[cfg(feature = "rocksdb-backend")]
 const CF_RECEIPTS: &str = "receipts";
 #[cfg(feature = "rocksdb-backend")]
@@ -306,8 +416,12 @@ impl RocksDbStorage {
             ColumnFamilyDescriptor::new(CF_BLOCKS, Options::default()),
             ColumnFamilyDescriptor::new(CF_ENTRIES, Options::default()),
             ColumnFamilyDescriptor::new(CF_NAMESPACES, Options::default()),
+            ColumnFamilyDescriptor::new(CF_NAMESPACE_RULESETS, Options::default()),
+            ColumnFamilyDescriptor::new(CF_NAMESPACE_RETIREMENTS, Options::default()),
             ColumnFamilyDescriptor::new(CF_VALIDATORS, Options::default()),
             ColumnFamilyDescriptor::new(CF_GOVERNANCE, Options::default()),
+            ColumnFamilyDescriptor::new(CF_GOVERNANCE_VOTES, Options::default()),
+            ColumnFamilyDescriptor::new(CF_GOVERNANCE_GRANTS, Options::default()),
             ColumnFamilyDescriptor::new(CF_RECEIPTS, Options::default()),
             ColumnFamilyDescriptor::new(CF_INCLUDED, Options::default()),
         ];
@@ -497,6 +611,101 @@ impl LedgerStorage for RocksDbStorage {
 
     fn track_governance_proposal(&self, proposal: GovernanceProposal) -> Result<()> {
         self.put_cf(CF_GOVERNANCE, proposal.proposal_id.as_bytes(), &proposal)
+    }
+
+    fn upsert_namespace_ruleset(&self, ruleset: NamespaceRuleset) -> Result<()> {
+        self.put_cf(
+            CF_NAMESPACE_RULESETS,
+            ruleset.descriptor.namespace.as_bytes(),
+            &ruleset,
+        )
+    }
+
+    fn namespace_rulesets(&self) -> Result<Vec<NamespaceRuleset>> {
+        let cf = self
+            .db
+            .cf_handle(CF_NAMESPACE_RULESETS)
+            .ok_or_else(|| ProtocolError::storage("missing column family"))?;
+        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let mut out = Vec::new();
+        for item in iter {
+            let (_, value) = item.map_err(ProtocolError::storage)?;
+            out.push(deserialize(&value)?);
+        }
+        Ok(out)
+    }
+
+    fn remove_namespace(&self, namespace: &str) -> Result<()> {
+        let descriptors = self
+            .db
+            .cf_handle(CF_NAMESPACES)
+            .ok_or_else(|| ProtocolError::storage("missing column family"))?;
+        self.db
+            .delete_cf(descriptors, namespace.as_bytes())
+            .map_err(ProtocolError::storage)?;
+        let rulesets = self
+            .db
+            .cf_handle(CF_NAMESPACE_RULESETS)
+            .ok_or_else(|| ProtocolError::storage("missing column family"))?;
+        self.db
+            .delete_cf(rulesets, namespace.as_bytes())
+            .map_err(ProtocolError::storage)
+    }
+
+    fn record_namespace_retirement(&self, retirement: NamespaceRetirement) -> Result<()> {
+        self.put_cf(
+            CF_NAMESPACE_RETIREMENTS,
+            retirement.namespace.as_bytes(),
+            &retirement,
+        )
+    }
+
+    fn namespace_retirements(&self) -> Result<Vec<NamespaceRetirement>> {
+        let cf = self
+            .db
+            .cf_handle(CF_NAMESPACE_RETIREMENTS)
+            .ok_or_else(|| ProtocolError::storage("missing column family"))?;
+        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let mut out = Vec::new();
+        for item in iter {
+            let (_, value) = item.map_err(ProtocolError::storage)?;
+            out.push(deserialize(&value)?);
+        }
+        Ok(out)
+    }
+
+    fn track_governance_vote(&self, vote: GovernanceVote) -> Result<()> {
+        let key = format!("{}::{}", vote.proposal_id, vote.validator);
+        self.put_cf(CF_GOVERNANCE_VOTES, key.as_bytes(), &vote)
+    }
+
+    fn record_governance_grants(&self, grants: GovernanceGrants) -> Result<()> {
+        self.put_cf(CF_GOVERNANCE_GRANTS, b"current", &grants)
+    }
+
+    fn governance_grants(&self) -> Result<Option<GovernanceGrants>> {
+        self.get_cf(CF_GOVERNANCE_GRANTS, b"current")
+    }
+
+    fn governance_votes(&self, proposal_id: &str) -> Result<Vec<GovernanceVote>> {
+        let cf = self
+            .db
+            .cf_handle(CF_GOVERNANCE_VOTES)
+            .ok_or_else(|| ProtocolError::storage("missing column family"))?;
+        let prefix = format!("{proposal_id}::");
+        let iter = self.db.iterator_cf(
+            cf,
+            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+        );
+        let mut out = Vec::new();
+        for item in iter {
+            let (key, value) = item.map_err(ProtocolError::storage)?;
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            out.push(deserialize(&value)?);
+        }
+        Ok(out)
     }
 
     fn governance_proposals(&self) -> Result<Vec<GovernanceProposal>> {

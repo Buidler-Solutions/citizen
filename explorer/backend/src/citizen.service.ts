@@ -524,6 +524,8 @@ export class CitizenService {
   }
 
   async getKycStatus(did: string): Promise<ApiSource<Record<string, unknown>>> {
+    // The node answers 200 with a "no record" payload for a DID without KYC,
+    // so there is no 404 to map here: the wallet reads the status field.
     const endpoint = `${this.baseUrl.replace(/\/$/, '')}/api/v1/identity/kyc/${encodeURIComponent(did)}`;
     return this.fetchJson<Record<string, unknown>>(endpoint);
   }

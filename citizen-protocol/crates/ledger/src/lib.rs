@@ -1,17 +1,20 @@
 use citizen_crypto::{
-    entry_signing_message, hash_block_header, parse_signature_for_scheme, parse_verifying_key,
-    split_signature_scheme, verify_commit_proof, verify_signature, KeyRegistry, SignatureScheme,
-    ENTRY_SIGNING_DOMAIN_V2,
+    entry_signing_message, governance_vote_message, hash_block_header, parse_signature_for_scheme,
+    parse_verifying_key, quorum_threshold, split_signature_scheme, verify_commit_proof,
+    verify_signature, KeyRegistry, SignatureScheme, ENTRY_SIGNING_DOMAIN_V2,
+    VOTE_SIGNING_DOMAIN_V2,
 };
 use citizen_pqsign::{
-    checkpoint_anchor_message, verify_slhdsa, HybridVerifyingKey, SlhDsaVerifyingKey,
-    SLH_DSA_SIGNING_DOMAIN,
+    checkpoint_anchor_message, verify_hybrid, verify_slhdsa, HybridVerifyingKey,
+    SlhDsaVerifyingKey, SLH_DSA_SIGNING_DOMAIN,
 };
 use citizen_execution::{ExecutionConfig, ExecutionEngine, ExecutionError, ExecutionResult, WasmHost};
 use citizen_storage::{LedgerStorage, MemoryStorage};
 use citizen_types::{
-    Block, GovernanceProposal, LedgerEntry, NamespaceId, NamespaceRuleset, PrivacyMode,
-    ProtocolError, ValidatorId, ValidatorSetSnapshot,
+    Block, GovernanceAction, GovernanceCancelPayload, GovernanceProposePayload, GovernanceProposal,
+    GovernanceVote, GovernanceVoteEntryPayload, LedgerEntry, NamespaceId, NamespaceRuleset,
+    PrivacyMode, ProtocolError, ValidatorId, ValidatorMetadata, ValidatorSetSnapshot,
+    ValidatorStatus, VoteChoice,
 };
 use ed25519_dalek::Signature;
 use parking_lot::RwLock;
@@ -24,6 +27,15 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 type RuleHandler<S> = dyn Fn(&Ledger<S>, &LedgerEntry, &Value) -> Result<()> + Send + Sync;
+
+/// Namespace that carries governance proposals and votes as ordinary ledger
+/// entries. Activation is derived from committed entries, so every node that
+/// replays the chain reaches the same namespace map.
+pub const GOVERNANCE_VOTE_NAMESPACE: &str = "governance.vote";
+/// Proposal actions are the only ones this namespace accepts.
+const GOVERNANCE_PROPOSE_ACTION: &str = "PROPOSE";
+const GOVERNANCE_VOTE_ACTION: &str = "VOTE";
+const GOVERNANCE_CANCEL_ACTION: &str = "CANCEL";
 
 enum ResolvedSubmissionKey {
     Ed25519(ed25519_dalek::VerifyingKey),
@@ -124,7 +136,7 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
     pub fn apply_block(&self, block: Block) -> Result<()> {
         self.validate_block(&block)?;
         for entry in &block.entries {
-            self.apply_entry(entry.clone())?;
+            self.apply_entry_inner(entry.clone(), true)?;
         }
         self.storage.store_block(block)?;
         Ok(())
@@ -173,6 +185,9 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         }
         for rule in &ruleset.validators {
             self.validate_rule(entry, &rule.name, &rule.config)?;
+        }
+        if entry.namespace == GOVERNANCE_VOTE_NAMESPACE {
+            self.validate_governance_entry(entry)?;
         }
         self.validate_privacy_flag_guards(entry)?;
         Ok(())
@@ -3461,9 +3476,442 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         Ok(())
     }
 
+    /// Store a submitted entry. This is the mempool path (API submission and
+    /// gossip): it validates the entry and stores it so the block builder can
+    /// pick it up, but governance side effects wait for the commit. Applying
+    /// them here would let a node activate a namespace from votes that never
+    /// made it into a block, and diverge from every other validator.
     pub fn apply_entry(&self, entry: LedgerEntry) -> Result<()> {
+        self.apply_entry_inner(entry, false)
+    }
+
+    fn apply_entry_inner(&self, entry: LedgerEntry, committed: bool) -> Result<()> {
         self.validate_entry(&entry)?;
+        if committed && entry.namespace == GOVERNANCE_VOTE_NAMESPACE {
+            self.apply_governance_entry(&entry)?;
+        }
         self.storage.store_entry(entry)
+    }
+
+    /// Validate a governance proposal or vote entry. Runs inside block
+    /// validation, so a vote that is not signed by an active validator, or that
+    /// points at a proposal the chain has not committed, can never be included.
+    fn validate_governance_entry(&self, entry: &LedgerEntry) -> Result<()> {
+        match entry.action.as_str() {
+            GOVERNANCE_PROPOSE_ACTION => {
+                let payload: GovernanceProposePayload = parse_governance_payload(&entry.payload, &entry.action)?;
+                if payload.proposal_id.trim().is_empty() || payload.proposal_id != entry.object_id
+                {
+                    return Err(ProtocolError::ValidationFailed(
+                        "governance PROPOSE proposal_id must be non-empty and equal object_id"
+                            .into(),
+                    ));
+                }
+                if payload.rulesets.is_empty()
+                    && payload.retire.is_empty()
+                    && payload.grants.is_none()
+                {
+                    return Err(ProtocolError::ValidationFailed(
+                        "governance PROPOSE needs a ruleset, a namespace to retire, or a grant map"
+                            .into(),
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for ruleset in &payload.rulesets {
+                    if ruleset.descriptor.namespace.trim().is_empty() {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance PROPOSE ruleset needs a namespace".into(),
+                        ));
+                    }
+                    if ruleset.descriptor.namespace == GOVERNANCE_VOTE_NAMESPACE {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance cannot re-govern its own namespace".into(),
+                        ));
+                    }
+                    if ruleset.descriptor.version == 0 {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance PROPOSE ruleset version must be at least 1".into(),
+                        ));
+                    }
+                    if !seen.insert(ruleset.descriptor.namespace.clone()) {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "governance PROPOSE lists namespace {} twice",
+                            ruleset.descriptor.namespace
+                        )));
+                    }
+                }
+                for namespace in &payload.retire {
+                    if namespace.trim().is_empty() {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance PROPOSE retire entries must not be empty".into(),
+                        ));
+                    }
+                    if namespace == GOVERNANCE_VOTE_NAMESPACE {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance cannot retire its own namespace".into(),
+                        ));
+                    }
+                    if !seen.insert(namespace.clone()) {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "governance PROPOSE touches namespace {namespace} twice"
+                        )));
+                    }
+                }
+                if let Some(grants) = &payload.grants {
+                    if grants.is_empty() {
+                        return Err(ProtocolError::ValidationFailed(
+                            "governance PROPOSE grants must not be empty".into(),
+                        ));
+                    }
+                    for (group, nodes) in grants {
+                        if group.trim().is_empty() {
+                            return Err(ProtocolError::ValidationFailed(
+                                "governance PROPOSE grant groups must be named".into(),
+                            ));
+                        }
+                        if nodes.is_empty() {
+                            return Err(ProtocolError::ValidationFailed(format!(
+                                "governance PROPOSE grants group {group} no nodes"
+                            )));
+                        }
+                        if nodes.iter().any(|node| node.trim().is_empty()) {
+                            return Err(ProtocolError::ValidationFailed(format!(
+                                "governance PROPOSE grants group {group} an empty node id"
+                            )));
+                        }
+                    }
+                }
+                if payload.voting_ends_at <= entry.timestamp {
+                    return Err(ProtocolError::ValidationFailed(
+                        "governance PROPOSE voting_ends_at must be later than the proposal".into(),
+                    ));
+                }
+                self.require_governance_validator(&entry.author).map(|_| ())
+            }
+            GOVERNANCE_VOTE_ACTION => {
+                let vote = governance_vote_from_entry(entry)?;
+                if vote.proposal_id != entry.object_id {
+                    return Err(ProtocolError::ValidationFailed(
+                        "governance VOTE proposal_id must equal object_id".into(),
+                    ));
+                }
+                let validator = self.require_governance_validator(&vote.validator)?;
+                verify_governance_vote(&vote, &validator)?;
+                let proposal = self
+                    .storage
+                    .governance_proposals()?
+                    .into_iter()
+                    .find(|proposal| proposal.proposal_id == vote.proposal_id)
+                    .ok_or_else(|| {
+                        ProtocolError::ValidationFailed(format!(
+                            "governance VOTE references unknown proposal {}",
+                            vote.proposal_id
+                        ))
+                    })?;
+                if proposal.cancelled {
+                    return Err(ProtocolError::ValidationFailed(format!(
+                        "proposal {} is cancelled and accepts no more votes",
+                        vote.proposal_id
+                    )));
+                }
+                if let Some(voting_ends_at) = proposal.voting_ends_at {
+                    if vote.cast_at > voting_ends_at {
+                        return Err(ProtocolError::ValidationFailed(format!(
+                            "voting period closed for proposal {} at {}",
+                            vote.proposal_id,
+                            voting_ends_at.timestamp()
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            GOVERNANCE_CANCEL_ACTION => {
+                let payload: GovernanceCancelPayload = parse_governance_payload(&entry.payload, &entry.action)?;
+                if payload.proposal_id.trim().is_empty() || payload.proposal_id != entry.object_id
+                {
+                    return Err(ProtocolError::ValidationFailed(
+                        "governance CANCEL proposal_id must be non-empty and equal object_id"
+                            .into(),
+                    ));
+                }
+                self.require_governance_validator(&entry.author)?;
+                let known = self
+                    .storage
+                    .governance_proposals()?
+                    .iter()
+                    .any(|proposal| proposal.proposal_id == payload.proposal_id);
+                if !known {
+                    return Err(ProtocolError::ValidationFailed(format!(
+                        "governance CANCEL references unknown proposal {}",
+                        payload.proposal_id
+                    )));
+                }
+                Ok(())
+            }
+            other => Err(ProtocolError::ValidationFailed(format!(
+                "namespace {GOVERNANCE_VOTE_NAMESPACE} accepts PROPOSE, VOTE and CANCEL actions, not {other}"
+            ))),
+        }
+    }
+
+    fn require_governance_validator(&self, validator_id: &str) -> Result<ValidatorMetadata> {
+        let snapshot = self.storage.latest_validator_set()?.ok_or_else(|| {
+            ProtocolError::ValidationFailed(
+                "no validator set is recorded yet; governance entries cannot be validated".into(),
+            )
+        })?;
+        let validator = snapshot.validators.get(validator_id).ok_or_else(|| {
+            ProtocolError::ValidationFailed(format!(
+                "{validator_id} is not a validator in the active set"
+            ))
+        })?;
+        if validator.status != ValidatorStatus::Active {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "{validator_id} is not active and cannot act on governance"
+            )));
+        }
+        Ok(validator.clone())
+    }
+
+    /// Record a committed governance entry. Proposals are kept as they were
+    /// proposed; votes are tallied and, once the validator-set quorum approves,
+    /// the proposed ruleset is activated. Pure function of committed entries, so
+    /// replay on another node activates the same namespaces.
+    fn apply_governance_entry(&self, entry: &LedgerEntry) -> Result<()> {
+        match entry.action.as_str() {
+            GOVERNANCE_PROPOSE_ACTION => {
+                let existing = self
+                    .storage
+                    .governance_proposals()?
+                    .into_iter()
+                    .find(|proposal| proposal.proposal_id == entry.object_id);
+                if let Some(existing) = existing {
+                    if existing.payload == entry.payload {
+                        return Ok(());
+                    }
+                    return Err(ProtocolError::ValidationFailed(format!(
+                        "proposal {} was already committed with a different ruleset",
+                        entry.object_id
+                    )));
+                }
+                let payload: GovernanceProposePayload = parse_governance_payload(&entry.payload, &entry.action)?;
+                let grants_pending = payload.grants.is_some();
+                let mut namespaces: Vec<String> = payload
+                    .rulesets
+                    .iter()
+                    .map(|ruleset| ruleset.descriptor.namespace.clone())
+                    .collect();
+                for namespace in &payload.retire {
+                    if !namespaces.contains(namespace) {
+                        namespaces.push(namespace.clone());
+                    }
+                }
+                let retire = payload.retire.clone();
+                let voting_ends_at = payload.voting_ends_at;
+                // A proposal supersedes every earlier pending proposal that
+                // shares any of its namespaces, so only the newest text per
+                // namespace can be voted into effect.
+                for mut existing in self.storage.governance_proposals()? {
+                    if existing.proposal_id == entry.object_id || existing.cancelled {
+                        continue;
+                    }
+                    let shared = proposal_namespaces(&existing)
+                        .iter()
+                        .any(|namespace| namespaces.contains(namespace));
+                    // Two live grant maps would be ambiguous, so a new grants
+                    // decision supersedes any pending one.
+                    let supersedes_grants =
+                        grants_pending && proposal_grants(&existing).is_some();
+                    if shared || supersedes_grants {
+                        existing.cancelled = true;
+                        debug!(
+                            superseded = %existing.proposal_id,
+                            "older proposal superseded"
+                        );
+                        self.storage.track_governance_proposal(existing)?;
+                    }
+                }
+                let proposal = GovernanceProposal {
+                    proposal_id: entry.object_id.clone(),
+                    proposal_type: GovernanceAction::UpdateParameter(
+                        "namespace_activation".into(),
+                        json!({
+                            "namespaces": namespaces,
+                            "retire": retire,
+                            "voting_ends_at": voting_ends_at
+                        }),
+                    ),
+                    author: entry.author.clone(),
+                    payload: entry.payload.clone(),
+                    submitted_at: chrono::DateTime::from_timestamp(entry.timestamp, 0)
+                        .unwrap_or_else(chrono::Utc::now),
+                    voting_period_secs: voting_ends_at.saturating_sub(entry.timestamp).max(0)
+                        as u64,
+                    voting_ends_at: chrono::DateTime::from_timestamp(voting_ends_at, 0),
+                    cancelled: false,
+                };
+                self.storage.track_governance_proposal(proposal)
+            }
+            GOVERNANCE_VOTE_ACTION => {
+                let vote = governance_vote_from_entry(entry)?;
+                let proposal_id = vote.proposal_id.clone();
+                self.storage.track_governance_vote(vote)?;
+                self.evaluate_governance_vote(&proposal_id, entry.timestamp)
+            }
+            GOVERNANCE_CANCEL_ACTION => {
+                let proposal = self
+                    .storage
+                    .governance_proposals()?
+                    .into_iter()
+                    .find(|proposal| proposal.proposal_id == entry.object_id);
+                let Some(mut proposal) = proposal else {
+                    return Ok(());
+                };
+                if proposal.cancelled {
+                    return Ok(());
+                }
+                proposal.cancelled = true;
+                self.storage.track_governance_proposal(proposal)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn evaluate_governance_vote(&self, proposal_id: &str, applied_at: i64) -> Result<()> {
+        let Some(snapshot) = self.storage.latest_validator_set()? else {
+            return Ok(());
+        };
+        let votes = self.storage.governance_votes(proposal_id)?;
+        let quorum = quorum_threshold(snapshot.validators.len(), snapshot.quorum_bps);
+        let approvals = votes
+            .iter()
+            .filter(|vote| vote.vote == VoteChoice::Yes)
+            .count();
+        if votes.len() < quorum || approvals < quorum {
+            debug!(
+                proposal_id,
+                votes = votes.len(),
+                approvals,
+                quorum,
+                "governance quorum not reached"
+            );
+            return Ok(());
+        }
+        let Some(proposal) = self
+            .storage
+            .governance_proposals()?
+            .into_iter()
+            .find(|proposal| proposal.proposal_id == proposal_id)
+        else {
+            return Ok(());
+        };
+        if proposal.cancelled {
+            debug!(proposal_id, "proposal is cancelled; not activating");
+            return Ok(());
+        }
+        let payload: GovernanceProposePayload =
+            parse_governance_payload(&proposal.payload, GOVERNANCE_PROPOSE_ACTION).map_err(
+                |err| {
+                    ProtocolError::ValidationFailed(format!(
+                        "approved proposal {proposal_id} carries an invalid payload: {err}"
+                    ))
+                },
+            )?;
+        for ruleset in payload.rulesets {
+            self.activate_namespace(ruleset)?;
+        }
+        for namespace in payload.retire {
+            self.retire_namespace(&namespace, proposal_id, applied_at)?;
+        }
+        if let Some(grants) = payload.grants {
+            let mut canonical: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (group, nodes) in grants {
+                // Sorted and deduplicated so the recorded map (and the digest
+                // the coordinator anchors) is identical on every validator.
+                let nodes: Vec<String> = nodes
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                canonical.insert(group, nodes);
+            }
+            let groups = canonical.len();
+            self.storage
+                .record_governance_grants(citizen_types::GovernanceGrants {
+                    grants: canonical,
+                    proposal_id: proposal_id.to_string(),
+                    approved_at: applied_at,
+                })?;
+            tracing::info!(proposal_id, groups, "group grants recorded by governance");
+        }
+        Ok(())
+    }
+
+    /// Register a ruleset at runtime and persist it so a restart rehydrates it.
+    /// Callers derive the ruleset from committed governance entries, which keeps
+    /// activation deterministic across validators and across replays.
+    pub fn activate_namespace(&self, ruleset: NamespaceRuleset) -> Result<()> {
+        let namespace = ruleset.descriptor.namespace.clone();
+        self.namespace_rules
+            .write()
+            .insert(namespace.clone(), ruleset.clone());
+        self.storage.upsert_namespace(ruleset.descriptor.clone())?;
+        self.storage.upsert_namespace_ruleset(ruleset)?;
+        tracing::info!(namespace = %namespace, "namespace activated by governance");
+        Ok(())
+    }
+
+    /// Remove a namespace and record a tombstone naming the decision that
+    /// retired it. Committed entries stay as history; the namespace simply
+    /// refuses new entries. Callers derive the decision from committed
+    /// governance entries, so every validator retires the same namespaces with
+    /// the same tombstone.
+    pub fn retire_namespace(
+        &self,
+        namespace: &str,
+        proposal_id: &str,
+        retired_at: i64,
+    ) -> Result<()> {
+        self.namespace_rules.write().remove(namespace);
+        self.storage.remove_namespace(namespace)?;
+        self.storage
+            .record_namespace_retirement(citizen_types::NamespaceRetirement {
+                namespace: namespace.to_string(),
+                proposal_id: proposal_id.to_string(),
+                retired_at,
+            })?;
+        tracing::info!(namespace = %namespace, proposal_id, "namespace retired by governance");
+        Ok(())
+    }
+
+    /// The group grant map the latest approved governance decision recorded.
+    pub fn governance_grants(&self) -> Result<Option<citizen_types::GovernanceGrants>> {
+        self.storage.governance_grants()
+    }
+
+    /// Tombstones for namespaces governance has retired.
+    pub fn namespace_retirements(&self) -> Result<Vec<citizen_types::NamespaceRetirement>> {
+        self.storage.namespace_retirements()
+    }
+
+    /// Pair a retirement tombstone with the entries the namespace produced
+    /// before it closed. The history stays readable after retirement; only new
+    /// entries are refused.
+    pub fn retired_namespace_history(
+        &self,
+        namespace: &str,
+    ) -> Result<(
+        Option<citizen_types::NamespaceRetirement>,
+        Vec<LedgerEntry>,
+    )> {
+        let retirement = self
+            .storage
+            .namespace_retirements()?
+            .into_iter()
+            .find(|retirement| retirement.namespace == namespace);
+        let entries = self.storage.namespace_entries(&namespace.to_string())?;
+        Ok((retirement, entries))
     }
 
     pub fn update_validator_set(&self, snapshot: ValidatorSetSnapshot) -> Result<()> {
@@ -3494,9 +3942,156 @@ impl<S: LedgerStorage + 'static> Ledger<S> {
         self.storage.governance_proposals()
     }
 
+    /// Committed votes for one proposal, in validator order. Used by the
+    /// operator surface and by the governance E2E to show tallies.
+    pub fn governance_votes(&self, proposal_id: &str) -> Result<Vec<GovernanceVote>> {
+        self.storage.governance_votes(proposal_id)
+    }
+
     pub fn storage(&self) -> Arc<S> {
         Arc::clone(&self.storage)
     }
+}
+
+fn parse_governance_payload<T: serde::de::DeserializeOwned>(
+    payload: &Value,
+    action: &str,
+) -> Result<T> {
+    serde_json::from_value(payload.clone()).map_err(|err| {
+        ProtocolError::ValidationFailed(format!(
+            "invalid governance {action} payload: {err}"
+        ))
+    })
+}
+
+/// The grant map a governance proposal would record, when it carries one.
+fn proposal_grants(
+    proposal: &GovernanceProposal,
+) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    parse_governance_payload::<GovernanceProposePayload>(
+        &proposal.payload,
+        GOVERNANCE_PROPOSE_ACTION,
+    )
+    .ok()
+    .and_then(|payload| payload.grants)
+}
+
+/// The namespaces a governance proposal would activate, when it carries any.
+fn proposal_namespaces(proposal: &GovernanceProposal) -> Vec<String> {
+    parse_governance_payload::<GovernanceProposePayload>(
+        &proposal.payload,
+        GOVERNANCE_PROPOSE_ACTION,
+    )
+    .map(|payload| {
+        let mut namespaces: Vec<String> = payload
+            .rulesets
+            .into_iter()
+            .map(|ruleset| ruleset.descriptor.namespace)
+            .collect();
+        for namespace in payload.retire {
+            if !namespaces.contains(&namespace) {
+                namespaces.push(namespace);
+            }
+        }
+        namespaces
+    })
+    .unwrap_or_default()
+}
+
+/// Rebuild the signed vote from a committed `governance.vote` VOTE entry.
+fn governance_vote_from_entry(entry: &LedgerEntry) -> Result<GovernanceVote> {
+    let payload: GovernanceVoteEntryPayload =
+        parse_governance_payload(&entry.payload, &entry.action)?;
+    if payload.proposal_id.trim().is_empty() {
+        return Err(ProtocolError::ValidationFailed(
+            "governance VOTE requires a non-empty payload.proposal_id".into(),
+        ));
+    }
+    if payload.signature.trim().is_empty() {
+        return Err(ProtocolError::ValidationFailed(
+            "governance VOTE requires payload.signature".into(),
+        ));
+    }
+    Ok(GovernanceVote {
+        proposal_id: payload.proposal_id,
+        validator: entry.author.clone(),
+        vote: payload.choice,
+        signature: payload.signature,
+        cast_at: payload.cast_at,
+    })
+}
+
+/// A governance vote is valid only when signed by the validator it names, over
+/// the canonical vote message. Ed25519 keys come from the validator set;
+/// hybrid keys use the same domain the governance engine uses.
+fn verify_governance_vote(vote: &GovernanceVote, validator: &ValidatorMetadata) -> Result<()> {
+    let (scheme, signature_payload) = split_signature_scheme(&vote.signature).map_err(|err| {
+        ProtocolError::ValidationFailed(format!(
+            "invalid governance vote signature encoding for {}: {err}",
+            vote.validator
+        ))
+    })?;
+    let message = governance_vote_message(vote);
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let verifying_key = parse_verifying_key(&validator.public_key).map_err(|err| {
+                ProtocolError::ValidationFailed(format!(
+                    "invalid validator public key for {}: {err}",
+                    vote.validator
+                ))
+            })?;
+            let signature =
+                parse_signature_for_scheme(SignatureScheme::Ed25519, signature_payload).map_err(
+                    |err| {
+                        ProtocolError::ValidationFailed(format!(
+                            "invalid governance vote signature for {}: {err}",
+                            vote.validator
+                        ))
+                    },
+                )?;
+            if !verify_signature(&verifying_key, message.as_bytes(), &signature) {
+                return Err(ProtocolError::ValidationFailed(format!(
+                    "governance vote signature did not verify for {}",
+                    vote.validator
+                )));
+            }
+        }
+        SignatureScheme::HybridEd25519MlDsa65 => {
+            let hybrid_public_key = validator.hybrid_public_key.as_deref().ok_or_else(|| {
+                ProtocolError::ValidationFailed(format!(
+                    "vote signature scheme {} requires a hybrid public key for {}",
+                    scheme.as_label(),
+                    vote.validator
+                ))
+            })?;
+            let verifying_key =
+                HybridVerifyingKey::from_public_key_hex(hybrid_public_key).map_err(|err| {
+                    ProtocolError::ValidationFailed(format!(
+                        "invalid hybrid validator public key for {}: {err}",
+                        vote.validator
+                    ))
+                })?;
+            verify_hybrid(
+                &verifying_key,
+                VOTE_SIGNING_DOMAIN_V2,
+                message.as_bytes(),
+                &vote.signature,
+            )
+            .map_err(|err| {
+                ProtocolError::ValidationFailed(format!(
+                    "governance vote signature did not verify for {}: {err}",
+                    vote.validator
+                ))
+            })?;
+        }
+        SignatureScheme::SlhDsa128s => {
+            return Err(ProtocolError::ValidationFailed(format!(
+                "vote signature scheme {} is not supported for governance votes",
+                scheme.as_label()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn canonical_json(value: &Value) -> String {
@@ -3990,11 +4585,11 @@ impl Ledger<MemoryStorage> {
 
 #[cfg(test)]
 mod tests {
-    use super::Ledger;
+    use super::{Ledger, GOVERNANCE_VOTE_NAMESPACE};
     use crate::canonical_json;
     use citizen_crypto::{
-        entry_signing_message, hash_block_header, sign_message, verifying_key_to_string,
-        ValidatorKeypair, ENTRY_SIGNING_DOMAIN_V2,
+        entry_signing_message, governance_vote_message, hash_block_header, sign_message,
+        verifying_key_to_string, ValidatorKeypair, ENTRY_SIGNING_DOMAIN_V2,
     };
     use citizen_pqsign::{
         checkpoint_anchor_message, sign_hybrid, HybridSigningKey, SLH_DSA_SIGNING_DOMAIN,
@@ -4002,9 +4597,9 @@ mod tests {
     use citizen_execution::WasmHost;
     use citizen_storage::{LedgerStorage, MemoryStorage};
     use citizen_types::{
-        Block, BlockHeader, CommitProof, EpochState, LedgerEntry, NamespaceDescriptor,
-        NamespaceRule, NamespaceRuleset, PrivacyMode, ValidatorMetadata, ValidatorPerformance,
-        ValidatorSetSnapshot, ValidatorStatus,
+        Block, BlockHeader, CommitProof, EpochState, GovernanceVote, LedgerEntry,
+        NamespaceDescriptor, NamespaceRule, NamespaceRuleset, PrivacyMode, ValidatorMetadata,
+        ValidatorPerformance, ValidatorSetSnapshot, ValidatorStatus, VoteChoice,
     };
     use citizen_wallet::{sign_entry, EntryDraft, WalletKeypair};
     use serde_json::json;
@@ -8051,5 +8646,741 @@ mod tests {
             result.is_err(),
             "non-deployer must NOT be able to activate a module they don't own"
         );
+    }
+
+    fn governance_ledger() -> (Ledger<MemoryStorage>, BTreeMap<String, ValidatorKeypair>) {
+        let ledger = Ledger::in_memory();
+        let members = [
+            ("validator-a", 11u8),
+            ("validator-b", 22u8),
+            ("validator-c", 33u8),
+        ];
+        let mut keypairs = BTreeMap::new();
+        let mut validators = BTreeMap::new();
+        for (id, seed) in members {
+            let keypair =
+                ValidatorKeypair::from_secret_bytes(id.to_string(), &[seed; 32]).expect("seed");
+            validators.insert(
+                id.to_string(),
+                ValidatorMetadata {
+                    validator_id: id.to_string(),
+                    public_key: verifying_key_to_string(keypair.verifying_key()),
+                    hybrid_public_key: None,
+                    anchors: vec!["test".into()],
+                    joined_at: chrono::Utc::now(),
+                    status: ValidatorStatus::Active,
+                    performance: ValidatorPerformance {
+                        uptime_bps: 10_000,
+                        missed_prevotes: 0,
+                    },
+                },
+            );
+            keypairs.insert(id.to_string(), keypair);
+        }
+        ledger
+            .update_validator_set(ValidatorSetSnapshot {
+                height: 1,
+                validators,
+                quorum_bps: 6_667,
+                epoch_state: EpochState {
+                    epoch: 0,
+                    epoch_length_blocks: 100,
+                    pending_replacements: Vec::new(),
+                    manifest_digest: "manifest".into(),
+                    last_seed: "genesis".into(),
+                },
+            })
+            .expect("validator set");
+        ledger.bootstrap_namespaces(vec![namespace_with_rules(
+            GOVERNANCE_VOTE_NAMESPACE,
+            vec![
+                NamespaceRule {
+                    name: "allowed_actions".into(),
+                    config: json!({"actions": ["PROPOSE", "VOTE", "CANCEL"]}),
+                },
+                NamespaceRule {
+                    name: "require_signature".into(),
+                    config: json!({}),
+                },
+                NamespaceRule {
+                    name: "require_signature_scheme".into(),
+                    config: json!({"scheme": "ed25519"}),
+                },
+            ],
+        )]);
+        (ledger, keypairs)
+    }
+
+    fn governed_ruleset() -> NamespaceRuleset {
+        namespace_with_rules(
+            "mesh.gov",
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        )
+    }
+
+    fn propose_entry(validator: &str) -> LedgerEntry {
+        let mut entry = test_entry(GOVERNANCE_VOTE_NAMESPACE);
+        entry.action = "PROPOSE".into();
+        entry.object_id = "proposal-1".into();
+        entry.author = validator.to_string();
+        entry.payload = json!({
+            "proposal_id": "proposal-1",
+            "rulesets": [serde_json::to_value(governed_ruleset()).expect("ruleset json")],
+            "voting_ends_at": 4_102_444_800i64,
+        });
+        entry.signature = "ed25519:00".into();
+        entry
+    }
+
+    fn commit(ledger: &Ledger<MemoryStorage>, entry: LedgerEntry) {
+        ledger
+            .apply_entry_inner(entry, true)
+            .expect("entry commits");
+    }
+
+    fn vote_entry(validator: &str, keypair: &ValidatorKeypair, yes: bool) -> LedgerEntry {
+        vote_for("proposal-1", validator, keypair, yes)
+    }
+
+    fn vote_for(
+        proposal_id: &str,
+        validator: &str,
+        keypair: &ValidatorKeypair,
+        yes: bool,
+    ) -> LedgerEntry {
+        let cast_at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("time")
+            .with_timezone(&chrono::Utc);
+        vote_entry_for_at(proposal_id, validator, keypair, yes, cast_at)
+    }
+
+    fn vote_entry_at(
+        validator: &str,
+        keypair: &ValidatorKeypair,
+        yes: bool,
+        cast_at: chrono::DateTime<chrono::Utc>,
+    ) -> LedgerEntry {
+        vote_entry_for_at("proposal-1", validator, keypair, yes, cast_at)
+    }
+
+    fn vote_entry_for_at(
+        proposal_id: &str,
+        validator: &str,
+        keypair: &ValidatorKeypair,
+        yes: bool,
+        cast_at: chrono::DateTime<chrono::Utc>,
+    ) -> LedgerEntry {
+        let proposal_id = proposal_id.to_string();
+        let unsigned = GovernanceVote {
+            proposal_id: proposal_id.clone(),
+            validator: validator.to_string(),
+            vote: if yes { VoteChoice::Yes } else { VoteChoice::No },
+            signature: String::new(),
+            cast_at,
+        };
+        let signature = sign_message(keypair, governance_vote_message(&unsigned).as_bytes());
+        let mut entry = test_entry(GOVERNANCE_VOTE_NAMESPACE);
+        entry.action = "VOTE".into();
+        entry.object_id = proposal_id.clone();
+        entry.author = validator.to_string();
+        entry.payload = json!({
+            "proposal_id": proposal_id,
+            "choice": if yes { VoteChoice::Yes } else { VoteChoice::No },
+            "signature": format!("ed25519:{}", hex::encode(signature.to_bytes())),
+            "cast_at": cast_at,
+        });
+        entry.signature = "ed25519:00".into();
+        entry
+    }
+
+    #[test]
+    fn governance_quorum_activates_a_namespace_deterministically() {
+        let (ledger, keypairs) = governance_ledger();
+        let ruleset = governed_ruleset();
+
+        commit(&ledger, propose_entry("validator-a"));
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "a proposal alone must not activate the namespace"
+        );
+
+        commit(
+            &ledger,
+            vote_entry("validator-a", &keypairs["validator-a"], true),
+        );
+        commit(
+            &ledger,
+            vote_entry("validator-b", &keypairs["validator-b"], true),
+        );
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "two of three votes stay below a 3/3 quorum"
+        );
+
+        commit(
+            &ledger,
+            vote_entry("validator-c", &keypairs["validator-c"], true),
+        );
+        assert_eq!(ledger.namespace_ruleset("mesh.gov"), Some(ruleset.clone()));
+
+        let mut activated = test_entry("mesh.gov");
+        activated.signature = "ed25519:00".into();
+        ledger
+            .validate_entry(&activated)
+            .expect("an activated namespace accepts entries");
+
+        assert_eq!(
+            ledger.storage().namespace_rulesets().expect("persisted rulesets"),
+            vec![ruleset.clone()],
+            "activation is persisted so a restart rehydrates it"
+        );
+
+        let (replay, replay_keys) = governance_ledger();
+        commit(&replay, propose_entry("validator-a"));
+        for (id, keypair) in replay_keys.iter() {
+            commit(&replay, vote_entry(id, keypair, true));
+        }
+        assert_eq!(
+            replay.namespace_ruleset("mesh.gov"),
+            Some(ruleset),
+            "replaying the same entries activates the same namespace"
+        );
+    }
+
+    #[test]
+    fn governance_activation_waits_for_commit() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+        for (id, keypair) in keypairs.iter() {
+            ledger
+                .apply_entry(vote_entry(id, keypair, true))
+                .expect("vote is stored for the mempool");
+        }
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "mempool applications must never activate a namespace"
+        );
+        assert!(
+            ledger.storage().namespace_rulesets().expect("rulesets").is_empty(),
+            "nothing is persisted before the votes commit"
+        );
+
+        commit(
+            &ledger,
+            vote_entry("validator-a", &keypairs["validator-a"], true),
+        );
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "one committed vote stays below a 3/3 quorum"
+        );
+    }
+
+    #[test]
+    fn governance_proposal_needs_a_future_deadline() {
+        let (ledger, _) = governance_ledger();
+
+        let mut past = propose_entry("validator-a");
+        let submitted_at = past.timestamp;
+        past.payload["voting_ends_at"] = json!(submitted_at - 1);
+        let err = ledger
+            .apply_entry(past)
+            .expect_err("a past deadline must be refused");
+        assert!(
+            err.to_string().contains("voting_ends_at must be later"),
+            "{err}"
+        );
+
+        let mut missing = propose_entry("validator-a");
+        missing.payload.as_object_mut().expect("payload").remove("voting_ends_at");
+        let err = ledger
+            .apply_entry(missing)
+            .expect_err("a missing deadline must be refused");
+        assert!(
+            err.to_string().contains("missing field `voting_ends_at`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn governance_votes_after_the_deadline_are_refused() {
+        let (ledger, keypairs) = governance_ledger();
+        let mut proposal = propose_entry("validator-a");
+        proposal.payload["voting_ends_at"] = json!(proposal.timestamp + 2);
+        commit(&ledger, proposal);
+
+        let late = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .expect("time")
+            .with_timezone(&chrono::Utc);
+        let err = ledger
+            .apply_entry(vote_entry_at(
+                "validator-a",
+                &keypairs["validator-a"],
+                true,
+                late,
+            ))
+            .expect_err("a vote after the deadline must be refused");
+        assert!(err.to_string().contains("voting period closed"), "{err}");
+    }
+
+    #[test]
+    fn governance_rejects_votes_from_non_validators() {
+        let (ledger, _) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+        let outsider =
+            ValidatorKeypair::from_secret_bytes("mallory".to_string(), &[9u8; 32]).expect("seed");
+        let err = ledger
+            .apply_entry(vote_entry("mallory", &outsider, true))
+            .expect_err("a non-validator vote must be refused");
+        assert!(
+            err.to_string().contains("not a validator in the active set"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn governance_rejects_tampered_vote_signatures() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+        let mut entry = vote_entry("validator-b", &keypairs["validator-b"], true);
+        let signature = entry.payload["signature"]
+            .as_str()
+            .expect("signature")
+            .to_string();
+        let mut chars: Vec<char> = signature.chars().collect();
+        let index = "ed25519:".len() + 10;
+        chars[index] = if chars[index] == 'a' { 'b' } else { 'a' };
+        entry.payload["signature"] = json!(chars.iter().collect::<String>());
+        let err = ledger
+            .apply_entry(entry)
+            .expect_err("a mutated vote signature must be refused");
+        assert!(err.to_string().contains("signature did not verify"), "{err}");
+    }
+
+    #[test]
+    fn governance_refuses_outsider_proposals_and_unproposed_votes() {
+        let (ledger, keypairs) = governance_ledger();
+        let err = ledger
+            .apply_entry(propose_entry("mallory"))
+            .expect_err("an outsider cannot propose");
+        assert!(
+            err.to_string().contains("not a validator in the active set"),
+            "{err}"
+        );
+
+        let err = ledger
+            .apply_entry(vote_entry("validator-a", &keypairs["validator-a"], true))
+            .expect_err("a vote needs a committed proposal");
+        assert!(err.to_string().contains("unknown proposal"), "{err}");
+    }
+
+    #[test]
+    fn governance_no_votes_cannot_activate() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+        commit(
+            &ledger,
+            vote_entry("validator-a", &keypairs["validator-a"], false),
+        );
+        commit(
+            &ledger,
+            vote_entry("validator-b", &keypairs["validator-b"], false),
+        );
+        commit(
+            &ledger,
+            vote_entry("validator-c", &keypairs["validator-c"], false),
+        );
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "unanimous rejection must not activate the namespace"
+        );
+    }
+
+    fn cancel_entry(validator: &str, proposal_id: &str) -> LedgerEntry {
+        let mut entry = test_entry(GOVERNANCE_VOTE_NAMESPACE);
+        entry.action = "CANCEL".into();
+        entry.object_id = proposal_id.to_string();
+        entry.author = validator.to_string();
+        entry.payload = json!({ "proposal_id": proposal_id });
+        entry.signature = "ed25519:00".into();
+        entry
+    }
+
+    #[test]
+    fn governance_cancel_stops_activation() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+        commit(
+            &ledger,
+            vote_entry("validator-a", &keypairs["validator-a"], true),
+        );
+        commit(
+            &ledger,
+            vote_entry("validator-b", &keypairs["validator-b"], true),
+        );
+        commit(&ledger, cancel_entry("validator-a", "proposal-1"));
+
+        let proposal = ledger
+            .governance_proposals()
+            .expect("proposals")
+            .into_iter()
+            .find(|proposal| proposal.proposal_id == "proposal-1")
+            .expect("proposal");
+        assert!(proposal.cancelled, "the proposer withdrew the proposal");
+
+        let err = ledger
+            .apply_entry(vote_entry("validator-c", &keypairs["validator-c"], true))
+            .expect_err("a cancelled proposal accepts no votes");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "a cancelled proposal never activates"
+        );
+    }
+
+    #[test]
+    fn governance_new_proposal_supersedes_the_older_one() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+
+        let mut second = propose_entry("validator-a");
+        second.object_id = "proposal-2".into();
+        second.payload["proposal_id"] = json!("proposal-2");
+        second.payload["rulesets"][0]["descriptor"]["rules_hash"] = json!("rules-v2");
+        commit(&ledger, second);
+
+        let proposals = ledger.governance_proposals().expect("proposals");
+        let first = proposals
+            .iter()
+            .find(|proposal| proposal.proposal_id == "proposal-1")
+            .expect("first proposal");
+        assert!(first.cancelled, "the older proposal is superseded");
+        let newest = proposals
+            .iter()
+            .find(|proposal| proposal.proposal_id == "proposal-2")
+            .expect("second proposal");
+        assert!(!newest.cancelled);
+
+        let err = ledger
+            .apply_entry(vote_entry("validator-a", &keypairs["validator-a"], true))
+            .expect_err("a superseded proposal accepts no votes");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-a", &keypairs["validator-a"], true),
+        );
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-b", &keypairs["validator-b"], true),
+        );
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-c", &keypairs["validator-c"], true),
+        );
+        let ruleset = ledger
+            .namespace_ruleset("mesh.gov")
+            .expect("the new proposal activates");
+        assert_eq!(ruleset.descriptor.rules_hash, "rules-v2");
+    }
+
+    #[test]
+    fn governance_cancel_requires_a_validator_and_a_known_proposal() {
+        let (ledger, _) = governance_ledger();
+        commit(&ledger, propose_entry("validator-a"));
+
+        let err = ledger
+            .apply_entry(cancel_entry("mallory", "proposal-1"))
+            .expect_err("an outsider cannot cancel");
+        assert!(
+            err.to_string().contains("not a validator in the active set"),
+            "{err}"
+        );
+
+        let err = ledger
+            .apply_entry(cancel_entry("validator-a", "proposal-missing"))
+            .expect_err("cancelling an unknown proposal is refused");
+        assert!(err.to_string().contains("unknown proposal"), "{err}");
+    }
+
+    #[test]
+    fn governance_expiry_reads_the_first_class_window() {
+        let (ledger, keypairs) = governance_ledger();
+        let mut proposal = propose_entry("validator-a");
+        let deadline = 4_102_444_800i64;
+        proposal.payload["voting_ends_at"] = json!(deadline);
+        commit(&ledger, proposal);
+
+        let stored = ledger
+            .governance_proposals()
+            .expect("proposals")
+            .into_iter()
+            .find(|proposal| proposal.proposal_id == "proposal-1")
+            .expect("proposal");
+        assert_eq!(
+            stored.voting_ends_at.map(|at| at.timestamp()),
+            Some(deadline),
+            "the window is a proposal field, not only a payload key"
+        );
+
+        let in_window = vote_entry("validator-a", &keypairs["validator-a"], true);
+        commit(&ledger, in_window);
+    }
+
+    #[test]
+    fn governance_activates_every_ruleset_in_one_proposal() {
+        let (ledger, keypairs) = governance_ledger();
+        let mut proposal = propose_entry("validator-a");
+        let extra = namespace_with_rules(
+            "mesh.other",
+            vec![NamespaceRule {
+                name: "require_signature".into(),
+                config: json!({}),
+            }],
+        );
+        proposal.payload["rulesets"]
+            .as_array_mut()
+            .expect("rulesets")
+            .push(serde_json::to_value(extra).expect("ruleset json"));
+        commit(&ledger, proposal);
+
+        for (id, keypair) in keypairs.iter() {
+            commit(&ledger, vote_entry(id, keypair, true));
+        }
+
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_some(),
+            "the first namespace in the proposal activates"
+        );
+        assert!(
+            ledger.namespace_ruleset("mesh.other").is_some(),
+            "the second namespace activates from the same decision"
+        );
+        assert_eq!(
+            ledger.storage().namespace_rulesets().expect("rulesets").len(),
+            2,
+            "both activations are persisted"
+        );
+    }
+
+    #[test]
+    fn governance_refuses_duplicate_namespaces_in_one_proposal() {
+        let (ledger, _) = governance_ledger();
+        let mut proposal = propose_entry("validator-a");
+        let duplicate = serde_json::to_value(governed_ruleset()).expect("ruleset json");
+        proposal.payload["rulesets"]
+            .as_array_mut()
+            .expect("rulesets")
+            .push(duplicate);
+        let err = ledger
+            .apply_entry(proposal)
+            .expect_err("a proposal cannot list one namespace twice");
+        assert!(err.to_string().contains("lists namespace"), "{err}");
+    }
+
+    #[test]
+    fn governance_retirement_removes_a_namespace() {
+        let (ledger, keypairs) = governance_ledger();
+        ledger
+            .activate_namespace(governed_ruleset())
+            .expect("seed an activated namespace");
+        let mut entry = test_entry("mesh.gov");
+        entry.signature = "ed25519:00".into();
+        ledger
+            .apply_entry(entry.clone())
+            .expect("the namespace accepts entries before retirement");
+        assert_eq!(
+            ledger.storage().namespace_rulesets().expect("rulesets").len(),
+            1
+        );
+
+        let mut proposal = propose_entry("validator-a");
+        proposal.payload.as_object_mut().expect("payload").remove("rulesets");
+        proposal.payload["retire"] = json!(["mesh.gov"]);
+        commit(&ledger, proposal);
+        for (id, keypair) in keypairs.iter() {
+            commit(&ledger, vote_entry(id, keypair, true));
+        }
+
+        assert!(
+            ledger.namespace_ruleset("mesh.gov").is_none(),
+            "the retired namespace is gone"
+        );
+        assert!(
+            ledger.storage().namespace_rulesets().expect("rulesets").is_empty(),
+            "retirement is persisted"
+        );
+        let err = ledger
+            .validate_entry(&entry)
+            .expect_err("a retired namespace refuses new entries");
+        assert!(
+            matches!(err, citizen_types::ProtocolError::InvalidNamespace(_)),
+            "{err}"
+        );
+
+        let retirements = ledger.namespace_retirements().expect("tombstones");
+        assert_eq!(retirements.len(), 1);
+        assert_eq!(retirements[0].namespace, "mesh.gov");
+        assert_eq!(retirements[0].proposal_id, "proposal-1");
+        assert!(retirements[0].retired_at > 0, "the tombstone records when");
+
+        let (retirement, history) = ledger
+            .retired_namespace_history("mesh.gov")
+            .expect("retired history");
+        assert!(retirement.is_some(), "the tombstone pairs with the history");
+        assert_eq!(history.len(), 1, "the entries stay readable after retirement");
+        assert_eq!(history[0].entry_id, entry.entry_id);
+    }
+
+    #[test]
+    fn governance_refuses_invalid_retirement_proposals() {
+        let (ledger, _) = governance_ledger();
+
+        let mut retire_governance = propose_entry("validator-a");
+        retire_governance
+            .payload
+            .as_object_mut()
+            .expect("payload")
+            .remove("rulesets");
+        retire_governance.payload["retire"] = json!(["governance.vote"]);
+        let err = ledger
+            .apply_entry(retire_governance)
+            .expect_err("governance cannot retire its own namespace");
+        assert!(err.to_string().contains("retire its own namespace"), "{err}");
+
+        let mut overlap = propose_entry("validator-a");
+        overlap.payload["retire"] = json!(["mesh.gov"]);
+        let err = ledger
+            .apply_entry(overlap)
+            .expect_err("a namespace cannot be activated and retired together");
+        assert!(err.to_string().contains("twice"), "{err}");
+
+        let mut empty = propose_entry("validator-a");
+        empty.payload.as_object_mut().expect("payload").remove("rulesets");
+        let err = ledger
+            .apply_entry(empty)
+            .expect_err("a proposal needs a decision");
+        assert!(
+            err.to_string()
+                .contains("needs a ruleset, a namespace to retire, or a grant map"),
+            "{err}"
+        );
+    }
+
+    fn grants_proposal(validator: &str, grants: serde_json::Value) -> LedgerEntry {
+        let mut entry = propose_entry(validator);
+        entry
+            .payload
+            .as_object_mut()
+            .expect("payload")
+            .remove("rulesets");
+        entry.payload["grants"] = grants;
+        entry
+    }
+
+    #[test]
+    fn governance_records_grants_only_on_quorum() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(
+            &ledger,
+            grants_proposal(
+                "validator-a",
+                json!({
+                    "agency:a": ["did:node:z", "did:node:a", "did:node:z"],
+                    "agency:b": ["did:node:b"],
+                }),
+            ),
+        );
+        assert!(
+            ledger.governance_grants().expect("grants").is_none(),
+            "a proposal alone records nothing"
+        );
+
+        commit(
+            &ledger,
+            vote_entry("validator-a", &keypairs["validator-a"], true),
+        );
+        commit(
+            &ledger,
+            vote_entry("validator-b", &keypairs["validator-b"], true),
+        );
+        assert!(
+            ledger.governance_grants().expect("grants").is_none(),
+            "two of three votes stay below the quorum"
+        );
+
+        commit(
+            &ledger,
+            vote_entry("validator-c", &keypairs["validator-c"], true),
+        );
+        let recorded = ledger
+            .governance_grants()
+            .expect("grants")
+            .expect("the approved map is recorded");
+        assert_eq!(recorded.proposal_id, "proposal-1");
+        assert_eq!(
+            recorded.grants["agency:a"],
+            vec!["did:node:a", "did:node:z"],
+            "node ids are sorted and deduplicated"
+        );
+        assert_eq!(recorded.grants["agency:b"], vec!["did:node:b"]);
+    }
+
+    #[test]
+    fn governance_new_grant_map_supersedes_the_pending_one() {
+        let (ledger, keypairs) = governance_ledger();
+        commit(
+            &ledger,
+            grants_proposal("validator-a", json!({"agency:a": ["did:node:a"]})),
+        );
+        let mut second = grants_proposal("validator-a", json!({"agency:a": ["did:node:b"]}));
+        second.object_id = "proposal-2".into();
+        second.payload["proposal_id"] = json!("proposal-2");
+        commit(&ledger, second);
+
+        let err = ledger
+            .apply_entry(vote_entry("validator-a", &keypairs["validator-a"], true))
+            .expect_err("the older grant map is superseded");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-a", &keypairs["validator-a"], true),
+        );
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-b", &keypairs["validator-b"], true),
+        );
+        commit(
+            &ledger,
+            vote_for("proposal-2", "validator-c", &keypairs["validator-c"], true),
+        );
+        let recorded = ledger
+            .governance_grants()
+            .expect("grants")
+            .expect("the approved map is recorded");
+        assert_eq!(recorded.proposal_id, "proposal-2");
+        assert_eq!(recorded.grants["agency:a"], vec!["did:node:b"]);
+    }
+
+    #[test]
+    fn governance_refuses_malformed_grant_maps() {
+        let (ledger, _) = governance_ledger();
+        for (label, grants) in [
+            ("empty map", json!({})),
+            ("no nodes", json!({"agency:a": []})),
+            ("empty node", json!({"agency:a": [""]})),
+            ("unnamed group", json!({"": ["did:node:a"]})),
+        ] {
+            let err = ledger
+                .apply_entry(grants_proposal("validator-a", grants))
+                .expect_err(label);
+            assert!(
+                matches!(err, citizen_types::ProtocolError::ValidationFailed(_)),
+                "{label}: {err}"
+            );
+        }
     }
 }

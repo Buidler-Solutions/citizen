@@ -67,10 +67,10 @@ class WalletNotifier extends StateNotifier<WalletState> {
     }
   }
 
-  Future<StoredWallet> generateWallet({int wordCount = 12}) async {
+  Future<StoredWallet> generateWallet() async {
     state = state.copyWith(status: WalletStateStatus.loading);
     try {
-      final mnemonic = MnemonicService.generate(wordCount: wordCount);
+      final mnemonic = await MnemonicService.generate();
       final privateKeyHex = await _crypto.derivePrivateKeyHex(
         mnemonic,
         "m/44'/930'/0'/0'/0'",
@@ -102,7 +102,7 @@ class WalletNotifier extends StateNotifier<WalletState> {
   Future<void> importWallet(String mnemonicPhrase) async {
     state = state.copyWith(status: WalletStateStatus.loading);
     try {
-      if (!MnemonicService.validate(mnemonicPhrase)) {
+      if (!await MnemonicService.validate(mnemonicPhrase)) {
         throw Exception('Invalid mnemonic phrase.');
       }
       final privateKeyHex = await _crypto.derivePrivateKeyHex(

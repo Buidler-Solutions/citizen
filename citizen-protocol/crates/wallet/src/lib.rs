@@ -454,6 +454,351 @@ pub fn wrcp_tx_v1_canonical_json(payload: &WrcpTxV1SigningPayload) -> Result<Str
     )?))
 }
 
+/// Domain for the wallet signature that admits a node to a Citizen mesh.
+pub const MESH_BINDING_DOMAIN: &str = "citizen.mesh.binding.v1";
+
+/// Domain for the wallet signature authorizing node-key rotation.
+pub const MESH_ROTATION_DOMAIN: &str = "citizen.mesh.rotation.v1";
+
+/// Domain for an admin wallet's approval of a privileged join.
+pub const MESH_APPROVAL_DOMAIN: &str = "citizen.mesh.approval.v1";
+
+/// Wire format tag of an admin approval, shared with the coordinator.
+pub const MESH_APPROVAL_FORMAT: &str = "citizen-mesh-approval/v1";
+
+/// The `did:key` prefix of the wallet's hybrid login identity.
+pub const HYBRID_DID_PREFIX: &str = "did:key:hybrid-ed25519-mldsa65:";
+
+/// Domain for entries in the wallet-signed authority log.
+pub const MESH_AUTHORITY_DOMAIN: &str = "citizen.mesh.authority.v1";
+
+/// A mesh admission binding, field for field the wire shape the coordinator
+/// verifies. It lives here rather than in `citizen-mesh` so the wallet keeps no
+/// dependency on the mesh workspace, which stays an optional layer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshBinding {
+    pub format: String,
+    pub mesh: String,
+    pub node_id: String,
+    pub public_key: String,
+    pub role: String,
+    pub wallet_did: String,
+    pub wallet_public_key: String,
+    pub issued_at_ms: u64,
+    pub not_after_ms: u64,
+    #[serde(default)]
+    pub nonce: u64,
+    /// Admin-wallet approvals, covered by the binding signature so the wallet
+    /// owner cannot strip or swap them after the fact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<MeshAdminApproval>,
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl MeshBinding {
+    /// Canonical bytes with the signature removed: sorted keys, no whitespace,
+    /// the same preimage the coordinator rebuilds before verifying.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|err| ProtocolError::crypto(format!("binding to JSON: {err}")))?;
+        if let Value::Object(map) = &mut value {
+            map.remove("signature");
+        }
+        Ok(canonical_json(&value).into_bytes())
+    }
+}
+
+/// A wallet's standing permission for one node to rotate its own keys.
+///
+/// Signed once per node, so routine rotation never needs the phone. The
+/// coordinator checks it together with a proof signed by the node's current key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRotationDelegation {
+    pub format: String,
+    pub mesh: String,
+    pub node_id: String,
+    pub wallet_did: String,
+    pub wallet_public_key: String,
+    #[serde(default = "default_rotation_budget")]
+    pub max_rotations: u32,
+    pub issued_at_ms: u64,
+    pub not_after_ms: u64,
+    #[serde(default)]
+    pub nonce: u64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+fn default_rotation_budget() -> u32 {
+    3
+}
+
+impl MeshRotationDelegation {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|err| ProtocolError::crypto(format!("delegation to JSON: {err}")))?;
+        if let Value::Object(map) = &mut value {
+            map.remove("signature");
+        }
+        Ok(canonical_json(&value).into_bytes())
+    }
+}
+
+/// Signs one entry in a mesh's authority log (add or remove an admin wallet).
+///
+/// The coordinator writes the unsigned entry with the correct sequence and
+/// `prev_hash`, the wallet signs it here, and the operator appends it. That keeps
+/// the coordinator from being able to rewrite its own admin set.
+pub fn sign_authority_entry(request: &Value, key: &HybridSigningKey) -> Result<Value> {
+    let mut entry = request.clone();
+    {
+        let object = entry.as_object_mut().ok_or_else(|| {
+            ProtocolError::crypto("authority entry must be a JSON object".to_string())
+        })?;
+        if object
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty())
+        {
+            return Err(ProtocolError::crypto(
+                "authority entry is already signed".to_string(),
+            ));
+        }
+        object.insert(
+            "signed_by_did".into(),
+            Value::String(key.verifying_key().to_did()),
+        );
+        object.insert(
+            "signed_by_public_key".into(),
+            Value::String(key.verifying_key().public_key_hex()),
+        );
+    }
+    let mut to_sign = entry.clone();
+    if let Value::Object(map) = &mut to_sign {
+        map.remove("signature");
+    }
+    let bytes = canonical_json(&to_sign).into_bytes();
+    let signature = sign_hybrid(key, MESH_AUTHORITY_DOMAIN, &bytes);
+    if let Value::Object(map) = &mut entry {
+        map.insert("signature".into(), Value::String(signature));
+    }
+    Ok(entry)
+}
+
+/// An admin wallet approving one privileged join (wallet lock).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshAdminApproval {
+    pub format: String,
+    pub mesh: String,
+    pub node_id: String,
+    pub public_key: String,
+    pub role: String,
+    pub binding_nonce: u64,
+    pub admin_wallet_did: String,
+    pub admin_wallet_public_key: String,
+    pub issued_at_ms: u64,
+    pub not_after_ms: u64,
+    #[serde(default)]
+    pub nonce: u64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl MeshAdminApproval {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|err| ProtocolError::crypto(format!("approval to JSON: {err}")))?;
+        if let Value::Object(map) = &mut value {
+            map.remove("signature");
+        }
+        Ok(canonical_json(&value).into_bytes())
+    }
+}
+
+/// Signs an approval for a binding request. The approval is scoped to the exact
+/// node, role and binding nonce, so it cannot be reused for another join.
+pub fn sign_mesh_approval(request: &Value, key: &HybridSigningKey) -> Result<MeshAdminApproval> {
+    let binding: MeshBinding = serde_json::from_value(request.clone())
+        .map_err(|err| ProtocolError::crypto(format!("not a mesh binding request: {err}")))?;
+    let mut approval = MeshAdminApproval {
+        format: MESH_APPROVAL_FORMAT.into(),
+        mesh: binding.mesh,
+        node_id: binding.node_id,
+        public_key: binding.public_key,
+        role: binding.role,
+        binding_nonce: binding.nonce,
+        admin_wallet_did: String::new(),
+        admin_wallet_public_key: String::new(),
+        issued_at_ms: binding.issued_at_ms,
+        not_after_ms: binding.not_after_ms,
+        nonce: binding.nonce,
+        signature: String::new(),
+    };
+    approval.admin_wallet_public_key = key.verifying_key().public_key_hex();
+    approval.admin_wallet_did = key.verifying_key().to_did();
+    let bytes = approval.signing_bytes()?;
+    approval.signature = sign_hybrid(key, MESH_APPROVAL_DOMAIN, &bytes);
+    Ok(approval)
+}
+
+/// Fills the wallet half of a rotation delegation and signs it.
+pub fn sign_mesh_rotation(
+    request: &Value,
+    key: &HybridSigningKey,
+) -> Result<MeshRotationDelegation> {
+    let mut delegation: MeshRotationDelegation =
+        serde_json::from_value(request.clone()).map_err(|err| {
+            ProtocolError::crypto(format!("not a rotation delegation request: {err}"))
+        })?;
+    if !delegation.signature.is_empty() {
+        return Err(ProtocolError::crypto(
+            "delegation is already signed; sign the request, not a signed delegation".to_string(),
+        ));
+    }
+    delegation.wallet_public_key = key.verifying_key().public_key_hex();
+    delegation.wallet_did = key.verifying_key().to_did();
+    let bytes = delegation.signing_bytes()?;
+    delegation.signature = sign_hybrid(key, MESH_ROTATION_DOMAIN, &bytes);
+    Ok(delegation)
+}
+
+/// Deterministic post-quantum admission key derived from the wallet seed under
+/// its own label. The Ed25519 and ML-DSA-65 halves come from separate hash
+/// contexts, so a mesh signature cannot be replayed as a ledger signature.
+/// HKDF-SHA256 input label for the ML-DSA-65 half of a wallet login identity.
+/// Shared verbatim with the mobile app and the browser extension, so the three
+/// surfaces derive the same key from the same phrase.
+pub const LOGIN_MLDSA_SEED_INFO: &str = "citizen.wallet.login.mldsa.v1";
+
+/// HKDF-SHA256 with no salt, which RFC 5869 defines as a zero-filled salt of the
+/// hash length. One output block is enough for 32 bytes.
+fn login_mldsa_seed(secret: &[u8]) -> [u8; 32] {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut extract = <HmacSha256 as Mac>::new_from_slice(&[0u8; 32]).expect("hmac key");
+    extract.update(secret);
+    let prk = extract.finalize().into_bytes();
+
+    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("hmac key");
+    expand.update(LOGIN_MLDSA_SEED_INFO.as_bytes());
+    expand.update(&[0x01]);
+    let block = expand.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&block[..32]);
+    out
+}
+
+/// Mesh admission key, derived exactly like the wallet login identity: SLIP-0010
+/// at the wallet's hardened path for the Ed25519 half, HKDF-SHA256 of that secret
+/// under `citizen.wallet.login.mldsa.v1` for the ML-DSA-65 half.
+///
+/// The point is one identity per wallet: the `did:key` that admits a node to a
+/// mesh is the same `did:key` the mobile app and the browser extension show for
+/// the account, so a wallet can sign a binding from any of them.
+pub fn mesh_binding_key_from_seed(seed: &[u8]) -> Result<HybridSigningKey> {
+    mesh_binding_key_from_seed_at(seed, DEFAULT_HARDENED_DERIVATION_PATH)
+}
+
+/// Same derivation at an explicit hardened path, for a wallet that stores its own
+/// path.
+pub fn mesh_binding_key_from_seed_at(seed: &[u8], path: &str) -> Result<HybridSigningKey> {
+    let secret = derive_ed25519_slip10_secret(seed, path)?;
+    let mldsa = login_mldsa_seed(&secret);
+    HybridSigningKey::from_seeds(&hex::encode(secret), &hex::encode(mldsa))
+        .map_err(|err| ProtocolError::crypto(format!("mesh binding key: {err}")))
+}
+
+/// Same derivation, from the wallet mnemonic, so the admission key is restored
+/// by the phrase alone and never has to be stored separately.
+pub fn mesh_binding_key_from_mnemonic(
+    phrase: &str,
+    passphrase: Option<&str>,
+) -> Result<HybridSigningKey> {
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)
+        .map_err(|err| ProtocolError::crypto(format!("invalid mnemonic phrase: {err}")))?;
+    let seed = mnemonic.to_seed_normalized(passphrase.unwrap_or_default());
+    mesh_binding_key_from_seed(&seed)
+}
+
+/// Fills the wallet half of a binding request and signs it with the hybrid key.
+///
+/// Any admin approvals already attached to the request are validated first: the
+/// binding signature covers them, so the wallet refuses to sign over an
+/// approval the coordinator would reject (wrong node, role, nonce, or an
+/// expired or unsigned credential).
+pub fn sign_mesh_binding(request: &Value, key: &HybridSigningKey) -> Result<MeshBinding> {
+    let mut binding: MeshBinding = serde_json::from_value(request.clone()).map_err(|err| {
+        ProtocolError::crypto(format!("not a mesh binding request: {err}"))
+    })?;
+    if !binding.signature.is_empty() {
+        return Err(ProtocolError::crypto(
+            "binding is already signed; sign the request, not a signed binding".to_string(),
+        ));
+    }
+    validate_mesh_approvals(&binding)?;
+    let public_key = key.verifying_key().public_key_hex();
+    binding.wallet_did = key.verifying_key().to_did();
+    binding.wallet_public_key = public_key;
+    let bytes = binding.signing_bytes()?;
+    binding.signature = sign_hybrid(key, MESH_BINDING_DOMAIN, &bytes);
+    Ok(binding)
+}
+
+/// Checks every approval embedded in a binding covers exactly that binding.
+///
+/// The admission credential is only as good as its parts: an approval for
+/// another node, role, or nonce is dead weight the coordinator will refuse, so
+/// the wallet surfaces the mismatch at signing time instead of at join time.
+pub fn validate_mesh_approvals(binding: &MeshBinding) -> Result<()> {
+    for (index, approval) in binding.approvals.iter().enumerate() {
+        let label = format!("approval {}", index + 1);
+        if approval.format != MESH_APPROVAL_FORMAT {
+            return Err(ProtocolError::crypto(format!(
+                "{label} has format '{}', expected '{MESH_APPROVAL_FORMAT}'",
+                approval.format
+            )));
+        }
+        if approval.signature.is_empty() {
+            return Err(ProtocolError::crypto(format!(
+                "{label} is not signed; only a signed approval can be embedded"
+            )));
+        }
+        if approval.admin_wallet_did.is_empty() || approval.admin_wallet_public_key.is_empty() {
+            return Err(ProtocolError::crypto(format!(
+                "{label} does not name the admin wallet that signed it"
+            )));
+        }
+        if approval.admin_wallet_did
+            != format!("{HYBRID_DID_PREFIX}{}", approval.admin_wallet_public_key)
+        {
+            return Err(ProtocolError::crypto(format!(
+                "{label} admin wallet did does not match its public key"
+            )));
+        }
+        if approval.mesh != binding.mesh
+            || approval.node_id != binding.node_id
+            || approval.public_key != binding.public_key
+            || approval.role != binding.role
+            || approval.binding_nonce != binding.nonce
+        {
+            return Err(ProtocolError::crypto(format!(
+                "{label} does not cover this binding (mesh, node, key, role or nonce differs)"
+            )));
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            .unwrap_or(0);
+        if approval.not_after_ms <= now_ms {
+            return Err(ProtocolError::crypto(format!(
+                "{label} expired at {} (now {now_ms})",
+                approval.not_after_ms
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrapScheme {
     LegacyX25519,
@@ -3844,5 +4189,222 @@ mod tests {
         assert!(err
             .to_string()
             .contains("only hardened segments are supported"));
+    }
+}
+
+#[cfg(test)]
+mod mesh_binding_tests {
+    use super::*;
+    use citizen_pqsign::{verify_hybrid, HybridVerifyingKey};
+
+    const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn request() -> Value {
+        serde_json::json!({
+            "format": "citizen-mesh-binding/v1",
+            "mesh": "mesh.home",
+            "node_id": "did:key:hybrid-ed25519-mldsa65:node",
+            "public_key": "node-key",
+            "role": "validator",
+            "wallet_did": "",
+            "wallet_public_key": "",
+            "issued_at_ms": 1_000_000,
+            "not_after_ms": 2_000_000,
+            "nonce": 7,
+            "signature": ""
+        })
+    }
+
+    #[test]
+    fn mesh_key_is_the_wallet_login_identity() {
+        // Pinned by the mobile app and the browser extension for the same
+        // 32-byte secret (wallet/mobile/test/hybrid_login_test.dart).
+        assert_eq!(
+            hex::encode(login_mldsa_seed(&[7u8; 32])),
+            "be959d66bf0ab64feb272e39d68d784f41f4e0855fe63b23fc07a0cf991382b9"
+        );
+
+        // SLIP-0010 Ed25519 test vector, seed 000102...0f at m/0'.
+        let seed: Vec<u8> = (0u8..16).collect();
+        assert_eq!(
+            hex::encode(derive_ed25519_slip10_secret(&seed, "m/0'").expect("slip10")),
+            "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3"
+        );
+
+        // The composed key is exactly SLIP-0010 plus HKDF, and the Ed25519 half
+        // of the DID is the wallet's account key, so all surfaces share it.
+        let key = mesh_binding_key_from_mnemonic(PHRASE, None).expect("key");
+        assert_eq!(
+            key.verifying_key().ed25519_public_key_hex(),
+            "601d689ef7cbdd213c4036554864db34c54d42163a71b727df44639d520a61fb"
+        );
+
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, PHRASE).expect("mnemonic");
+        let seed = mnemonic.to_seed_normalized("");
+        let secret = derive_ed25519_slip10_secret(&seed, DEFAULT_HARDENED_DERIVATION_PATH)
+            .expect("slip10");
+        let expected = HybridSigningKey::from_seeds(
+            &hex::encode(secret),
+            &hex::encode(login_mldsa_seed(&secret)),
+        )
+        .expect("key");
+        assert_eq!(
+            key.verifying_key().public_key_hex(),
+            expected.verifying_key().public_key_hex()
+        );
+    }
+
+    #[test]
+    fn mesh_binding_key_is_deterministic_from_the_mnemonic() {
+        let a = mesh_binding_key_from_mnemonic(PHRASE, None).expect("key");
+        let b = mesh_binding_key_from_mnemonic(PHRASE, None).expect("key");
+        assert_eq!(
+            a.verifying_key().public_key_hex(),
+            b.verifying_key().public_key_hex()
+        );
+
+        let other = mesh_binding_key_from_mnemonic(PHRASE, Some("second factor")).expect("key");
+        assert_ne!(
+            a.verifying_key().public_key_hex(),
+            other.verifying_key().public_key_hex()
+        );
+    }
+
+    #[test]
+    fn mesh_binding_signs_a_canonical_preimage_the_mesh_can_verify() {
+        let key = mesh_binding_key_from_mnemonic(PHRASE, None).expect("key");
+        let signed = sign_mesh_binding(&request(), &key).expect("sign");
+        assert_eq!(signed.wallet_public_key, key.verifying_key().public_key_hex());
+        assert_eq!(signed.wallet_did, key.verifying_key().to_did());
+
+        let verifier =
+            HybridVerifyingKey::from_public_key_hex(&signed.wallet_public_key).expect("verifier");
+        verify_hybrid(
+            &verifier,
+            MESH_BINDING_DOMAIN,
+            &signed.signing_bytes().expect("bytes"),
+            &signed.signature,
+        )
+        .expect("signature verifies");
+    }
+
+    #[test]
+    fn mesh_binding_rejects_tampering_and_double_signing() {
+        let key = mesh_binding_key_from_mnemonic(PHRASE, None).expect("key");
+        let signed = sign_mesh_binding(&request(), &key).expect("sign");
+
+        let mut tampered = signed.clone();
+        tampered.role = "observer".into();
+        let verifier =
+            HybridVerifyingKey::from_public_key_hex(&tampered.wallet_public_key).expect("verifier");
+        assert!(verify_hybrid(
+            &verifier,
+            MESH_BINDING_DOMAIN,
+            &tampered.signing_bytes().expect("bytes"),
+            &tampered.signature,
+        )
+        .is_err());
+
+        let already = serde_json::to_value(&signed).expect("json");
+        assert!(sign_mesh_binding(&already, &key).is_err());
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// A binding request with live timestamps, the shape a node actually emits.
+    fn live_request() -> Value {
+        let mut value = request();
+        value["issued_at_ms"] = serde_json::json!(now_ms());
+        value["not_after_ms"] = serde_json::json!(now_ms() + 3_600_000);
+        value
+    }
+
+    #[test]
+    fn mesh_binding_signs_with_validated_admin_approvals_embedded() {
+        let owner = mesh_binding_key_from_mnemonic(PHRASE, None).expect("owner key");
+        let admin = mesh_binding_key_from_mnemonic(PHRASE, Some("admin")).expect("admin key");
+
+        let mut value = live_request();
+        let approval = sign_mesh_approval(&value, &admin).expect("approval");
+        value["approvals"] = serde_json::json!([approval]);
+
+        let signed = sign_mesh_binding(&value, &owner).expect("binding with an approval");
+        assert_eq!(signed.approvals.len(), 1);
+        assert_eq!(
+            signed.approvals[0].admin_wallet_did,
+            admin.verifying_key().to_did()
+        );
+
+        // The binding signature covers the approvals: stripping one must break it.
+        let verifier =
+            HybridVerifyingKey::from_public_key_hex(&signed.wallet_public_key).expect("verifier");
+        assert!(
+            verify_hybrid(
+                &verifier,
+                MESH_BINDING_DOMAIN,
+                &signed.signing_bytes().expect("bytes"),
+                &signed.signature,
+            )
+            .is_ok()
+        );
+        let mut stripped = signed.clone();
+        stripped.approvals.clear();
+        assert!(
+            verify_hybrid(
+                &verifier,
+                MESH_BINDING_DOMAIN,
+                &stripped.signing_bytes().expect("bytes"),
+                &stripped.signature,
+            )
+            .is_err(),
+            "an approval removed after signing must invalidate the binding"
+        );
+    }
+
+    #[test]
+    fn mesh_binding_refuses_approvals_that_do_not_cover_it() {
+        let owner = mesh_binding_key_from_mnemonic(PHRASE, None).expect("owner key");
+        let admin = mesh_binding_key_from_mnemonic(PHRASE, Some("admin")).expect("admin key");
+        let value = live_request();
+        let approval = sign_mesh_approval(&value, &admin).expect("approval");
+
+        // Approval is for nonce 7; a binding re-issued with another nonce must
+        // refuse it instead of signing dead weight.
+        let mut replayed = value.clone();
+        replayed["nonce"] = serde_json::json!(8);
+        replayed["approvals"] = serde_json::json!([approval]);
+        let err = sign_mesh_binding(&replayed, &owner).expect_err("stale approval");
+        assert!(err.to_string().contains("does not cover this binding"));
+
+        // Unsigned approvals cannot ride along.
+        let mut unsigned = serde_json::to_value(&approval).expect("json");
+        unsigned["signature"] = serde_json::json!("");
+        let mut with_unsigned = value.clone();
+        with_unsigned["approvals"] = serde_json::json!([unsigned]);
+        let err = sign_mesh_binding(&with_unsigned, &owner).expect_err("unsigned approval");
+        assert!(err.to_string().contains("not signed"));
+
+        // An approval that already expired is refused at signing time.
+        let mut stale = value.clone();
+        stale["not_after_ms"] = serde_json::json!(1);
+        let expired = sign_mesh_approval(&stale, &admin).expect("approval");
+        let mut with_expired = value.clone();
+        with_expired["approvals"] = serde_json::json!([expired]);
+        let err = sign_mesh_binding(&with_expired, &owner).expect_err("expired approval");
+        assert!(err.to_string().contains("expired"));
+
+        // The admin DID must be the one its public key derives.
+        let mut mismatched = serde_json::to_value(&approval).expect("json");
+        mismatched["admin_wallet_did"] = serde_json::json!("did:key:hybrid-ed25519-mldsa65:not-the-key");
+        let mut with_mismatch = value.clone();
+        with_mismatch["approvals"] = serde_json::json!([mismatched]);
+        let err = sign_mesh_binding(&with_mismatch, &owner).expect_err("did mismatch");
+        assert!(err.to_string().contains("does not match its public key"));
     }
 }

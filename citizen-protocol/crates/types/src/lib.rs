@@ -154,6 +154,38 @@ pub struct GovernanceProposal {
     pub payload: Value,
     pub submitted_at: DateTime<Utc>,
     pub voting_period_secs: u64,
+    /// When the voting window closes. Votes cast after this instant do not
+    /// count, and an expired proposal never activates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voting_ends_at: Option<DateTime<Utc>>,
+    /// Set when the proposer withdraws the proposal or a later proposal for
+    /// the same namespace supersedes it. A cancelled proposal cannot activate.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// The group grant map approved by governance. This is the on-chain answer to
+/// "who belongs to which group": validators approved it, so the coordinator no
+/// longer needs a separately signed document installed beside its config.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceGrants {
+    /// group -> sorted, deduplicated node ids.
+    pub grants: std::collections::BTreeMap<String, Vec<String>>,
+    /// The proposal whose quorum approved the map.
+    pub proposal_id: String,
+    /// Timestamp of the vote entry that completed the quorum.
+    pub approved_at: i64,
+}
+
+/// Recorded when governance retires a namespace. The chain keeps committed
+/// entries as history; this tombstone tells an operator when and under which
+/// decision a namespace stopped accepting entries.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamespaceRetirement {
+    pub namespace: String,
+    pub proposal_id: String,
+    /// Timestamp of the vote entry whose application completed the quorum.
+    pub retired_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +195,52 @@ pub struct GovernanceVote {
     pub vote: VoteChoice,
     pub signature: String,
     pub cast_at: DateTime<Utc>,
+}
+
+/// Typed payload of a `governance.vote` PROPOSE entry. The proposal id is the
+/// digest of the rulesets, and one proposal may activate several namespaces
+/// in the same decision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceProposePayload {
+    pub proposal_id: String,
+    /// Rulesets activated together when the proposal is approved. May be
+    /// empty when the decision only retires namespaces.
+    #[serde(default)]
+    pub rulesets: Vec<NamespaceRuleset>,
+    /// Namespaces retired by the same decision. Retirement removes the
+    /// namespace from the ledger; entries already committed stay as history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retire: Vec<String>,
+    /// Group grant map approved by the same decision. Replaces the map a
+    /// previous grants decision committed; the map is the whole truth, so a
+    /// group kept out of it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    /// Unix seconds. Votes cast after this instant do not count.
+    pub voting_ends_at: i64,
+    /// Resolves the entry signature when the author is not a `did:key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_public_key: Option<String>,
+}
+
+/// Typed payload of a `governance.vote` VOTE entry. The signature covers the
+/// canonical vote message (`proposal_id`, author, choice, `cast_at`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceVoteEntryPayload {
+    pub proposal_id: String,
+    pub choice: VoteChoice,
+    pub signature: String,
+    pub cast_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_public_key: Option<String>,
+}
+
+/// Typed payload of a `governance.vote` CANCEL entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceCancelPayload {
+    pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_public_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

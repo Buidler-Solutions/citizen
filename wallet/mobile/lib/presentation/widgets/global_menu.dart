@@ -38,10 +38,27 @@ class _GlobalMenuOverlayState extends ConsumerState<GlobalMenuOverlay>
   double _dragStartValue = 0;
 
   @override
+  void initState() {
+    super.initState();
+    rootRouteEvents.addListener(_stackChanged);
+  }
+
+  @override
   void dispose() {
+    rootRouteEvents.removeListener(_stackChanged);
     _controller.dispose();
     super.dispose();
   }
+
+  void _stackChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// The circle button belongs to the main page only: any route stacked on
+  /// top of the root navigator (a menu entry, a screen's own push, or a
+  /// dialog) hides it, and popping back to the base brings it back.
+  bool get _onMainPage =>
+      !(rootNavigatorKey.currentState?.canPop() ?? false);
 
   bool get _sheetOpen => _controller.value > 0.5;
 
@@ -90,7 +107,7 @@ class _GlobalMenuOverlayState extends ConsumerState<GlobalMenuOverlay>
     return Stack(
       children: [
         widget.child,
-        if (!locked)
+        if (!locked && _onMainPage)
           AnimatedBuilder(
             animation: _controller,
             builder: (context, _) {

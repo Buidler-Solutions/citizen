@@ -13,8 +13,17 @@ Citizen remains a public-truth ledger first, not a token-speculation chain.
 - Deterministic finality and safety-first consensus behavior.
 - Namespace-based domain isolation and rule enforcement.
 - Non-currency-centric positioning.
+- Mesh networking stays optional: the ledger, node, governance, API, and wallet stacks must run without it.
 
 These are constitutional constraints for all future implementation phases.
+
+## Optional Mesh Connectivity Layer
+
+`citizen-mesh` is an optional connectivity and availability layer, not a protocol dependency. It adds post-quantum QUIC dialing, relay fallback for paths where NAT or a firewall blocks a direct connection, a signed peer directory, and named service proxying.
+
+Peers and bootstrap nodes are configured on the node directly, so a validator or observer, consensus, the ledger, governance, the API, and wallet surfaces all run with no mesh present. The only allowed dependency edge points the other way: `citizen-mesh` depends on `crates/pqsign`, never the reverse.
+
+The invariant is enforced by `scripts/check-no-mesh-dependency.sh` and `crates/node/tests/mesh_is_optional.rs`. Both fail when any `citizen-protocol` manifest names a mesh dependency or points a path dependency into `citizen-mesh`.
 
 ## Target Product Model
 

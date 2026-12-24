@@ -43,6 +43,12 @@ import {
   hybridLoginIdentity,
   signHybridLogin,
 } from './loginIdentity';
+import {
+  signMeshArtifact,
+  signMeshBinding,
+  type MeshApproval,
+  type MeshBinding,
+} from './meshBinding';
 
 type WalletRequest = {
   method: string;
@@ -145,7 +151,9 @@ const DIRECT_SUBMIT_RECEIPTS_KEY = 'citizen.browser.wallet.direct_submit_receipt
 const DIRECT_SUBMIT_DEFAULT_DESTINATION_KEY = 'citizen.browser.wallet.direct_submit_default_destination.v1';
 const BACKUP_POSTURE_KEY = 'citizen.browser.wallet.backup_posture.v1';
 const DEFAULT_DERIVATION_PATH = "m/44'/930'/0'/0'/0'";
-const SUPPORTED_MNEMONIC_WORD_COUNTS = [12, 24] as const;
+// Recovery phrases are 24 words everywhere: 256 bits of entropy, and the only
+// length this extension creates or accepts.
+const SUPPORTED_MNEMONIC_WORD_COUNTS = [24] as const;
 type SupportedMnemonicWordCount = (typeof SUPPORTED_MNEMONIC_WORD_COUNTS)[number];
 
 function getMnemonicWordCount(mnemonicPhrase?: string): SupportedMnemonicWordCount | null {
@@ -1932,7 +1940,7 @@ async function importMnemonic(
 
   const mnemonicWordCount = normalizedPhrase.split(/\s+/).filter(Boolean).length;
   if (!SUPPORTED_MNEMONIC_WORD_COUNTS.includes(mnemonicWordCount as SupportedMnemonicWordCount)) {
-    return { ok: false, error: 'Mnemonic phrase must contain exactly 12 or 24 words.' };
+    return { ok: false, error: 'Mnemonic phrase must contain exactly 24 words.' };
   }
 
   let derived: HDNodeWallet;
@@ -1968,14 +1976,13 @@ async function importMnemonic(
 
 async function generateMnemonicWallet(
   derivationPath = DEFAULT_DERIVATION_PATH,
-  mnemonicWords: SupportedMnemonicWordCount = 12,
+  mnemonicWords: SupportedMnemonicWordCount = 24,
 ): Promise<WalletResponse> {
   if (!SUPPORTED_MNEMONIC_WORD_COUNTS.includes(mnemonicWords)) {
-    return { ok: false, error: 'Mnemonic word count must be 12 or 24.' };
+    return { ok: false, error: 'Mnemonic word count must be 24.' };
   }
 
-  const entropyLengthBytes = mnemonicWords === 24 ? 32 : 16;
-  const entropy = crypto.getRandomValues(new Uint8Array(entropyLengthBytes));
+  const entropy = crypto.getRandomValues(new Uint8Array(32));
   const mnemonicPhrase = Mnemonic.fromEntropy(entropy).phrase;
   const derived = HDNodeWallet.fromPhrase(mnemonicPhrase, undefined, derivationPath);
   const vault = await ensureVaultInitialized();
@@ -2547,6 +2554,73 @@ async function handleWalletRequest(
     return lockWallet();
   }
 
+  if (request.method === 'wallet_signMeshBinding') {
+    // Operator action from the side panel: an unlocked wallet signs a mesh
+    // admission binding with the same login identity the app displays.
+    if (!isUiRequest) {
+      return { ok: false, error: 'Unauthorized wallet method.' };
+    }
+    if (await isWalletLocked()) {
+      return walletError('ERR_WALLET_LOCKED', 'Unlock the wallet before signing a mesh binding.');
+    }
+    const [binding] = request.params ?? [];
+    if (!binding || typeof binding !== 'object') {
+      return {
+        ok: false,
+        error: 'wallet_signMeshBinding requires the binding request object.'
+      };
+    }
+    const activeWallet = await getActiveWalletRecord();
+    if (!activeWallet) {
+      return walletError('ERR_WALLET_NOT_CONFIGURED', 'No active wallet is configured.');
+    }
+    try {
+      const secret = await resolveProtocolSecretForWallet(activeWallet);
+      const signed = signMeshBinding(secret, binding as MeshBinding);
+      return { ok: true, result: signed.binding };
+    } catch (error) {
+      return walletError('ERR_MESH_BINDING', (error as Error).message);
+    }
+  }
+
+  if (request.method === 'wallet_signMeshArtifact') {
+    // Same operator action as wallet_signMeshBinding, but it also signs the two
+    // other mesh artifacts the operator may be handed: an admin approval for a
+    // privileged join, and a rotation delegation for a node key.
+    if (!isUiRequest) {
+      return { ok: false, error: 'Unauthorized wallet method.' };
+    }
+    if (await isWalletLocked()) {
+      return walletError('ERR_WALLET_LOCKED', 'Unlock the wallet before signing a mesh artifact.');
+    }
+    const [artifact, approvals] = request.params ?? [];
+    if (!artifact || typeof artifact !== 'object') {
+      return { ok: false, error: 'wallet_signMeshArtifact requires the request object.' };
+    }
+    if (
+      approvals !== undefined
+      && (!Array.isArray(approvals)
+        || approvals.some((entry) => !entry || typeof entry !== 'object'))
+    ) {
+      return { ok: false, error: 'wallet_signMeshArtifact approvals must be a list of approval objects.' };
+    }
+    const activeWallet = await getActiveWalletRecord();
+    if (!activeWallet) {
+      return walletError('ERR_WALLET_NOT_CONFIGURED', 'No active wallet is configured.');
+    }
+    try {
+      const secret = await resolveProtocolSecretForWallet(activeWallet);
+      const signed = signMeshArtifact(
+        secret,
+        artifact as Record<string, unknown>,
+        approvals as MeshApproval[] | undefined
+      );
+      return { ok: true, result: signed.artifact };
+    } catch (error) {
+      return walletError('ERR_MESH_ARTIFACT', (error as Error).message);
+    }
+  }
+
   if (request.method === 'wallet_exportPrivateKey') {
     if (!isUiRequest) {
       return { ok: false, error: 'Unauthorized wallet method.' };
@@ -2618,11 +2692,11 @@ async function handleWalletRequest(
       && (typeof mnemonicWords !== 'number'
         || !SUPPORTED_MNEMONIC_WORD_COUNTS.includes(mnemonicWords as SupportedMnemonicWordCount))
     ) {
-      return { ok: false, error: 'wallet_generateMnemonicWallet mnemonic words must be 12 or 24.' };
+      return { ok: false, error: 'wallet_generateMnemonicWallet mnemonic words must be 24.' };
     }
     return generateMnemonicWallet(
       derivationPath ?? DEFAULT_DERIVATION_PATH,
-      (mnemonicWords as SupportedMnemonicWordCount | undefined) ?? 12,
+      (mnemonicWords as SupportedMnemonicWordCount | undefined) ?? 24,
     );
   }
 

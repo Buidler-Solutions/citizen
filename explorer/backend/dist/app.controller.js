@@ -18,6 +18,8 @@ const citizen_service_1 = require("./citizen.service");
 const indexer_metrics_service_1 = require("./indexer/indexer-metrics.service");
 const metrics_access_service_1 = require("./indexer/metrics-access.service");
 let AppController = class AppController {
+    // Explicit tokens: this app runs under tsx/esbuild, which does not emit
+    // decorator metadata, so Nest cannot infer constructor types.
     constructor(citizenService, indexerMetricsService, indexerMetricsAccessService) {
         this.citizenService = citizenService;
         this.indexerMetricsService = indexerMetricsService;
@@ -394,6 +396,9 @@ __decorate([
 ], AppController.prototype, "metricsVerifyEvidence", null);
 exports.AppController = AppController = __decorate([
     (0, common_1.Controller)(),
+    __param(0, (0, common_1.Inject)(citizen_service_1.CitizenService)),
+    __param(1, (0, common_1.Inject)(indexer_metrics_service_1.IndexerMetricsService)),
+    __param(2, (0, common_1.Inject)(metrics_access_service_1.IndexerMetricsAccessService)),
     __metadata("design:paramtypes", [citizen_service_1.CitizenService,
         indexer_metrics_service_1.IndexerMetricsService,
         metrics_access_service_1.IndexerMetricsAccessService])

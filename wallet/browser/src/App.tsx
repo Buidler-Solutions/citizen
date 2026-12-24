@@ -170,15 +170,12 @@ type ComposeMultisigDraft = {
 type TabId = 'activity' | 'operations' | 'vault' | 'security' | 'profile' | 'cards';
 
 type NetworkId = 'mainnet' | 'futurenet' | 'testnet' | 'localnode';
-type MnemonicWordCount = 12 | 24;
+type MnemonicWordCount = 24;
 type NetworkLiveness = Record<NetworkId, boolean>;
 
 function detectMnemonicWordCount(phrase: string): MnemonicWordCount | null {
   const words = phrase.trim().split(/\s+/).filter(Boolean).length;
-  if (words === 12 || words === 24) {
-    return words;
-  }
-  return null;
+  return words === 24 ? 24 : null;
 }
 
 const NETWORK_OPTIONS: { id: NetworkId; label: string }[] = [
@@ -622,7 +619,11 @@ export function App() {
   const [mnemonicPhrase, setMnemonicPhrase] = useState('');
   const [importMnemonicPhrase, setImportMnemonicPhrase] = useState('');
   const [derivationPath, setDerivationPath] = useState("m/44'/930'/0'/0'/0'");
-  const [mnemonicWordCount, setMnemonicWordCount] = useState<MnemonicWordCount>(12);
+  const [mnemonicWordCount, setMnemonicWordCount] = useState<MnemonicWordCount>(24);
+  const [meshArtifactRequest, setMeshArtifactRequest] = useState('');
+  const [meshApprovalRequests, setMeshApprovalRequests] = useState('');
+  const [meshArtifactSigned, setMeshArtifactSigned] = useState('');
+  const [meshArtifactStatus, setMeshArtifactStatus] = useState('');
   const [grantId, setGrantId] = useState('grant:builder:alpha');
   const [sponsorDid, setSponsorDid] = useState('did:ledger:builder:alpha');
   const [sponsoredDid, setSponsoredDid] = useState('did:ledger:app:citizen-blog');
@@ -714,7 +715,7 @@ export function App() {
         const wallets = vaultResponse.result as VaultWallet[];
         setVaultWallets(wallets);
         const activeMnemonicType = wallets.find((wallet) => wallet.isActive)?.mnemonicWordCount;
-        if (activeMnemonicType === 12 || activeMnemonicType === 24) {
+        if (activeMnemonicType === 24) {
           setMnemonicWordCount(activeMnemonicType);
         }
       }
@@ -974,6 +975,71 @@ export function App() {
     setStatus('Seed phrase revealed. Store offline only.');
   };
 
+  const handleSignMeshArtifact = async () => {
+    setMeshArtifactStatus('');
+    setMeshArtifactSigned('');
+    const raw = meshArtifactRequest.trim();
+    if (!raw) {
+      setMeshArtifactStatus('Paste a mesh artifact request first.');
+      return;
+    }
+    if (!(await ensurePasswordSetupIfNeeded())) {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      setMeshArtifactStatus('That is not valid JSON.');
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setMeshArtifactStatus('Mesh artifacts are JSON objects.');
+      return;
+    }
+    // Signed admin approvals, optional: one JSON object, or a JSON array of
+    // them, for a wallet-locked mesh. Only a binding consumes them.
+    let approvals: unknown[] | undefined;
+    const approvalsRaw = meshApprovalRequests.trim();
+    if (approvalsRaw) {
+      let parsedApprovals: unknown;
+      try {
+        parsedApprovals = JSON.parse(approvalsRaw);
+      } catch {
+        setMeshArtifactStatus('The admin approvals box is not valid JSON.');
+        return;
+      }
+      const list = Array.isArray(parsedApprovals) ? parsedApprovals : [parsedApprovals];
+      if (list.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+        setMeshArtifactStatus('Each admin approval must be a JSON object.');
+        return;
+      }
+      approvals = list;
+    }
+    // One entry point for all three: a binding (join), an admin approval
+    // (wallet lock), or a rotation delegation (node key rotation).
+    const result = await callWallet('wallet_signMeshArtifact', [parsed, approvals]);
+    if (!result.ok) {
+      setMeshArtifactStatus(result.error ?? 'Signing failed.');
+      return;
+    }
+    setMeshArtifactSigned(JSON.stringify(result.result, null, 2));
+    const signed = result.result as { format?: string; approvals?: unknown[] };
+    const approvalCount = Array.isArray(signed.approvals) ? signed.approvals.length : 0;
+    const format = signed.format ?? 'artifact';
+    setMeshArtifactStatus(
+      approvalCount > 0
+        ? `Signed ${format} with ${approvalCount} admin approval${approvalCount === 1 ? '' : 's'} embedded. Hand it back to the node operator.`
+        : `Signed ${format}. Hand it back to the node operator.`
+    );
+  };
+
+  const handleCopyMeshArtifact = async () => {
+    if (!meshArtifactSigned) return;
+    await navigator.clipboard.writeText(meshArtifactSigned);
+    setMeshArtifactStatus('Signed artifact copied.');
+  };
+
   const handleImportMnemonic = async () => {
     setStatus('');
     if (!(await ensurePasswordSetupIfNeeded())) {
@@ -984,7 +1050,38 @@ export function App() {
       return;
     }
 
-    const result = await callWallet('wallet_importMnemonic', [importMnemonicPhrase, derivationPath]);
+    // A wallet-import bundle from `generate-wallet --export` carries the phrase
+    // and the derivation path together, so importing it cannot silently pick
+    // the wrong path. Plain phrases keep the path from the input above.
+    let phrase = importMnemonicPhrase.trim();
+    let path = derivationPath;
+    if (phrase.startsWith('{')) {
+      try {
+        const bundle = JSON.parse(phrase) as {
+          kind?: string;
+          mnemonic?: string;
+          derivation_path?: string;
+        };
+        if (bundle.kind !== 'citizen-wallet-mnemonic') {
+          setStatus('That JSON is not a wallet-import bundle; paste the phrase itself.');
+          return;
+        }
+        if (typeof bundle.mnemonic !== 'string' || !bundle.mnemonic.trim()) {
+          setStatus('This bundle has no mnemonic field.');
+          return;
+        }
+        phrase = bundle.mnemonic.trim();
+        if (typeof bundle.derivation_path === 'string' && bundle.derivation_path.trim()) {
+          path = bundle.derivation_path.trim();
+          setDerivationPath(path);
+        }
+      } catch {
+        setStatus('That is neither a seed phrase nor a valid bundle JSON.');
+        return;
+      }
+    }
+
+    const result = await callWallet('wallet_importMnemonic', [phrase, path]);
     if (!result.ok) {
       setStatus(result.error ?? 'Failed to import seed phrase.');
       return;
@@ -992,7 +1089,7 @@ export function App() {
 
     setMnemonicPhrase('');
     setImportMnemonicPhrase('');
-    const importedWordCount = detectMnemonicWordCount(importMnemonicPhrase);
+    const importedWordCount = detectMnemonicWordCount(phrase);
     if (importedWordCount) {
       setMnemonicWordCount(importedWordCount);
     }
@@ -1637,17 +1734,10 @@ export function App() {
               />
               <input
                 type="text"
-                placeholder="Import seed phrase"
+                placeholder="Seed phrase or wallet-import bundle JSON"
                 value={importMnemonicPhrase}
                 onChange={(event) => setImportMnemonicPhrase(event.target.value)}
               />
-              <select
-                value={mnemonicWordCount}
-                onChange={(event) => setMnemonicWordCount(Number(event.target.value) as MnemonicWordCount)}
-              >
-                <option value={12}>12-word seed</option>
-                <option value={24}>24-word seed</option>
-              </select>
               <button className="ghost" onClick={handleImportMnemonic}>Import existing wallet</button>
               <button className="primary" onClick={handleGenerateMnemonicWallet}>Create new wallet</button>
               {status ? <p>{status}</p> : null}
@@ -2284,17 +2374,10 @@ export function App() {
                 />
                 <input
                   type="text"
-                  placeholder="Import seed phrase"
+                  placeholder="Seed phrase or wallet-import bundle JSON"
                   value={importMnemonicPhrase}
                   onChange={(event) => setImportMnemonicPhrase(event.target.value)}
                 />
-                <select
-                  value={mnemonicWordCount}
-                  onChange={(event) => setMnemonicWordCount(Number(event.target.value) as MnemonicWordCount)}
-                >
-                  <option value={12}>12-word seed</option>
-                  <option value={24}>24-word seed</option>
-                </select>
                 <button className="ghost" onClick={handleImportMnemonic}>Add wallet from seed phrase</button>
                 <button className="primary" onClick={handleGenerateMnemonicWallet}>Generate new wallet + seed</button>
                 {vaultWallets.map((wallet) => (
@@ -2342,6 +2425,41 @@ export function App() {
             </article>
           ) : null}
 
+          {activeTab === 'security' ? (
+            <article className="request-card">
+              <h2>Mesh artifacts</h2>
+              <p className="meta-text">
+                Sign what a node operator hands you: a join binding, an admin approval for a
+                wallet-locked mesh, or a rotation delegation for a node key.
+              </p>
+              <textarea
+                rows={6}
+                spellCheck={false}
+                placeholder='{ "format": "citizen-mesh-rotation-delegation/v1", ... }'
+                value={meshArtifactRequest}
+                onChange={(event) => setMeshArtifactRequest(event.target.value)}
+              />
+              <textarea
+                rows={3}
+                spellCheck={false}
+                placeholder='signed admin approval JSON (optional, wallet-locked joins): one object or an array'
+                value={meshApprovalRequests}
+                onChange={(event) => setMeshApprovalRequests(event.target.value)}
+              />
+              <div className="form-grid">
+                <button className="primary" onClick={handleSignMeshArtifact}>
+                  Sign mesh artifact
+                </button>
+                <button className="ghost" onClick={handleCopyMeshArtifact} disabled={!meshArtifactSigned}>
+                  Copy signed JSON
+                </button>
+              </div>
+              {meshArtifactStatus ? <p className="meta-text">{meshArtifactStatus}</p> : null}
+              {meshArtifactSigned ? (
+                <textarea rows={8} readOnly spellCheck={false} value={meshArtifactSigned} />
+              ) : null}
+            </article>
+          ) : null}
           {activeTab === 'security' ? (
             <>
               <article className="request-card">

@@ -7,19 +7,28 @@
   "exports": {
     ".": {
       "types": "./dist/esm/index.d.ts",
+      "browser": "./dist/esm/index.js",
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.js",
       "default": "./dist/esm/index.js"
     },
     "./pqkem": {
       "types": "./dist/esm/pqkem.d.ts",
+      "browser": "./dist/esm/pqkem.js",
       "import": "./dist/esm/pqkem.js",
       "default": "./dist/esm/pqkem.js"
     },
     "./pqsign": {
       "types": "./dist/esm/pqsign.d.ts",
+      "browser": "./dist/esm/pqsign.js",
       "import": "./dist/esm/pqsign.js",
       "default": "./dist/esm/pqsign.js"
+    },
+    "./auth": {
+      "types": "./dist/esm/auth.d.ts",
+      "browser": "./dist/esm/auth.js",
+      "import": "./dist/esm/auth.js",
+      "default": "./dist/esm/auth.js"
     }
   },
   "engines": {

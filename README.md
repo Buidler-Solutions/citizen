@@ -23,6 +23,7 @@ The protocol mission is to provide verifiable public truth infrastructure (recor
 ```text
 .
 ├── citizen-protocol/    # Core Rust protocol workspace (node, crates, docs, config, scripts)
+├── citizen-mesh/        # Optional mesh connectivity layer (QUIC dialing, relays, peer directory)
 ├── sdk/                 # Builder-facing SDKs (Node.js package + docs)
 ├── wallet/              # Wallet surfaces (CLI + browser + React + mobile + desktop)
 ├── explorer/            # Explorer backend/frontend + infra

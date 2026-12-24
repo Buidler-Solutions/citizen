@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CitizenNodeClient = exports.Ed25519Signer = exports.signCitizenPayloadWithWallet = exports.BrowserWalletSigner = exports.wrapEnvelopeMulti = exports.finalizeEnvelope = exports.appendCoSignature = exports.validateBuilderCreditsPayload = exports.createSponsorshipUsage = exports.createMultisigCreditGrant = exports.createFormCommitmentReceipt = exports.sha256DigestHex = exports.OFFCHAIN_ATTACHMENT_ALLOWED_MIME_TYPES = exports.canonicalizeJson = void 0;
+exports.verifySessionToken = exports.verifyAuthResponse = exports.publicKeysFromDid = exports.normalizeOrigin = exports.mintSessionToken = exports.MemoryChallengeStore = exports.issueChallenge = exports.authMessage = exports.AUTH_SIGNING_DOMAIN = exports.AUTH_RESPONSE_FORMAT = exports.AUTH_CHALLENGE_FORMAT = exports.CitizenNodeClient = exports.Ed25519Signer = exports.signCitizenPayloadWithWallet = exports.BrowserWalletSigner = exports.wrapEnvelopeMulti = exports.finalizeEnvelope = exports.appendCoSignature = exports.validateBuilderCreditsPayload = exports.createSponsorshipUsage = exports.createMultisigCreditGrant = exports.createFormCommitmentReceipt = exports.sha256DigestHex = exports.OFFCHAIN_ATTACHMENT_ALLOWED_MIME_TYPES = exports.canonicalizeJson = void 0;
 var utils_js_1 = require("./utils.js");
 Object.defineProperty(exports, "canonicalizeJson", { enumerable: true, get: function () { return utils_js_1.canonicalizeJson; } });
 Object.defineProperty(exports, "OFFCHAIN_ATTACHMENT_ALLOWED_MIME_TYPES", { enumerable: true, get: function () { return utils_js_1.OFFCHAIN_ATTACHMENT_ALLOWED_MIME_TYPES; } });
@@ -21,4 +21,16 @@ var signers_js_1 = require("./signers.js");
 Object.defineProperty(exports, "Ed25519Signer", { enumerable: true, get: function () { return signers_js_1.Ed25519Signer; } });
 var client_js_1 = require("./client.js");
 Object.defineProperty(exports, "CitizenNodeClient", { enumerable: true, get: function () { return client_js_1.CitizenNodeClient; } });
+var auth_js_1 = require("./auth.js");
+Object.defineProperty(exports, "AUTH_CHALLENGE_FORMAT", { enumerable: true, get: function () { return auth_js_1.AUTH_CHALLENGE_FORMAT; } });
+Object.defineProperty(exports, "AUTH_RESPONSE_FORMAT", { enumerable: true, get: function () { return auth_js_1.AUTH_RESPONSE_FORMAT; } });
+Object.defineProperty(exports, "AUTH_SIGNING_DOMAIN", { enumerable: true, get: function () { return auth_js_1.AUTH_SIGNING_DOMAIN; } });
+Object.defineProperty(exports, "authMessage", { enumerable: true, get: function () { return auth_js_1.authMessage; } });
+Object.defineProperty(exports, "issueChallenge", { enumerable: true, get: function () { return auth_js_1.issueChallenge; } });
+Object.defineProperty(exports, "MemoryChallengeStore", { enumerable: true, get: function () { return auth_js_1.MemoryChallengeStore; } });
+Object.defineProperty(exports, "mintSessionToken", { enumerable: true, get: function () { return auth_js_1.mintSessionToken; } });
+Object.defineProperty(exports, "normalizeOrigin", { enumerable: true, get: function () { return auth_js_1.normalizeOrigin; } });
+Object.defineProperty(exports, "publicKeysFromDid", { enumerable: true, get: function () { return auth_js_1.publicKeysFromDid; } });
+Object.defineProperty(exports, "verifyAuthResponse", { enumerable: true, get: function () { return auth_js_1.verifyAuthResponse; } });
+Object.defineProperty(exports, "verifySessionToken", { enumerable: true, get: function () { return auth_js_1.verifySessionToken; } });
 //# sourceMappingURL=index.js.map

@@ -422,6 +422,8 @@ where
                             payload: serde_json::json!({}),
                             submitted_at: vote.cast_at,
                             voting_period_secs: 0,
+                            voting_ends_at: None,
+                            cancelled: false,
                         },
                     );
                 }

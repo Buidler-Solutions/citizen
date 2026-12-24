@@ -36,6 +36,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libclang-dev cmake
 
+      - name: Guard optional mesh dependency
+        run: ./citizen-protocol/scripts/check-no-mesh-dependency.sh
+
       - name: Run workspace tests
         working-directory: citizen-protocol
         run: cargo test --workspace --no-fail-fast

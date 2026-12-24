@@ -33,6 +33,23 @@ Related monorepo surfaces now live at repository root:
 - `../explorer` — explorer backend/frontend stack.
 - `../demo` and `../dapp` — demo + dApp integration surfaces.
 
+## Optional Mesh Connectivity Layer
+
+The protocol stack runs without the mesh overlay. `citizen-mesh` is an optional
+connectivity layer: post-quantum QUIC dialing between nodes, relays for paths
+where NAT or a firewall blocks a direct connection, a signed peer directory,
+and named service proxying. None of it is required to run a validator or an
+observer:
+
+- peer and bootstrap addresses come from node configuration, not from the mesh
+- consensus, ledger validation, governance, storage, the API, and wallet
+  surfaces contain no mesh dependency
+- the only dependency edge runs the other way, `citizen-mesh` on
+  `crates/pqsign`
+
+`scripts/check-no-mesh-dependency.sh` and the
+`crates/node/tests/mesh_is_optional.rs` test keep that invariant enforced in CI.
+
 ## Strategic Overhaul Baseline
 
 Citizen's overhaul direction is defined in:
@@ -50,6 +67,9 @@ The baseline sets the authoritative plan for:
 Implementation handoff status is tracked in:
 
 - `docs/PHASE_IMPLEMENTATION_TRACKER.md`
+
+Wallet-based authentication as a protocol (challenge, origin binding, carriers,
+sessions, multi-device, recovery) is specified in `docs/CITIZEN_AUTH.md`.
 
 ## Current Runtime Status (2026-04-12)
 

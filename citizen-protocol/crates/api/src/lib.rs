@@ -520,6 +520,10 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
         let module_execute_ledger = Arc::clone(&self.ledger);
         let interop_status_ledger = Arc::clone(&self.ledger);
         let governance_proposals_ledger = Arc::clone(&self.ledger);
+        let governance_votes_ledger = Arc::clone(&self.ledger);
+        let namespace_retirements_ledger = Arc::clone(&self.ledger);
+        let governance_grants_ledger = Arc::clone(&self.ledger);
+        let namespace_retirement_detail_ledger = Arc::clone(&self.ledger);
         let civic_proposals_ledger = Arc::clone(&self.ledger);
         let civic_proposal_detail_ledger = Arc::clone(&self.ledger);
         let civic_tally_ledger = Arc::clone(&self.ledger);
@@ -781,6 +785,36 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
                 get(move || {
                     let ledger = Arc::clone(&governance_proposals_ledger);
                     async move { Self::handle_get_governance_proposals(ledger).await }
+                }),
+            )
+            .route(
+                "/api/v1/governance/votes/:proposal_id",
+                get(move |Path(proposal_id): Path<String>| {
+                    let ledger = Arc::clone(&governance_votes_ledger);
+                    async move { Self::handle_get_governance_votes(ledger, proposal_id).await }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/retired",
+                get(move || {
+                    let ledger = Arc::clone(&namespace_retirements_ledger);
+                    async move { Self::handle_get_namespace_retirements(ledger).await }
+                }),
+            )
+            .route(
+                "/api/v1/governance/grants",
+                get(move || {
+                    let ledger = Arc::clone(&governance_grants_ledger);
+                    async move { Self::handle_get_governance_grants(ledger).await }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/retired/:namespace",
+                get(move |Path(namespace): Path<String>| {
+                    let ledger = Arc::clone(&namespace_retirement_detail_ledger);
+                    async move {
+                        Self::handle_get_retired_namespace_history(ledger, namespace).await
+                    }
                 }),
             )
             .route(
@@ -3710,6 +3744,47 @@ impl<S: LedgerStorage + 'static> ApiServer<S> {
     async fn handle_get_governance_proposals(ledger: Arc<Ledger<S>>) -> Json<serde_json::Value> {
         let proposals = ledger.governance_proposals().unwrap_or_default();
         Json(serde_json::json!({ "proposals": proposals }))
+    }
+
+    async fn handle_get_governance_votes(
+        ledger: Arc<Ledger<S>>,
+        proposal_id: String,
+    ) -> Json<serde_json::Value> {
+        let votes = ledger.governance_votes(&proposal_id).unwrap_or_default();
+        Json(serde_json::json!({ "proposal_id": proposal_id, "votes": votes }))
+    }
+
+    async fn handle_get_namespace_retirements(
+        ledger: Arc<Ledger<S>>,
+    ) -> Json<serde_json::Value> {
+        let retirements = ledger.namespace_retirements().unwrap_or_default();
+        Json(serde_json::json!({ "retirements": retirements }))
+    }
+
+    async fn handle_get_governance_grants(ledger: Arc<Ledger<S>>) -> Json<serde_json::Value> {
+        let grants = ledger.governance_grants().unwrap_or_default();
+        Json(serde_json::json!({ "grants": grants }))
+    }
+
+    async fn handle_get_retired_namespace_history(
+        ledger: Arc<Ledger<S>>,
+        namespace: String,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        match ledger.retired_namespace_history(&namespace) {
+            Ok((retirement, entries)) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "namespace": namespace,
+                    "retirement": retirement,
+                    "entries": entries,
+                    "entry_count": entries.len(),
+                })),
+            ),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            ),
+        }
     }
 
     async fn handle_list_civic_proposals(

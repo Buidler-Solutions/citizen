@@ -14,7 +14,7 @@ class EntryFetchError implements Exception {
 class EntryFetchService {
   EntryFetchService({http.Client? client}) : _client = client ?? http.Client();
 
-  static const defaultExplorerBaseUrl = 'http://192.168.254.101:4444';
+  static const defaultExplorerBaseUrl = 'http://192.168.254.107:4444';
 
   final http.Client _client;
 

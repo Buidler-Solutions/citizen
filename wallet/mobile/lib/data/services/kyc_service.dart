@@ -58,9 +58,9 @@ class KycService {
     String explorerBaseUrl = EntryFetchService.defaultExplorerBaseUrl,
   }) async {
     final base = explorerBaseUrl.replaceAll(RegExp(r'/+$'), '');
-    final response = await _client.get(
-      Uri.parse('$base/identity/kyc/${Uri.encodeComponent(did)}'),
-    );
+    final response = await _client
+        .get(Uri.parse('$base/identity/kyc/${Uri.encodeComponent(did)}'))
+        .timeout(const Duration(seconds: 10));
     if (response.statusCode != 200) {
       throw Exception('KYC status lookup failed (${response.statusCode}).');
     }
@@ -72,7 +72,9 @@ class KycService {
     String explorerBaseUrl = EntryFetchService.defaultExplorerBaseUrl,
   }) async {
     final base = explorerBaseUrl.replaceAll(RegExp(r'/+$'), '');
-    final response = await _client.get(Uri.parse('$base/civic/admin/kyc-public-key'));
+    final response = await _client
+        .get(Uri.parse('$base/civic/admin/kyc-public-key'))
+        .timeout(const Duration(seconds: 10));
     if (response.statusCode == 404) {
       throw Exception('The civic administrator has not published a KYC encryption key yet.');
     }

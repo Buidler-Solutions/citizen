@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, Inject, Param, Post, Query, Req } from '@nestjs/common';
 import { CitizenService } from './citizen.service';
 import { IndexerMetricsService } from './indexer/indexer-metrics.service';
 import { MetricWindowName } from './indexer/metrics.types';
@@ -6,10 +6,12 @@ import { IndexerMetricsAccessService } from './indexer/metrics-access.service';
 
 @Controller()
 export class AppController {
+  // Explicit tokens: this app runs under tsx/esbuild, which does not emit
+  // decorator metadata, so Nest cannot infer constructor types.
   constructor(
-    private readonly citizenService: CitizenService,
-    private readonly indexerMetricsService: IndexerMetricsService,
-    private readonly indexerMetricsAccessService: IndexerMetricsAccessService,
+    @Inject(CitizenService) private readonly citizenService: CitizenService,
+    @Inject(IndexerMetricsService) private readonly indexerMetricsService: IndexerMetricsService,
+    @Inject(IndexerMetricsAccessService) private readonly indexerMetricsAccessService: IndexerMetricsAccessService,
   ) {}
 
   @Get('health')

@@ -5,4 +5,6 @@ export { appendCoSignature, finalizeEnvelope, wrapEnvelopeMulti } from "./multis
 export { BrowserWalletSigner, signCitizenPayloadWithWallet } from "./wallet.js";
 export { Ed25519Signer } from "./signers.js";
 export { CitizenNodeClient } from "./client.js";
+export { AUTH_CHALLENGE_FORMAT, AUTH_RESPONSE_FORMAT, AUTH_SIGNING_DOMAIN, authMessage, issueChallenge, MemoryChallengeStore, mintSessionToken, normalizeOrigin, publicKeysFromDid, verifyAuthResponse, verifySessionToken } from "./auth.js";
+export type { AuthChallengeRequest, AuthChallengeResponse, ChallengeStore, SessionClaims, VerifiedAuth } from "./auth.js";
 //# sourceMappingURL=index.d.ts.map

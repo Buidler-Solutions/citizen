@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use rand::{Rng, RngCore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -16,9 +16,16 @@ use crate::{
     build_wrcp_msig_v1_proof, build_wrcp_msig_v1_signing_payload, compute_file_manifest_commitment,
     decrypt_payload, decrypt_secret_key, dry_run_wrcp_msig_v1, encrypt_payload,
     encrypt_payload_with_kdf_params, encrypt_secret_key, generate_mnemonic_phrase,
-    parse_verifying_key, sign_entry, verify_entry_signature, verify_offchain_file_reconciliation,
-    ActionPolicy, EncryptedPayload, EncryptedSecretKey, EntryDraft, WalletKeypair, WrcpMsigV1Proof,
+    mesh_binding_key_from_mnemonic, parse_verifying_key, sign_authority_entry, sign_entry,
+    sign_mesh_approval,
+    sign_mesh_binding, sign_mesh_rotation,
+    verify_entry_signature, verify_offchain_file_reconciliation, ActionPolicy, EncryptedPayload,
+    EncryptedSecretKey, EntryDraft, WalletKeypair, WrcpMsigV1Proof,
 };
+
+/// Recovery phrases are 24 words everywhere: 256 bits of entropy, and the only
+/// length this CLI will generate or accept.
+const MNEMONIC_WORDS: usize = 24;
 
 #[derive(Debug, Parser)]
 #[command(name = "citizen-wallet", version, about = "CITIZEN wallet CLI")]
@@ -37,6 +44,26 @@ enum Commands {
         #[arg(long, default_value = "wallet.json")]
         path: PathBuf,
     },
+    /// Generate a wallet and write a phrase bundle the mobile app and the
+    /// browser extension can import.
+    GenerateWallet {
+        #[arg(long, default_value = "wallet.json")]
+        path: PathBuf,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
+        #[arg(long, default_value = "m/44'/930'/0'/0'/0'")]
+        derivation_path: String,
+        /// Where to write the import bundle. Prints the bundle when omitted.
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Generate the phrase without adding the key to the keystore.
+        #[arg(long)]
+        no_save: bool,
+    },
     Keygen {
         #[arg(long, default_value = "wallet.json")]
         path: PathBuf,
@@ -46,8 +73,6 @@ enum Commands {
         password: Option<String>,
         #[arg(long)]
         with_mnemonic: bool,
-        #[arg(long, default_value_t = 12, value_parser = parse_mnemonic_word_count)]
-        mnemonic_words: u8,
         #[arg(long)]
         mnemonic_passphrase: Option<String>,
         #[arg(long, default_value = "m/44'/930'/0'/0'/0'")]
@@ -60,8 +85,10 @@ enum Commands {
         with_mnemonic: bool,
         #[arg(long)]
         mnemonic: Option<String>,
-        #[arg(long, default_value_t = 12, value_parser = parse_mnemonic_word_count)]
-        mnemonic_words: u8,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
         #[arg(long)]
         mnemonic_passphrase: Option<String>,
         #[arg(long, default_value = "m/44'/930'/0'/0'/0'")]
@@ -88,6 +115,10 @@ enum Commands {
         key_id: Option<Uuid>,
         #[arg(long)]
         mnemonic: Option<String>,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
         #[arg(long)]
         mnemonic_passphrase: Option<String>,
         #[arg(long, default_value = "m/44'/930'/0'/0'/0'")]
@@ -100,6 +131,88 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         key_id: Uuid,
+    },
+    /// Sign a Citizen Mesh admission binding with the wallet's post-quantum key.
+    MeshBind {
+        /// Binding request written by `citizen-meshd binding-request`.
+        #[arg(long)]
+        request: PathBuf,
+        /// Where to write the signed binding. Prints to stdout when omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Wallet mnemonic. The admission key is derived from it, not stored.
+        #[arg(long)]
+        mnemonic: Option<String>,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
+        /// Admin approval file to embed, for a wallet-locked mesh (repeatable).
+        #[arg(long = "approval")]
+        approvals: Vec<PathBuf>,
+    },
+    /// Sign one entry in the mesh authority log with an admin wallet.
+    AuthoritySign {
+        #[arg(long)]
+        entry: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic: Option<String>,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
+    },
+    /// Approve a privileged join with an admin wallet (wallet lock).
+    ApproveNode {
+        /// Binding request written by `citizen-meshd binding-request`.
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic: Option<String>,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
+    },
+    /// Sign a node-key rotation delegation with the wallet's post-quantum key.
+    MeshRotateDelegation {
+        /// Delegation request written by `citizen-meshd rotation-request`.
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic: Option<String>,
+        /// File holding the mnemonic phrase (one line). Preferred over --mnemonic:
+        /// argv is visible in shell history and `ps`.
+        #[arg(long)]
+        mnemonic_file: Option<PathBuf>,
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
+    },
+    /// Re-derive a wallet from an export bundle and compare the identities.
+    ///
+    /// Verifies the transfer path instead of assuming it: the BIP39 checksum
+    /// is checked, the Ed25519 account key is re-derived from the phrase, and
+    /// the mesh admission DID is printed so it can be compared with what the
+    /// phone and the extension show for the same wallet.
+    WalletVerifyExport {
+        /// Bundle written by `generate-wallet --export` (bundle.json).
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Passphrase the phrase was created with, when it had one.
+        #[arg(long)]
+        mnemonic_passphrase: Option<String>,
     },
     ExportKey {
         #[arg(long, default_value = "wallet.json")]
@@ -803,18 +916,73 @@ pub fn run() -> anyhow::Result<()> {
             store.save(&path)?;
             println!("Initialized keystore at {}", path.display());
         }
+        Commands::GenerateWallet {
+            path,
+            label,
+            password,
+            mnemonic_passphrase,
+            derivation_path,
+            export,
+            no_save,
+        } => {
+            let mnemonic = generate_mnemonic_phrase(MNEMONIC_WORDS)?;
+            let keypair = WalletKeypair::from_mnemonic(
+                Uuid::new_v4(),
+                &mnemonic,
+                mnemonic_passphrase.as_deref(),
+                Some(&derivation_path),
+            )?;
+            if !no_save {
+                let mut store = Keystore::load_or_create(&path)?;
+                let password = load_password(password)?;
+                let encrypted = encrypt_secret_key(keypair.secret_key_bytes(), &password)?;
+                store.add_key(KeyRecord {
+                    key_id: keypair.key_id,
+                    label: label.clone(),
+                    public_key_hex: keypair.verifying_key_hex(),
+                    secret_key_hex: None,
+                    encrypted_secret_key: Some(encrypted),
+                    created_at: Utc::now().timestamp(),
+                });
+                store.save(&path)?;
+            }
+            let bundle = wallet_import_bundle(
+                &mnemonic,
+                &derivation_path,
+                label.as_deref(),
+                &keypair.verifying_key_hex(),
+            );
+            println!("Mnemonic phrase (import this into a wallet): {mnemonic}");
+            println!("Derivation path: {derivation_path}");
+            println!("Ed25519 public key: {}", keypair.verifying_key_hex());
+            println!(
+                "Mobile:  Citizen Wallet > Vault > Import > paste the phrase\n\
+                 Browser: extension > Import wallet > paste the phrase"
+            );
+            match export {
+                Some(export_path) => {
+                    fs::write(&export_path, serde_json::to_string_pretty(&bundle)?)?;
+                    println!("Import bundle written to {}", export_path.display());
+                }
+                None => println!("{}", serde_json::to_string_pretty(&bundle)?),
+            }
+            if no_save {
+                println!("Kept out of the keystore (--no-save)");
+            } else {
+                println!("Key {} saved to {}", keypair.key_id, path.display());
+            }
+        }
         Commands::Keygen {
             path,
             label,
             password,
             with_mnemonic,
-            mnemonic_words,
             mnemonic_passphrase,
             derivation_path,
         } => {
             let mut store = Keystore::load_or_create(&path)?;
             let keypair = if with_mnemonic {
-                let mnemonic = generate_mnemonic_phrase(mnemonic_words as usize)?;
+                let mnemonic = generate_mnemonic_phrase(MNEMONIC_WORDS)?;
                 let keypair = WalletKeypair::from_mnemonic(
                     Uuid::new_v4(),
                     &mnemonic,
@@ -845,14 +1013,14 @@ pub fn run() -> anyhow::Result<()> {
             output,
             with_mnemonic,
             mnemonic,
-            mnemonic_words,
+            mnemonic_file,
             mnemonic_passphrase,
             derivation_path,
         } => {
             let mut generated_mnemonic: Option<String> = None;
-            let has_imported_mnemonic = mnemonic.is_some();
+            let has_imported_mnemonic = mnemonic.is_some() || mnemonic_file.is_some();
             let signer_keypair = if let Some(mnemonic_phrase) = mnemonic {
-                let normalized_mnemonic = load_mnemonic_phrase(Some(mnemonic_phrase))?;
+                let normalized_mnemonic = load_mnemonic_phrase(Some(mnemonic_phrase), mnemonic_file)?;
                 WalletKeypair::from_mnemonic(
                     Uuid::new_v4(),
                     &normalized_mnemonic,
@@ -860,7 +1028,7 @@ pub fn run() -> anyhow::Result<()> {
                     Some(&derivation_path),
                 )?
             } else if with_mnemonic {
-                let mnemonic_phrase = generate_mnemonic_phrase(mnemonic_words as usize)?;
+                let mnemonic_phrase = generate_mnemonic_phrase(MNEMONIC_WORDS)?;
                 generated_mnemonic = Some(mnemonic_phrase.clone());
                 WalletKeypair::from_mnemonic(
                     Uuid::new_v4(),
@@ -939,6 +1107,7 @@ pub fn run() -> anyhow::Result<()> {
             label,
             key_id,
             mnemonic,
+            mnemonic_file,
             mnemonic_passphrase,
             derivation_path,
             password,
@@ -949,7 +1118,7 @@ pub fn run() -> anyhow::Result<()> {
             if store.has_key(key_id) {
                 return Err(anyhow::anyhow!("key_id {key_id} already exists"));
             }
-            let mnemonic = load_mnemonic_phrase(mnemonic)?;
+            let mnemonic = load_mnemonic_phrase(mnemonic, mnemonic_file)?;
             let keypair = WalletKeypair::from_mnemonic(
                 key_id,
                 &mnemonic,
@@ -976,6 +1145,173 @@ pub fn run() -> anyhow::Result<()> {
                 .find_key(key_id)
                 .ok_or_else(|| anyhow::anyhow!("unknown key_id {key_id}"))?;
             println!("{}", record.public_key_hex);
+        }
+        Commands::MeshBind {
+            request,
+            out,
+            mnemonic,
+            mnemonic_file,
+            mnemonic_passphrase,
+            approvals,
+        } => {
+            let text = fs::read_to_string(&request)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let phrase = load_mnemonic_phrase(mnemonic, mnemonic_file)?;
+            let key = mesh_binding_key_from_mnemonic(&phrase, mnemonic_passphrase.as_deref())?;
+            // Attach the approvals before signing: the binding signature covers
+            // them, so nobody can strip an approval from a signed binding.
+            let mut request_value = value;
+            if !approvals.is_empty() {
+                let mut list = Vec::with_capacity(approvals.len());
+                for path in &approvals {
+                    let text = fs::read_to_string(path)?;
+                    let approval: crate::MeshAdminApproval = serde_json::from_str(&text)?;
+                    list.push(serde_json::to_value(approval)?);
+                }
+                request_value["approvals"] = Value::Array(list);
+            }
+            let signed = sign_mesh_binding(&request_value, &key)?;
+            let json = serde_json::to_string_pretty(&signed)?;
+            match &out {
+                Some(path) => {
+                    fs::write(path, format!("{json}\n"))?;
+                    println!("signed binding written to {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+            println!("wallet_did={}", signed.wallet_did);
+        }
+        Commands::AuthoritySign {
+            entry,
+            out,
+            mnemonic,
+            mnemonic_file,
+            mnemonic_passphrase,
+        } => {
+            let text = fs::read_to_string(&entry)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let phrase = load_mnemonic_phrase(mnemonic, mnemonic_file)?;
+            let key = mesh_binding_key_from_mnemonic(&phrase, mnemonic_passphrase.as_deref())?;
+            let signed = sign_authority_entry(&value, &key)?;
+            let json = serde_json::to_string_pretty(&signed)?;
+            match &out {
+                Some(path) => {
+                    fs::write(path, format!("{json}\n"))?;
+                    println!("signed authority entry written to {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+            println!("signed_by={}", signed["signed_by_did"].as_str().unwrap_or(""));
+        }
+        Commands::ApproveNode {
+            request,
+            out,
+            mnemonic,
+            mnemonic_file,
+            mnemonic_passphrase,
+        } => {
+            let text = fs::read_to_string(&request)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let phrase = load_mnemonic_phrase(mnemonic, mnemonic_file)?;
+            let key = mesh_binding_key_from_mnemonic(&phrase, mnemonic_passphrase.as_deref())?;
+            let approval = sign_mesh_approval(&value, &key)?;
+            let json = serde_json::to_string_pretty(&approval)?;
+            match &out {
+                Some(path) => {
+                    fs::write(path, format!("{json}\n"))?;
+                    println!("approval written to {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+            println!("admin_wallet_did={}", approval.admin_wallet_did);
+            println!("approves {} for role {}", approval.node_id, approval.role);
+        }
+        Commands::MeshRotateDelegation {
+            request,
+            out,
+            mnemonic,
+            mnemonic_file,
+            mnemonic_passphrase,
+        } => {
+            let text = fs::read_to_string(&request)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let phrase = load_mnemonic_phrase(mnemonic, mnemonic_file)?;
+            let key = mesh_binding_key_from_mnemonic(&phrase, mnemonic_passphrase.as_deref())?;
+            let signed = sign_mesh_rotation(&value, &key)?;
+            let json = serde_json::to_string_pretty(&signed)?;
+            match &out {
+                Some(path) => {
+                    fs::write(path, format!("{json}\n"))?;
+                    println!("signed rotation delegation written to {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+            println!("wallet_did={}", signed.wallet_did);
+            println!("allows {} rotation(s)", signed.max_rotations);
+        }
+        Commands::WalletVerifyExport {
+            bundle,
+            mnemonic_passphrase,
+        } => {
+            let text = fs::read_to_string(&bundle)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let phrase = value
+                .get("mnemonic")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("bundle {} has no mnemonic field", bundle.display())
+                })?;
+            validate_supported_mnemonic_phrase(phrase)?;
+            // BIP39 checksum first: one mistyped word fails here instead of
+            // silently restoring a completely different wallet.
+            bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase)
+                .map_err(|err| anyhow::anyhow!("mnemonic checksum failed: {err}"))?;
+            let path = value
+                .get("derivation_path")
+                .and_then(Value::as_str)
+                .unwrap_or("m/44'/930'/0'/0'/0'");
+            let keypair = WalletKeypair::from_mnemonic(
+                Uuid::new_v4(),
+                phrase,
+                mnemonic_passphrase.as_deref(),
+                Some(path),
+            )?;
+            let derived = keypair.verifying_key_hex();
+            let binding_key =
+                mesh_binding_key_from_mnemonic(phrase, mnemonic_passphrase.as_deref())?;
+            println!("mnemonic: 24 words, BIP39 checksum valid");
+            println!("derivation path: {path}");
+            match value
+                .get("ed25519_public_key_hex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|expected| !expected.is_empty())
+            {
+                Some(expected) if expected.eq_ignore_ascii_case(&derived) => {
+                    println!("ed25519 account key: matches {expected}");
+                }
+                Some(expected) => {
+                    eprintln!("ed25519 account key: MISMATCH");
+                    eprintln!("  bundle says: {expected}");
+                    eprintln!("  re-derived:  {derived}");
+                    println!(
+                        "wallet did (account): did:key:ed25519:{}",
+                        derived
+                    );
+                    println!(
+                        "mesh admission did:   {}",
+                        binding_key.verifying_key().to_did()
+                    );
+                    anyhow::bail!("the phrase does not restore the wallet the bundle describes");
+                }
+                None => println!("ed25519 account key (derived): {derived}"),
+            }
+            println!("wallet did (account): did:key:ed25519:{derived}");
+            println!(
+                "mesh admission did:   {}",
+                binding_key.verifying_key().to_did()
+            );
+            println!("transfer verified: the phrase restores the wallet the bundle describes");
         }
         Commands::ExportKey {
             path,
@@ -1646,38 +1982,82 @@ fn load_password(explicit: Option<String>) -> anyhow::Result<String> {
     })
 }
 
-fn load_mnemonic_phrase(explicit: Option<String>) -> anyhow::Result<String> {
-    let mnemonic = if let Some(mnemonic) = explicit {
-        mnemonic
-    } else {
-        std::env::var("CITIZEN_WALLET_MNEMONIC").map_err(|_| {
-            anyhow::anyhow!("mnemonic required (pass --mnemonic or set CITIZEN_WALLET_MNEMONIC)")
-        })?
-    };
+fn load_mnemonic_phrase(
+    explicit: Option<String>,
+    file: Option<PathBuf>,
+) -> anyhow::Result<String> {
+    if let Some(path) = file {
+        let text = fs::read_to_string(&path)?;
+        let mnemonic = text.trim().to_string();
+        if mnemonic.is_empty() {
+            return Err(anyhow::anyhow!(
+                "--mnemonic-file {} is empty",
+                path.display()
+            ));
+        }
+        if mnemonic.lines().count() > 1 {
+            return Err(anyhow::anyhow!(
+                "--mnemonic-file {} must hold the phrase on one line",
+                path.display()
+            ));
+        }
+        validate_supported_mnemonic_phrase(&mnemonic)?;
+        return Ok(mnemonic);
+    }
+    if let Some(mnemonic) = explicit {
+        eprintln!(
+            "warning: --mnemonic on the command line is visible in shell history and `ps`; \
+             prefer --mnemonic-file, the CITIZEN_WALLET_MNEMONIC variable, or the prompt"
+        );
+        validate_supported_mnemonic_phrase(&mnemonic)?;
+        return Ok(mnemonic);
+    }
+    if let Ok(mnemonic) = std::env::var("CITIZEN_WALLET_MNEMONIC") {
+        validate_supported_mnemonic_phrase(&mnemonic)?;
+        return Ok(mnemonic);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(anyhow::anyhow!(
+            "mnemonic required (pass --mnemonic-file, set CITIZEN_WALLET_MNEMONIC, \
+             or run on a terminal to be prompted)"
+        ));
+    }
+    let mnemonic = rpassword::prompt_password("Mnemonic phrase (hidden): ")?;
     validate_supported_mnemonic_phrase(&mnemonic)?;
     Ok(mnemonic)
 }
 
-fn parse_mnemonic_word_count(raw: &str) -> anyhow::Result<u8> {
-    let value: u8 = raw
-        .parse()
-        .map_err(|_| anyhow::anyhow!("mnemonic words must be a number"))?;
-    match value {
-        12 | 24 => Ok(value),
-        _ => Err(anyhow::anyhow!(
-            "mnemonic word count must be 12 or 24 for wallet/browser extension compatibility"
-        )),
-    }
+/// The import bundle the other wallet surfaces read. The mobile app and the
+/// browser extension both rebuild the login identity by deriving the phrase at
+/// the hardened path, so the bundle carries the phrase and the path rather than a
+/// private key, and the public key lets the operator check the import landed on
+/// the same identity.
+fn wallet_import_bundle(
+    mnemonic: &str,
+    derivation_path: &str,
+    label: Option<&str>,
+    public_key_hex: &str,
+) -> Value {
+    json!({
+        "kind": "citizen-wallet-mnemonic",
+        "version": 1,
+        "label": label,
+        "mnemonic": mnemonic,
+        "word_count": mnemonic.split_whitespace().count(),
+        "derivation_path": derivation_path,
+        "ed25519_public_key_hex": public_key_hex,
+        "created_at": Utc::now().timestamp(),
+    })
 }
 
 fn validate_supported_mnemonic_phrase(mnemonic: &str) -> anyhow::Result<()> {
     let words = mnemonic.split_whitespace().count();
-    match words {
-        12 | 24 => Ok(()),
-        _ => Err(anyhow::anyhow!(
-            "mnemonic phrase must contain exactly 12 or 24 words"
-        )),
+    if words == 24 {
+        return Ok(());
     }
+    Err(anyhow::anyhow!(
+        "mnemonic phrase must contain exactly 24 words (got {words}); 12-word phrases are not accepted"
+    ))
 }
 
 fn load_secret_key_bytes(record: &KeyRecord, password: Option<String>) -> anyhow::Result<Vec<u8>> {
@@ -2695,6 +3075,33 @@ mod tests {
     }
 
     #[test]
+    fn exported_phrase_bundle_reimports_to_the_same_identity() {
+        let path = "m/44'/930'/0'/0'/0'";
+        let phrase = generate_mnemonic_phrase(MNEMONIC_WORDS).expect("phrase");
+        let keypair = WalletKeypair::from_mnemonic(Uuid::new_v4(), &phrase, None, Some(path))
+            .expect("derive");
+        let bundle =
+            wallet_import_bundle(&phrase, path, Some("laptop"), &keypair.verifying_key_hex());
+        assert_eq!(bundle["kind"], json!("citizen-wallet-mnemonic"));
+        assert_eq!(bundle["word_count"], json!(24));
+        assert_eq!(bundle["derivation_path"], json!(path));
+
+        // Importing on another surface is just deriving the phrase again, so the
+        // same public key must come back out of what the bundle carries.
+        let reimported = WalletKeypair::from_mnemonic(
+            Uuid::new_v4(),
+            bundle["mnemonic"].as_str().expect("mnemonic"),
+            None,
+            Some(bundle["derivation_path"].as_str().expect("path")),
+        )
+        .expect("reimport");
+        assert_eq!(
+            json!(reimported.verifying_key_hex()),
+            bundle["ed25519_public_key_hex"]
+        );
+    }
+
+    #[test]
     fn verifies_receipt_with_merkle_proof() {
         let keypair = WalletKeypair::generate();
         let entry = sign_entry(
@@ -2800,16 +3207,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_supported_mnemonic_word_counts() {
-        assert_eq!(parse_mnemonic_word_count("12").expect("12 words"), 12);
-        assert_eq!(parse_mnemonic_word_count("24").expect("24 words"), 24);
-        assert!(parse_mnemonic_word_count("15").is_err());
+    fn generated_phrases_are_always_24_words() {
+        let phrase = generate_mnemonic_phrase(MNEMONIC_WORDS).expect("phrase");
+        assert_eq!(phrase.split_whitespace().count(), 24);
     }
 
     #[test]
     fn validates_mnemonic_phrase_word_count() {
         let twelve = "abandon ".repeat(11) + "about";
-        validate_supported_mnemonic_phrase(&twelve).expect("12-word mnemonic");
+        let error = validate_supported_mnemonic_phrase(&twelve)
+            .expect_err("a 12-word phrase must be refused");
+        assert!(error.to_string().contains("exactly 24 words"));
 
         let twenty_four = format!("{}{}", "abandon ".repeat(23), "art");
         validate_supported_mnemonic_phrase(&twenty_four).expect("24-word mnemonic");

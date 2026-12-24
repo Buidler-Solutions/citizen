@@ -109,6 +109,11 @@ __pycache__/
 # Simulation golden reports (written by citizen-simulation runs)
 citizen-protocol/reports/
 
+# citizen-mesh is local-only developer work, exactly like .dev-logs/. It is a
+# separate Cargo workspace with its own devnet state (data/), build output,
+# and generated keys/leaves. Never commit or push it.
+citizen-mesh/
+
 # Local credentials and generated keys. Never commit these.
 # Dev fixtures under config/*.toml are public and must not be reused for
 # anything reachable; real keys belong here or in a secret store.

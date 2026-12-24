@@ -115,6 +115,9 @@ async fn main() -> anyhow::Result<()> {
     let key_registry = KeyRegistry::new();
     let mut ledger_obj = Ledger::new(storage.clone(), key_registry);
     ledger_obj.bootstrap_namespaces(config.namespaces.clone());
+    if let Ok(activated) = ledger_obj.storage().namespace_rulesets() {
+        ledger_obj.bootstrap_namespaces(activated);
+    }
     let _ = ledger_obj.enable_wasm_execution(ExecutionConfig {
         allowed_module_classes: vec![
             "governance".into(),
@@ -538,6 +541,9 @@ fn build_local_ledger(
 ) -> Arc<Ledger<RocksDbStorage>> {
     let ledger = Ledger::new(storage, KeyRegistry::new());
     ledger.bootstrap_namespaces(config.namespaces.clone());
+    if let Ok(activated) = ledger.storage().namespace_rulesets() {
+        ledger.bootstrap_namespaces(activated);
+    }
     prime_key_registry(&ledger, config);
     Arc::new(ledger)
 }

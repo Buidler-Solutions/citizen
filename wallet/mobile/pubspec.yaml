@@ -20,7 +20,7 @@ dependencies:
   google_fonts: ^6.2.1
   flutter_animate: ^4.5.0
   cupertino_icons: ^1.0.8
-  mobile_scanner: ^5.2.3
+  mobile_scanner: ^7.4.1
   local_auth: ^2.3.0
   wasm_run_flutter: ^0.1.0
   wasm_run: ^0.1.0+2

@@ -58,4 +58,72 @@ void main() {
     expect(signature.startsWith('hybrid-ed25519-mldsa65:'), isTrue);
     expect(signature.length, 6769);
   });
+
+  test('signs a mesh binding with the same login identity', () async {
+    final crypto = CryptoService();
+    final seeds = (
+      ed25519SeedHex: bytesToHex(secret),
+      mldsaSeedHex: await crypto.deriveLoginMldsaSeedHex(secret),
+    );
+    final publicKeyHex = await wasm.hybridPublicKeyHex(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+    );
+
+    final signed = await crypto.signMeshBindingWithSeeds(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      request: <String, dynamic>{
+        'format': 'citizen-mesh-binding/v1',
+        'mesh': 'mesh.home',
+        'node_id': 'did:key:hybrid-ed25519-mldsa65:node',
+        'public_key': 'node-key',
+        'role': 'validator',
+        'wallet_did': '',
+        'wallet_public_key': '',
+        'issued_at_ms': 1000000,
+        'not_after_ms': 2000000,
+        'nonce': 7,
+      },
+    );
+
+    expect(signed['wallet_public_key'], publicKeyHex);
+    expect(
+      signed['wallet_did'],
+      'did:key:hybrid-ed25519-mldsa65:$publicKeyHex',
+    );
+    expect(
+      (signed['signature'] as String).startsWith('hybrid-ed25519-mldsa65:'),
+      isTrue,
+    );
+    expect((signed['signature'] as String).length, 6769);
+  });
+
+  test('refuses to sign an already signed mesh binding', () async {
+    final crypto = CryptoService();
+    final seeds = (
+      ed25519SeedHex: bytesToHex(secret),
+      mldsaSeedHex: await crypto.deriveLoginMldsaSeedHex(secret),
+    );
+    final signed = await crypto.signMeshBindingWithSeeds(
+      ed25519SeedHex: seeds.ed25519SeedHex,
+      mldsaSeedHex: seeds.mldsaSeedHex,
+      request: <String, dynamic>{
+        'mesh': 'mesh.home',
+        'node_id': 'did:key:hybrid-ed25519-mldsa65:node',
+        'public_key': 'node-key',
+        'role': 'validator',
+        'issued_at_ms': 1000000,
+        'not_after_ms': 2000000,
+      },
+    );
+    expect(
+      () => crypto.signMeshBindingWithSeeds(
+        ed25519SeedHex: seeds.ed25519SeedHex,
+        mldsaSeedHex: seeds.mldsaSeedHex,
+        request: signed,
+      ),
+      throwsA(isA<StateError>()),
+    );
+  });
 }
