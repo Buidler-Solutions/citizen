@@ -197,7 +197,7 @@ describe('directSubmitClient', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('http://127.0.0.1:8081/api/v1/envelopes/submit');
     expect(init.method).toBe('POST');
-    expect((init.headers as Record<string, string>)['x-api-key']).toBe('builder-ingest-key');
+    expect((init.headers as Record<string, string>)['x-api-key']).toBe('test-api-key-fixture');
     expect((init.headers as Record<string, string>)['x-idempotency-key']).toBe(response.idempotencyKey);
   });
 
